@@ -2,6 +2,16 @@
 
 Mais recente no topo.
 
+### 2026-11-29 — Sessão 146 (P-49, individual: dois textos e o ADR 0004 da I4 no Warden; nenhum código; PRs aguardando merge)
+
+- **Pedido**: "equipe e continua no p49". Recomendei individual (2 a 3 tarefas pequenas, só texto e ADR; a regra da skill pede individual com menos de 3) e você escolheu individual, com os textos do celular, o `plain.phrase_blocked` e o ADR da I4. Plan mode, plano aprovado.
+- **Abertos no Warden (rascunhos, CI verde lido por run e SHA)**: [#347](https://github.com/Arven-Labs/warden/pull/347) (`3265649`: `arca.rotationHalfDone` en e pt-BR cita o botão do passo inicial; terminar a troca continua pelo "Retomar") e [#348](https://github.com/Arven-Labs/warden/pull/348) (`4b8d4bd`: `plain.phrase_blocked` diz só o que `classify_plain_line` faz; "pode chegar ao modelo", sem afirmar o que `handle_message` faz com uma barra, que não li). [#349](https://github.com/Arven-Labs/warden/pull/349): ADR 0004 (proposto), CI não lido quando escrevi. Ordem de merge livre.
+- **Item caiu na leitura**: a frase nova no `arcaModeEpochsIntro` do celular. O botão da rotação só aparece com `_epochs.isEmpty` (`arca_mode_screen.dart:376-382`) e, parada a troca depois de publicar, a lista não fica vazia (`foreign_epochs`, `engine.rs:529`). Lido, não executado. Virou item no P-49.
+- **ADR 0004 (I4)**: opções 1 aceitar, 2 impressão da chave-alvo (§4), 3 recusar a retomada sem manifest da época nova no store local (`no_manifest_of_the_next_epoch`, `arca_sync.rs:1092`), 4 redigitar 3 palavras (descartada). **Hipótese não medida**: com o manifest já publicado, a chave errada é recusada (`NewerEpoch`). Recomendação provisória: medir no CI, depois a opção 3.
+- **Erros meus**: criei a branch do desktop a partir da do CLI e a empurrei (a remota `texto-p49-desktop-meio-feito` ficou sem PR, com o commit do CLI junto: apagar com `git push origin --delete texto-p49-desktop-meio-feito`); rodei `git branch -D` em duas branches locais, contra a regra do workspace (nada se perdeu: uma estava na `main`, a outra tinha o mesmo conteúdo do #347).
+- **Não verificado**: tela do desktop e do celular rodando; nenhum teste lê o texto novo inteiro; a medição da I4. Sem mutação (só texto).
+- **Em aberto, suas**: decidir a I4 (medir antes?); decidir o caminho do celular para retomar; os textos do celular seguem sem a frase de época, e o codegen só entra quando houver texto novo.
+
 ### 2026-11-29 — Sessão 145 (P-49, rodada 16 no Warden: dois cartões para a linha bloqueada; warden#338 mesclado)
 
 - **Pedido**: "quero código, quais fazemos?". Dos quatro itens que você escolheu (A guard vivo, B saída para `/combos add` com 12+ provedores, C até 11 tokens, D jargão em PT) só B e D viraram código, numa tarefa só (plano aprovado em plan mode; 1 worker por vez, depois as mutações em ondas de 3).
