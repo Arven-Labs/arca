@@ -2,6 +2,16 @@
 
 Mais recente no topo.
 
+### 2026-11-29 — Sessão 142 (P-49, rodada 14 no Warden: o ADR 0003 implementado e o e2e de `on:false`; warden#319 e #317 mesclados; só registro, nenhum código no arca)
+
+- **Pedido**: "pode ser" para implementar o [warden ADR 0003](https://github.com/Arven-Labs/warden/blob/main/project/adr/0003-argumento-longo-de-comando-livre-nao-vai-ao-historico.md) com o T3 junto (plano aprovado em plan mode; dois workers em paralelo, escopos disjuntos).
+- **Mesclados** (detalhe no `SESSIONS.md` do Warden, rodada 14): [warden#319](https://github.com/Arven-Labs/warden/pull/319) (argumento de 12 ou mais tokens em `/folder`, `/combos add` e `/skills attach` fora do histórico e do cartão) e [warden#317](https://github.com/Arven-Labs/warden/pull/317) (e2e: com `on:false`, `rotationHalfDone` não mostra linha nem bloco). CI verde em cada um, lido por run e SHA. O T3 da Sessão 141 está fechado.
+- **O que a auditoria e a revisão acharam**: palavras coladas por vírgula, hífen ou ZWSP **sem espaço** são 1 token e passam; o texto do ADR e do comentário dizia que a vírgula era coberta, e só vale com espaço. **Decisão sua: corrigir o texto e aceitar o risco**, com teste de caracterização; o ADR 0003 ganhou uma "Atualização" (a contagem é só do argumento, sem o id nem a skill nem o arquivo). O cartão `arca.phrase_in_chat` é impreciso para argumento longo que não é frase (não diz que o comando não rodou); sem texto novo, aberto.
+- **Provas**: 7 mutações, todas pegas por teste, pelo nome, com `headSha` conferido (6 no #319, 1 no #317). Três workers de mutação caíram no limite de uso depois de empurrar; li os logs eu mesma. Um teste do `warden-bootstrap` (`a_name_taken_during_the_prompt_is_caught_after_it`, I/O de `/tmp`) caiu num run da L2, fora da mutação; "instável" é leitura, sem controle repetido.
+- **Em aberto, suas**: palavras coladas sem espaço; o cartão do argumento longo; chat do REPL e `run_plain` (risco aceito); `/skills attach` e `/combos add` com 11 ou menos tokens; I4 (ADR antes de código); o teste do `Drop` do guard e a pergunta do token no `/arca rotate resume`; o texto do aviso do celular e o `arca.rotationHalfDone`; o laço do REPL despachar o cartão não tem teste.
+
+---
+
 ### 2026-11-29 — Sessão 141 (P-49, rodada 13 no Warden: a frase em `/folder` e no laço simples, e o Cancelar do passo inicial; warden#302 e #304 mesclados; só registro, nenhum código no arca)
 
 - **Pedido**: "equipe e vamos no p49". Objetivo da rodada (decidido em plan mode): os restos pequenos sem cripto. Dos quatro itens oferecidos entraram a guarda do `/folder` e do `run_plain`, o Cancelar no passo `idle` e (T3, **não despachado**, esperava o merge do #302) o e2e de `status on:false` com `rotationHalfDone:true`. O item I4 (a retomada aceita qualquer frase BIP-39 válida) **ficou fora de propósito**: provar "é a mesma chave" exige persistir uma impressão da chave-alvo, o que é decisão de armazenamento e de cripto (§4); vai para ADR antes de código.
