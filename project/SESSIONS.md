@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-11-29 — Sessão 147 (P-49, I4: o caso (a) já estava provado e o caso (b) ganhou teste; warden#350 aguardando merge)
+
+- **Pedido**: "oq fazemos agora?" → você aprovou medir a hipótese do ADR 0004 (plan mode, individual).
+- **O que a leitura mostrou antes de escrever teste**: a hipótese "chave diferente é recusada com o manifest já publicado" **já estava provada** por `another_key_after_a_stop_is_refused_and_does_not_publish_over_the_first` (`arca_sync.rs`, CI da `main` verde): `NewerEpoch`, nada escrito. Eu a tinha chamado de "não medida" no ADR sem ler os testes (corrigido).
+- **Aguardando merge, CI verde em `d1e8077`** (CI, Web E2E, CI Private Files): [warden#350](https://github.com/Arven-Labs/warden/pull/350), um teste de caracterização (`characterization_a_resume_after_nothing_was_published_rotates_to_any_valid_phrase_typed`, em `arca_rotation_missing_vault.rs`) e a "Atualização" do ADR 0004. Caso (b): depois de uma recusa que não publica nada, `from_phrase` com **outra** frase válida termina a rotação para essa chave (sem aviso).
+- **Prova**: baseline verde em `459a994` (o teste apareceu `ok` no log). Mutação M1 (warden#351, fechado, branch apagada, `e39deab5`, run 46309583111): `confirm_detailed` recusa toda retomada por frase digitada; 18 testes caíram, lidos no log completo, incluindo o novo (no `expect`, com `WordMismatch`, a causa certa). M1 é larga: não prova que o teste separa "sem manifest publicado" de "com".
+- **Não verificado**: uma parada real antes de publicar (uma recusa por cofre vazio faz o papel, o código não as distingue); que nenhum caminho de produto ofereça "trocar para frase que já tenho"; o desktop e o celular com a opção 3.
+- **Em aberto, suas**: decidir a I4 (opção 1 aceitar, ou opção 3 recusar a retomada sem manifest da época nova: muda `warden-sync` e os três clientes, §4); o caminho do celular para retomar uma troca parada depois de publicar (Sessão 146).
+
 ### 2026-11-29 — Sessão 146 (P-49, individual: dois textos e o ADR 0004 da I4 no Warden; nenhum código; PRs aguardando merge)
 
 - **Pedido**: "equipe e continua no p49". Recomendei individual (2 a 3 tarefas pequenas, só texto e ADR; a regra da skill pede individual com menos de 3) e você escolheu individual, com os textos do celular, o `plain.phrase_blocked` e o ADR da I4. Plan mode, plano aprovado.
