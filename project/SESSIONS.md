@@ -2,6 +2,16 @@
 
 Mais recente no topo.
 
+### 2026-11-29 — Sessão 141 (P-49, rodada 13 no Warden: a frase em `/folder` e no laço simples, e o Cancelar do passo inicial; warden#302 e #304 mesclados; só registro, nenhum código no arca)
+
+- **Pedido**: "equipe e vamos no p49". Objetivo da rodada (decidido em plan mode): os restos pequenos sem cripto. Dos quatro itens oferecidos entraram a guarda do `/folder` e do `run_plain`, o Cancelar no passo `idle` e (T3, **não despachado**, esperava o merge do #302) o e2e de `status on:false` com `rotationHalfDone:true`. O item I4 (a retomada aceita qualquer frase BIP-39 válida) **ficou fora de propósito**: provar "é a mesma chave" exige persistir uma impressão da chave-alvo, o que é decisão de armazenamento e de cripto (§4); vai para ADR antes de código.
+- **Mesclados** (detalhe no `SESSIONS.md` do Warden, rodada 13): [warden#304](https://github.com/Arven-Labs/warden/pull/304) (`/folder <frase>` e a frase sozinha no `run_plain` fora do histórico e do modelo) e [warden#302](https://github.com/Arven-Labs/warden/pull/302) (botão "Cancelar a troca interrompida" no passo `idle`). CI verde em cada um, lido por run e SHA.
+- **O que a revisão e a auditoria acharam e foi corrigido**: o aviso do laço simples aconselhava `/arca rotate`, que não existe sem TTY (texto próprio `plain.phrase_blocked`, mais um teste de processo em `tests/cli.rs`); o Cancelar não limpava o banner de um confirm parcial (`setOutcome(null)`, com teste).
+- **Provas**: 9 mutações (um worker por mutação), todas pegas por teste, pelo nome e com `headSha` conferido. Duas previsões minhas estavam erradas (M3 e T2-A: caíram mais testes do que previ). Um teste do `warden-core` (`a_missing_folder…`, "Text file busy") caiu num run da M14; é leitura de flake, sem controle repetido.
+- **Em aberto, suas**: `/skills attach` e `/combos add` com a frase no histórico; frase deformada em `/folder`; `/folder <frase>` e `/arca rotate resume <frase>` no `run_plain` (só sem TTY); I4 (ADR); o teste do `Drop` do guard e a pergunta do token no `/arca rotate resume` (ambos mexem em `interactive.rs`); o texto `arca.rotationHalfDone` (incompleto com o botão novo); o texto do aviso do celular (`arcaModeEpochsIntro`).
+
+---
+
 ### 2026-11-28 — Sessão 140 (P-49: a colagem da frase testada num terminal real, num cofre descartável; só registro, nenhum código)
 
 - **Pedido**: "tô no pc, se são só no terminal vamos resolver isso". Dos itens "do seu PC" da Sessão 139, **o item do codegen não estava pendente**: `Remedy::VaultEmptied` **não existe** em nenhum arquivo Rust do Warden (o nome nos registros das Sessões 136 a 139 estava errado); a variante real é `Remedy::ClassEmptied`, e o celular já a trata (`ArcaRotationErrorKind::ClassEmptied`, `warden-mobile-bridge/src/api/arca_rotation.rs:62,102`), com o codegen commitado no #236 (`classEmptied` em `mobile/lib/src/rust/api/arca_rotation.dart:111`, `frb_generated.rs:2491`, `arcaRotationErrClassEmptied` em `app_localizations.dart`). Sai de "em aberto". Sobra do celular só o texto do aviso de época (`arcaModeEpochsIntro`, `app_en.arb:778`): ARB mais `flutter gen-l10n` no seu PC.
