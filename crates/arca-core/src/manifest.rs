@@ -153,8 +153,11 @@ pub fn validate_path(path: &str) -> Result<(), Error> {
 /// decisão do dono de 2026-11-30. Não barra a categoria inteira: ZWJ (`U+200D`, emoji composto) e
 /// ZWNJ (`U+200C`, persa e línguas indianas) são legítimos, e as marcas de direção `U+200E`,
 /// `U+200F` e `U+061C` ficam de fora porque aparecem em nomes em hebraico e árabe.
-fn is_spoofing_format_char(_c: char) -> bool {
-    false
+fn is_spoofing_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}' | '\u{2060}' | '\u{FEFF}'
+    )
 }
 
 fn validate_component(component: &str) -> Result<(), Error> {
