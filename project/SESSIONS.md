@@ -2,7 +2,9 @@
 
 Mais recente no topo.
 
-### 2026-11-30 — Sessão 153 (P-42b: barrar caracteres Unicode de spoofing em nomes; arca#248 aguardando medição e merge)
+### 2026-11-30 — Sessão 153 (P-42b: barrar caracteres Unicode de spoofing em nomes; arca#248 mesclado; resultado da medição não informado)
+
+- **Atualização (depois do merge)**: o dono mesclou o [arca#248](https://github.com/Arven-Labs/arca/pull/248) em 2026-11-30 19:10 UTC (`MERGED`, conferido com `gh pr view`; squash `2d3a4e5`). **Não me foi dito se a medição foi feita nem o que deu**, então ela segue "não verificada" para efeito deste registro; o título do commit na `main` ("NAO MESCLAR ate medir") ficou como estava. As linhas abaixo foram escritas antes do merge e dizem "aguardando medição e merge".
 
 - **Pedido**: "quero código" → você escolheu "outro item do PENDING"; li as linhas inteiras e conferi a premissa no código (P-19, P-20, P-21, P-42 e P-43 já estavam resolvidos; P-42b e P-44 abertos) → "pode ser" no P-42b. Individual, plan mode, plano aprovado. Lista escolhida: a da proposta do PENDING (opção a; LRM, RLM, ALM, ZWJ e ZWNJ passam).
 - **Aguardando medição e merge**: [arca#248](https://github.com/Arven-Labs/arca/pull/248) (rascunho, **não mesclar até medir**). `is_spoofing_format_char` e a checagem em `validate_path` (`manifest.rs`), motivo próprio `"format character"`; `SPEC-TECNICA.md` (regras de `path`) e o P-42b no PENDING atualizados. 5 testes novos: `spoofing_format_characters_are_rejected_in_any_component_and_position`, `a_name_that_reads_as_another_extension_is_refused_for_its_format_character`, `joiners_direction_marks_and_neighbours_of_the_banned_ranges_are_accepted` (manifest), `a_name_with_a_spoofing_format_character_is_skipped_with_its_own_reason` (scan) e `a_name_with_a_spoofing_format_character_is_never_restored` (engine).
