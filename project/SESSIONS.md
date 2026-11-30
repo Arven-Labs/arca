@@ -2,6 +2,16 @@
 
 Mais recente no topo.
 
+### 2026-11-30 — Sessão 152 (P-49, conferência por leitura do caminho "parear" / `/arca swap offer` do texto do remédio; sem código)
+
+- **Pedido**: "vamos de 1, individual" (a conferência do caminho). Investigação só de leitura, sem PR de código, sem rodar nada; você escolheu só registrar o resultado.
+- **Lido (warden, `main` em `2344dd0f`)**: o CLI manda `/arca sync` e, se aparecer época mais nova, `/arca swap offer` (`i18n/en.rs:413`); `cmd_arca_swap_offer` (`interactive.rs:4078`) recusa com `NothingNewer` quando `engine.pending()` está vazio. O celular manda o botão "Trocar a chave deste dispositivo pela mais nova", que é o `arca-mode-swap-replace` e só aparece com épocas pendentes. O desktop diz "pareie este dispositivo com ele" (`desktop/src/i18n/{en,pt-BR}/sync.ts`, `arca.rotationNothingToResume`); o botão que de fato troca a chave está na seção "Parear um dispositivo com a arca" (`ArcaPairSection.tsx:200`), só com `epochs.length > 0`, e `askToReplace` relê as épocas e recusa com `swapNothingNewer` se vazias.
+- **Conclusão**: o caminho existe nos três clientes. No desktop o texto é vago (nomeia a seção, não o botão, e não diz que ele depende de uma sincronização que registre a época nova); `role_for(has_key)` dá `Grant` a quem tem chave, então o "Start" comum da seção entrega a chave a um dispositivo novo, e não é ele que troca. "Pareie" é vocabulário do projeto (`arca.epochsHint`, o texto de `engine_failure` em `arca_sync.rs:1022`, o de `NewerEpoch`, o celular), com testes que fixam esse texto (`arca_rotation.rs:259`, `arca_sync.rs:1400`, `warden-server/tests/arca_mode.rs:1993`, `arca_mode_screen_test.dart:867`), então não mudei nada.
+- **Corrigi uma afirmação minha na própria sessão**: primeiro escrevi que o desktop "engana"; ao ler `hintGrant`, `role_for` e os outros usos de "pareie", reduzi para "vago".
+- **Decisão sua**: só registrar (sem PR de texto). A alternativa mais barata, se mudar de ideia: as 2 strings `arca.rotationNothingToResume` do desktop (sem teste que as fixe), nomeando o botão e a sincronização; o `hint` do núcleo (`arca_rotation.rs:109` e o teste em `:279`) só chega ao `detail` em inglês.
+- **Não verificado**: nada foi executado: o fluxo ponta a ponta (rotacionar num dispositivo, sincronizar no outro, trocar a chave) continua sem conferência rodando; se o ciclo automático do desktop registra a época nova a tempo de o botão aparecer (li só o gatilho `modeOn` do `epochs`, não o ciclo).
+- **Em aberto, suas**: ver a tela do celular no aparelho; o `hint` único para dois contextos; os limites do ADR 0004 (fail-open na leitura do store, época estrangeira reconhecida); T1 (CLI, `finish_arca_rotate`).
+
 ### 2026-11-30 — Sessão 151 (P-49, lacunas de teste T2 e T3; warden#384 e #385 aguardando merge)
 
 - **Pedido**: "vamos continuar em p49 e pode ser equipe". Recomendei individual (4 tarefas pequenas, só teste); você escolheu individual e o objetivo "fechar as lacunas de teste". Plan mode, plano aprovado. T1 (CLI) ficou "não verificado" por decisão sua.
