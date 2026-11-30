@@ -2099,10 +2099,9 @@ fn mark_committed(
 /// Fecha um `apply` que já trocou tudo: apaga os originais de lado e, só então, os diários.
 /// Se algum original não saiu (P-44), os diários `committed` ficam e o `recover` termina.
 fn close_apply(planned: &[Planned], roots: &[PathBuf]) {
-    if finish(planned) {
-        for root in roots {
-            Journal::remove(root);
-        }
+    finish(planned);
+    for root in roots {
+        Journal::remove(root);
     }
 }
 
