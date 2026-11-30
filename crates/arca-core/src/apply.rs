@@ -387,7 +387,9 @@ fn sync_parents(planned: &[Planned]) -> Result<(), EngineError> {
 
 /// Depois do sucesso: apaga os originais postos de lado e as pastas que as remoções
 /// esvaziaram (nunca a raiz). O commit já valeu; devolve `false` se algum original de lado não
-/// pôde ser apagado (P-44), para quem chama manter o diário e deixar o `recover` terminar.
+/// pôde ser apagado, ou se a pasta de um `Update`/`Remove` não pôde ser aberta e não dá para saber
+/// (P-44), para quem chama manter o diário e deixar o `recover` terminar. `NotFound` e pasta que
+/// sumiu contam como limpo; `Create` não tem original de lado e nunca marca sujo.
 pub(crate) fn finish(planned: &[Planned]) -> bool {
     let mut clean = true;
     for p in planned {
