@@ -618,6 +618,50 @@ mod tests {
         assert_eq!(fs::read_dir(root).unwrap().count(), 1);
     }
 
+    /// P-44 (caracterização, passa na `main`): se o `unlink` do original de lado falha depois do
+    /// commit, `finish` o ignora (`let _`) e o `.arca-old-<n>` sobra, legível e com o conteúdo
+    /// antigo. O `apply` seguinte reaproveita o mesmo `n` e é recusado com `Io(AlreadyExists)`
+    /// (erro cru, sem dizer o que fazer), e o original que sobrou continua lá. O teste fixa o que
+    /// acontece hoje; a correção (devolver o erro, ou mover a sobra) é decisão do dono.
+    /// A falha do `unlink` é provocada tirando a escrita da pasta, só em Unix e fora de root.
+    #[cfg(unix)]
+    #[test]
+    fn a_leftover_old_file_that_finish_could_not_remove_blocks_the_next_apply() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let root = dir.path();
+        fs::write(root.join("a.md"), b"original").unwrap();
+        let p = planned(Kind::Update, root, "a.md", Some(b"original"));
+        let mut log = Vec::new();
+        stage(&mut log, &p, b"novo").unwrap();
+        commit(&mut log, std::slice::from_ref(&p)).unwrap();
+
+        fs::set_permissions(root, fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::write(root.join("sonda"), b"").is_ok() {
+            // rodando como root: a permissão não barra o `unlink`, o teste não prova nada
+            fs::remove_file(root.join("sonda")).unwrap();
+            fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        finish(std::slice::from_ref(&p));
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // `finish` não devolve nada: o original antigo ficou ao lado, legível
+        assert_eq!(fs::read(root.join("a.md")).unwrap(), b"novo");
+        assert_eq!(fs::read(root.join(".arca-old-0")).unwrap(), b"original");
+
+        // o apply seguinte (mesmo `n`) é recusado e não toca em nada
+        let next = planned(Kind::Update, root, "a.md", Some(b"novo"));
+        let mut next_log = Vec::new();
+        stage(&mut next_log, &next, b"mais novo").unwrap();
+        let result = commit(&mut next_log, std::slice::from_ref(&next));
+        assert_eq!(result, Err(EngineError::Io(io::ErrorKind::AlreadyExists)));
+        undo_all(next_log);
+        assert_eq!(fs::read(root.join("a.md")).unwrap(), b"novo");
+        assert_eq!(fs::read(root.join(".arca-old-0")).unwrap(), b"original");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2, "sem outras sobras");
+    }
+
     // ---------- auditoria: desfazer sem sobrescrever (I-1) ----------
 
     /// A pessoa recriou `a.md` (um editor que salva por rename, por exemplo) enquanto o original
