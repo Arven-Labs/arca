@@ -1505,10 +1505,7 @@ impl<S: BlobStore> Engine<S> {
             return Err(abandon(log, e, journals).await);
         }
         run(move || {
-            finish(&planned);
-            for root in &journals.roots {
-                Journal::remove(root);
-            }
+            close_apply(&planned, &journals.roots);
             Ok(())
         })
         .await?;
@@ -2095,6 +2092,15 @@ fn mark_committed(
         journal.save(root)?;
     }
     Ok(())
+}
+
+/// Fecha um `apply` que já trocou tudo: apaga os originais de lado e, só então, os diários.
+/// Se algum original não saiu (P-44), os diários `committed` ficam e o `recover` termina.
+fn close_apply(planned: &[Planned], roots: &[PathBuf]) {
+    finish(planned);
+    for root in roots {
+        Journal::remove(root);
+    }
 }
 
 /// Desfaz o diário em memória e, se o disco ficou limpo, apaga o diário em disco. Se a tarefa
@@ -6235,6 +6241,131 @@ mod tests {
                 .join(format!(".arca-kept-{}", &sha(b"1").to_string()[..16]))]
         );
         assert_eq!(fs::read(h.target.join("a.md")).unwrap(), b"da pessoa");
+    }
+
+    /// P-44: deixa `target` logo depois do commit de `a.md` (1 → 2), com o diário `committed` e o
+    /// original em `.arca-old-0`; falta só o que `close_apply` faz.
+    fn committed_apply(target: &Path) -> Vec<Planned> {
+        let entry = |data: &[u8]| FileEntry {
+            path: "a.md".to_string(),
+            class: Class::Vault,
+            blob: Hash32([0u8; 32]),
+            size: data.len() as u64,
+            sha256: sha(data),
+        };
+        let (planned, _) = plan(vec![Item {
+            kind: Kind::Update,
+            root: target.to_path_buf(),
+            dest: target.join("a.md"),
+            from: Some(entry(b"1")),
+            to: Some(entry(b"2")),
+        }])
+        .unwrap();
+        let mut journal = Journal::open(target, &planned);
+        journal.phase = Phase::Committed;
+        journal.save(target).unwrap();
+        let mut log = Vec::new();
+        stage(&mut log, &planned[0], b"2").unwrap();
+        commit(&mut log, &planned).unwrap();
+        planned
+    }
+
+    /// Tira a escrita da pasta; `false` se rodando como root (a permissão não barra nada).
+    #[cfg(unix)]
+    fn lock_folder(dir: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::write(dir.join("sonda"), b"").is_ok() {
+            fs::remove_file(dir.join("sonda")).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+            return false;
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    fn unlock_folder(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// P-44, caminho feliz: nada falhou, o original de lado e o diário saem.
+    #[test]
+    fn close_apply_removes_the_old_file_and_the_journal_when_nothing_fails() {
+        let dir = TempDir::new();
+        let target = dir.path();
+        write(target, "a.md", b"1");
+        let planned = committed_apply(target);
+        close_apply(&planned, &[target.to_path_buf()]);
+        assert!(!Journal::exists(target), "o diário devia ter saído");
+        assert_eq!(fs::read(target.join("a.md")).unwrap(), b"2");
+        no_leftovers(&tree(target));
+        assert!(!target.join(".arca-old-0").exists());
+    }
+
+    /// P-44: o `unlink` do original de lado falhou, então o diário `committed` FICA (é o único
+    /// atestado de que o `.arca-old-0` é nosso); o `apply` seguinte é `Interrupted` e não toca em
+    /// nada; o `recover` termina a limpeza quando a pasta volta a deixar, e a pasta volta a
+    /// ser aplicável.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_cleanup_keeps_the_journal_and_recover_finishes_it() {
+        let h = hist().await;
+        let target = h.target.clone();
+        let planned = committed_apply(&target);
+        if !lock_folder(&target) {
+            return;
+        }
+        close_apply(&planned, &[target.clone()]);
+        unlock_folder(&target);
+
+        assert!(Journal::exists(&target), "o diário devia ter ficado");
+        assert_eq!(fs::read(target.join(".arca-old-0")).unwrap(), b"1");
+        let eng = h.rig.engine("pc");
+        let roots = vault_only(&target);
+        let before = tree(&target);
+        assert_eq!(
+            eng.apply(Some(&h.v1), &h.v2, &roots).await,
+            Err(EngineError::Interrupted)
+        );
+        assert_eq!(tree(&target), before, "o apply recusado não toca em nada");
+
+        let recovered = eng.recover(&roots).await.unwrap();
+        assert_eq!(recovered.completed, 1);
+        assert_eq!(recovered.kept, Vec::<PathBuf>::new());
+        assert!(!Journal::exists(&target));
+        assert!(!target.join(".arca-old-0").exists());
+        assert_eq!(fs::read(target.join("a.md")).unwrap(), b"2");
+        assert_eq!(eng.recover(&roots).await, Ok(Recovered::default()));
+    }
+
+    /// P-44: se a pessoa editou o destino entre a falha e o `recover`, a recuperação não apaga o
+    /// original de lado: move para `.arca-kept-*` e deixa o arquivo dela.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_cleanup_then_an_edited_destination_is_kept_not_deleted() {
+        let h = hist().await;
+        let target = h.target.clone();
+        let planned = committed_apply(&target);
+        if !lock_folder(&target) {
+            return;
+        }
+        close_apply(&planned, &[target.clone()]);
+        unlock_folder(&target);
+        fs::write(target.join("a.md"), b"da pessoa").unwrap();
+
+        let recovered = h
+            .rig
+            .engine("pc")
+            .recover(&vault_only(&target))
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered.kept,
+            vec![target.join(format!(".arca-kept-{}", &sha(b"1").to_string()[..16]))]
+        );
+        assert_eq!(fs::read(target.join("a.md")).unwrap(), b"da pessoa");
+        assert!(!target.join(".arca-old-0").exists());
     }
 
     /// P-33 item 5, ponta a ponta: o que a recuperação deixou em `.arca-kept-*` aparece em
