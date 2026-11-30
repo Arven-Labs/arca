@@ -395,9 +395,10 @@ pub(crate) fn finish(planned: &[Planned]) -> bool {
             Ok(Some(folder)) => folder,
             // a pasta sumiu: o original de lado foi junto
             Ok(None) => continue,
-            // não deu para abrir (link trocado, erro): não dá para saber se o original saiu
+            // não deu para abrir (link trocado, erro): num `Update`/`Remove` não dá para saber se
+            // o original saiu; um `Create` não tem original de lado, então não há o que limpar
             Err(_) => {
-                clean = false;
+                clean &= p.kind == Kind::Create;
                 continue;
             }
         };
@@ -630,6 +631,36 @@ mod tests {
         assert!(finish(std::slice::from_ref(&p)), "nada falhou");
         assert_eq!(fs::read(root.join("a.md")).unwrap(), b"novo");
         assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+
+    /// P-44: depois do commit, a pasta-pai virou um link. Num `Create` não há original de lado a
+    /// limpar, então `finish` continua dizendo que limpou (senão o diário ficaria retido, e o
+    /// `recover` falharia com o mesmo link, travando o sync por nada).
+    #[cfg(unix)]
+    #[test]
+    fn finish_ignores_a_create_whose_folder_became_a_link() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("sub")).unwrap();
+        let p = planned(Kind::Create, root, "sub/x.md", None);
+        assert!(
+            finish(std::slice::from_ref(&p)),
+            "Create não tem o que limpar"
+        );
+    }
+
+    /// P-44: o mesmo link num `Update` não deixa saber se o original de lado saiu: `finish`
+    /// avisa (o diário fica e o `recover` recusa até a pessoa consertar a pasta).
+    #[cfg(unix)]
+    #[test]
+    fn finish_reports_an_update_whose_folder_became_a_link() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("sub")).unwrap();
+        let p = planned(Kind::Update, root, "sub/a.md", Some(b"x"));
+        assert!(!finish(std::slice::from_ref(&p)), "não dá para saber");
     }
 
     /// P-44: um original de lado que já não existe (outro `recover`, a pessoa) não é falha.

@@ -155,7 +155,9 @@ pub enum EngineError {
     )]
     OriginalKept,
     /// Há um diário de `apply` numa pasta de classe: um `apply` anterior foi interrompido no
-    /// meio da troca de arquivos. Nada foi lido nem escrito; chame `Engine::recover` antes.
+    /// meio da troca de arquivos, ou terminou a troca mas não conseguiu apagar um original de
+    /// lado (`.arca-old-<n>`, P-44) e deixou o diário `committed` para o `recover` terminar.
+    /// Nada foi lido nem escrito; chame `Engine::recover` antes.
     #[error("an interrupted apply left a journal; run recover first")]
     Interrupted,
     /// O diário de `apply` existe mas não é válido (ilegível, grande demais, versão desconhecida,
@@ -6341,6 +6343,38 @@ mod tests {
         assert!(!sub.join(".arca-old-0").exists());
         assert_eq!(fs::read(sub.join("c.md")).unwrap(), b"2");
         assert_eq!(eng.recover(&roots).await, Ok(Recovered::default()));
+    }
+
+    /// P-44: se a causa do `unlink` falho continua quando o `recover` roda (pasta ainda sem
+    /// escrita), o `recover` recusa e o diário FICA com a sobra; sem isso a sobra ficaria sem
+    /// diário e sem aviso. Quando a pasta volta a deixar, o `recover` seguinte termina.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recover_keeps_the_journal_while_the_old_file_still_cannot_be_removed() {
+        let h = hist().await;
+        let target = h.target.clone();
+        let planned = committed_apply(&target);
+        let sub = target.join("sub");
+        if !lock_folder(&sub) {
+            return;
+        }
+        close_apply(&planned, std::slice::from_ref(&target));
+        let eng = h.rig.engine("pc");
+        let roots = vault_only(&target);
+
+        let result = eng.recover(&roots).await;
+        unlock_folder(&sub);
+        assert_eq!(
+            result,
+            Err(EngineError::Io(io::ErrorKind::PermissionDenied))
+        );
+        assert!(Journal::exists(&target), "o diário devia ter ficado");
+        assert_eq!(fs::read(sub.join(".arca-old-0")).unwrap(), b"1");
+
+        let recovered = eng.recover(&roots).await.unwrap();
+        assert_eq!(recovered.completed, 1);
+        assert!(!Journal::exists(&target));
+        assert!(!sub.join(".arca-old-0").exists());
     }
 
     /// P-44: se a pessoa editou o destino entre a falha e o `recover`, a recuperação não apaga o
