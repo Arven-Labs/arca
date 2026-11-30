@@ -337,6 +337,26 @@ mod tests {
         assert!(skipped.iter().all(|(_, r)| !r.is_empty()));
     }
 
+    /// P-42b: um arquivo local cujo nome tem um caractere de direção ou invisível não entra no
+    /// snapshot (o manifest recusaria o nome): é pulado com o motivo, sem derrubar a varredura.
+    #[test]
+    fn a_name_with_a_spoofing_format_character_is_skipped_with_its_own_reason() {
+        let tmp = TempDir::new();
+        write(tmp.path(), "ok.md", b"1");
+        write(tmp.path(), "fatura-\u{202E}fdp.exe", b"2");
+        write(tmp.path(), "sub/a\u{200B}b.md", b"3");
+
+        let scan = scan_class(Class::Vault, tmp.path()).unwrap();
+        assert_eq!(paths(&scan), ["ok.md"]);
+        assert_eq!(
+            reasons(&scan),
+            [
+                ("fatura-\u{202E}fdp.exe", "format character"),
+                ("sub/a\u{200B}b.md", "format character")
+            ]
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_name_that_is_not_utf8_is_skipped_not_fatal() {
