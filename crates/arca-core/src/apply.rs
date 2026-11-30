@@ -181,7 +181,7 @@ pub(crate) fn sha_in(folder: &Folder, name: &str) -> Result<Option<Hash32>, Engi
 pub(crate) fn absent_in(folder: &Folder, name: &str) -> Result<(), EngineError> {
     match folder.stat(name) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Ok(_) => Err(EngineError::Io(io::ErrorKind::AlreadyExists)),
+        Ok(_) => Err(EngineError::LocalChanges),
         Err(e) => Err(io_error(e)),
     }
 }
