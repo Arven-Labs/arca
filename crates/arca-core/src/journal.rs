@@ -312,7 +312,7 @@ fn remove_aside(folder: &Folder, name: &str) -> Result<(), EngineError> {
     match folder.unlink(name) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(io_error(e)),
+        Err(_) => Ok(()),
     }
 }
 
