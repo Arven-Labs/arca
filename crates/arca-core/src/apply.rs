@@ -398,7 +398,6 @@ pub(crate) fn finish(planned: &[Planned]) -> bool {
             // não deu para abrir (link trocado, erro): num `Update`/`Remove` não dá para saber se
             // o original saiu; um `Create` não tem original de lado, então não há o que limpar
             Err(_) => {
-                clean &= p.kind == Kind::Create;
                 continue;
             }
         };
