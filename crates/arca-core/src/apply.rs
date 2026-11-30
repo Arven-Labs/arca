@@ -405,7 +405,7 @@ pub(crate) fn finish(planned: &[Planned]) -> bool {
         if matches!(p.kind, Kind::Update | Kind::Remove) {
             match folder.unlink(&old_name(p.n)) {
                 Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => clean = false,
                 Err(_) => clean = false,
             }
         }
