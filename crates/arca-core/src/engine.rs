@@ -6243,11 +6243,13 @@ mod tests {
         assert_eq!(fs::read(h.target.join("a.md")).unwrap(), b"da pessoa");
     }
 
-    /// P-44: deixa `target` logo depois do commit de `a.md` (1 → 2), com o diário `committed` e o
-    /// original em `.arca-old-0`; falta só o que `close_apply` faz.
+    /// P-44: deixa `target` logo depois do commit de `sub/c.md` (1 → 2), com o diário `committed`
+    /// na raiz e o original em `sub/.arca-old-0`; falta só o que `close_apply` faz. O arquivo fica
+    /// numa subpasta para um teste poder travar só ela: o diário mora na raiz, e travar a raiz
+    /// faria o `Journal::remove` falhar junto e esconderia o que se quer provar.
     fn committed_apply(target: &Path) -> Vec<Planned> {
         let entry = |data: &[u8]| FileEntry {
-            path: "a.md".to_string(),
+            path: "sub/c.md".to_string(),
             class: Class::Vault,
             blob: Hash32([0u8; 32]),
             size: data.len() as u64,
@@ -6256,7 +6258,7 @@ mod tests {
         let (planned, _) = plan(vec![Item {
             kind: Kind::Update,
             root: target.to_path_buf(),
-            dest: target.join("a.md"),
+            dest: target.join("sub/c.md"),
             from: Some(entry(b"1")),
             to: Some(entry(b"2")),
         }])
@@ -6294,13 +6296,13 @@ mod tests {
     fn close_apply_removes_the_old_file_and_the_journal_when_nothing_fails() {
         let dir = TempDir::new();
         let target = dir.path();
-        write(target, "a.md", b"1");
+        write(target, "sub/c.md", b"1");
         let planned = committed_apply(target);
         close_apply(&planned, &[target.to_path_buf()]);
         assert!(!Journal::exists(target), "o diário devia ter saído");
-        assert_eq!(fs::read(target.join("a.md")).unwrap(), b"2");
+        assert_eq!(fs::read(target.join("sub/c.md")).unwrap(), b"2");
         no_leftovers(&tree(target));
-        assert!(!target.join(".arca-old-0").exists());
+        assert!(!target.join("sub/.arca-old-0").exists());
     }
 
     /// P-44: o `unlink` do original de lado falhou, então o diário `committed` FICA (é o único
@@ -6313,14 +6315,15 @@ mod tests {
         let h = hist().await;
         let target = h.target.clone();
         let planned = committed_apply(&target);
-        if !lock_folder(&target) {
+        let sub = target.join("sub");
+        if !lock_folder(&sub) {
             return;
         }
         close_apply(&planned, std::slice::from_ref(&target));
-        unlock_folder(&target);
+        unlock_folder(&sub);
 
         assert!(Journal::exists(&target), "o diário devia ter ficado");
-        assert_eq!(fs::read(target.join(".arca-old-0")).unwrap(), b"1");
+        assert_eq!(fs::read(sub.join(".arca-old-0")).unwrap(), b"1");
         let eng = h.rig.engine("pc");
         let roots = vault_only(&target);
         let before = tree(&target);
@@ -6334,8 +6337,8 @@ mod tests {
         assert_eq!(recovered.completed, 1);
         assert_eq!(recovered.kept, Vec::<PathBuf>::new());
         assert!(!Journal::exists(&target));
-        assert!(!target.join(".arca-old-0").exists());
-        assert_eq!(fs::read(target.join("a.md")).unwrap(), b"2");
+        assert!(!sub.join(".arca-old-0").exists());
+        assert_eq!(fs::read(sub.join("c.md")).unwrap(), b"2");
         assert_eq!(eng.recover(&roots).await, Ok(Recovered::default()));
     }
 
@@ -6347,12 +6350,13 @@ mod tests {
         let h = hist().await;
         let target = h.target.clone();
         let planned = committed_apply(&target);
-        if !lock_folder(&target) {
+        let sub = target.join("sub");
+        if !lock_folder(&sub) {
             return;
         }
         close_apply(&planned, std::slice::from_ref(&target));
-        unlock_folder(&target);
-        fs::write(target.join("a.md"), b"da pessoa").unwrap();
+        unlock_folder(&sub);
+        fs::write(sub.join("c.md"), b"da pessoa").unwrap();
 
         let recovered = h
             .rig
@@ -6362,10 +6366,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             recovered.kept,
-            vec![target.join(format!(".arca-kept-{}", &sha(b"1").to_string()[..16]))]
+            vec![sub.join(format!(".arca-kept-{}", &sha(b"1").to_string()[..16]))]
         );
-        assert_eq!(fs::read(target.join("a.md")).unwrap(), b"da pessoa");
-        assert!(!target.join(".arca-old-0").exists());
+        assert_eq!(fs::read(sub.join("c.md")).unwrap(), b"da pessoa");
+        assert!(!sub.join(".arca-old-0").exists());
     }
 
     /// P-33 item 5, ponta a ponta: o que a recuperação deixou em `.arca-kept-*` aparece em
