@@ -393,7 +393,7 @@ pub(crate) fn finish(planned: &[Planned]) {
             continue;
         };
         if matches!(p.kind, Kind::Update | Kind::Remove) {
-            let _ = folder.unlink(&old_name(p.n));
+            folder.unlink(&old_name(p.n)).unwrap();
         }
         if p.kind == Kind::Remove {
             remove_emptied_folders(&p.root, &p.dest);
