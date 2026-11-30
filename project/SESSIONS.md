@@ -2,6 +2,19 @@
 
 Mais recente no topo.
 
+### 2026-11-30 — Sessão 151 (P-49, lacunas de teste T2 e T3; warden#384 e #385 aguardando merge)
+
+- **Pedido**: "vamos continuar em p49 e pode ser equipe". Recomendei individual (4 tarefas pequenas, só teste); você escolheu individual e o objetivo "fechar as lacunas de teste". Plan mode, plano aprovado. T1 (CLI) ficou "não verificado" por decisão sua.
+- **Já estava mesclado (o registro da Sessão 150 estava defasado)**: warden#366 (celular) e #378 (`cause()`), conferidos com `gh pr view`.
+- **Aguardando merge, CI verde nos commits de código** (CI, CI Private Files; Web E2E só no #384): [#384](https://github.com/Arven-Labs/warden/pull/384) `b1e02ca` (`rotating_to_the_key_already_in_use_is_refused` passa a afirmar `Remedy::SameKey`; antes só `Refused(_)`) e [#385](https://github.com/Arven-Labs/warden/pull/385) `8243050` (o teste `no way to rotate with the mode off…` remonta a árvore entre os 3 trechos e afirma uma premissa positiva em cada um) mais um commit só de docs (`f44c628`, atualização do ADR 0004 do Warden; CI dele conferido abaixo). Ordem de merge: qualquer; arquivos disjuntos.
+- **Provas (nomes lidos no log completo, `headSha` conferido; todas caíram em Tests, nenhuma no compilador ou clippy)**:
+  - T3-M1 (a guarda `!= current_key` de `arca_sync.rs:322` vira `!= [0u8; 32]`): contra o teste **novo** (#386) caíram `rotating_to_the_key_already_in_use_is_refused`, `resuming_a_change_that_already_finished_…` e `api::arca_rotation::tests::resuming_with_the_phrase_of_a_rotation_that_finished_says_the_key_is_already_in_use`; contra o teste **antigo** na `main` (#389) o `rotating_to_the_key_…` ficou `ok` e só os outros dois caíram. Prova que o `SameKey` acrescenta algo.
+  - T2: M2 (bloco da troca de chave com `_on || hub`, #387) caiu 4 testes, incluindo o novo no trecho "mode off"; M3 (`_on && (hub || _on)`, #388) caiu 3, incluindo o novo em "no token for the hub". Esses dois trechos já tinham teste. M4 (botão de trocar a chave também com época pendente): contra a `main` (#390) o teste antigo **passou** (caíram 3 outros), e contra o novo (#391) caiu o novo na asserção "this device holds the old key". Isso prova que o trecho 2 do teste antigo era vácuo.
+  - Todos os PRs de mutação e controle (#386 a #391) foram fechados com a branch remota apagada.
+- **Erros de previsão meus**: na T3-M1 previ só o teste novo e caíram 3 (não fiz `grep` do valor nos outros arquivos); nas M2 e M3 previ só o teste novo e caíram 4 e 3, porque os testes de botões de troca vizinhos passam pelas mesmas condições.
+- **Não verificado**: T1: `finish_arca_rotate` pede `CliTerminal` (`Terminal<CrosstermBackend<Stdout>>`), então o `resuming` passado nas 3 chamadas (`interactive.rs:4433`, `:4452`, `:4456`) segue sem teste, e uma mutação nele sobreviveria; `unused_variables` em `current_key` nas mutações T3 (aviso, o CI do Warden não usa `-D warnings`); a tela no aparelho; o caminho "parear" / `/arca swap offer`.
+- **Em aberto, suas**: mesclar #384 e #385 (rascunhos: `gh pr ready N -R Arven-Labs/warden; gh pr merge N -R Arven-Labs/warden --squash`); ver a tela do celular; conferir o caminho "parear"; `hint` único para dois contextos; limites do ADR 0004 (fail-open na leitura do store, época estrangeira reconhecida). Branches locais do warden para você apagar (comando na resposta).
+
 ### 2026-11-30 — Sessão 150 (P-49, S1: o corte do hint do remédio vira `RotationFailure::cause()` no núcleo; warden#378 aguardando merge)
 
 - **Pedido**: "vamos continuar no p49 em código". O item de código que sobrava era o S1 (a decisão "aceitar ou tratar" da Sessão 148); recomendei tratar e você aprovou o plano (plan mode, individual).
