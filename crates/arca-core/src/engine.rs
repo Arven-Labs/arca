@@ -6377,6 +6377,40 @@ mod tests {
         assert!(!sub.join(".arca-old-0").exists());
     }
 
+    /// P-44: se nem dá para conferir se o original de lado existe (`stat` falha com erro que não
+    /// é "não existe", aqui a subpasta sem permissão de busca), o `recover` recusa e o diário
+    /// FICA; tratar o erro como "não há original" apagaria o diário e deixaria a sobra sem aviso.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recover_keeps_the_journal_when_the_old_file_cannot_even_be_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = hist().await;
+        let target = h.target.clone();
+        let _ = committed_apply(&target);
+        let sub = target.join("sub");
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o600)).unwrap();
+        if fs::metadata(sub.join("c.md")).is_ok() {
+            // rodando como root: a permissão não barra o `stat`, o teste não prova nada
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let eng = h.rig.engine("pc");
+        let roots = vault_only(&target);
+        let result = eng.recover(&roots).await;
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            result,
+            Err(EngineError::Io(io::ErrorKind::PermissionDenied))
+        );
+        assert!(Journal::exists(&target), "o diário devia ter ficado");
+        assert_eq!(fs::read(sub.join(".arca-old-0")).unwrap(), b"1");
+
+        let recovered = eng.recover(&roots).await.unwrap();
+        assert_eq!(recovered.completed, 1);
+        assert!(!Journal::exists(&target));
+        assert!(!sub.join(".arca-old-0").exists());
+    }
+
     /// P-44: se a pessoa editou o destino entre a falha e o `recover`, a recuperação não apaga o
     /// original de lado: move para `.arca-kept-*` e deixa o arquivo dela.
     #[cfg(unix)]
