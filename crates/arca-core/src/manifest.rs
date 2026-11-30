@@ -134,7 +134,13 @@ pub fn validate_path(path: &str) -> Result<(), Error> {
     {
         return Err(Error::InvalidPath("forbidden character"));
     }
-    if path.chars().any(is_spoofing_format_char) {
+    if path
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .any(is_spoofing_format_char)
+    {
         return Err(Error::InvalidPath("format character"));
     }
     if !is_nfc(path) {
