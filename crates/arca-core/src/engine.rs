@@ -6316,7 +6316,7 @@ mod tests {
         if !lock_folder(&target) {
             return;
         }
-        close_apply(&planned, &[target.clone()]);
+        close_apply(&planned, std::slice::from_ref(&target));
         unlock_folder(&target);
 
         assert!(Journal::exists(&target), "o diário devia ter ficado");
@@ -6350,7 +6350,7 @@ mod tests {
         if !lock_folder(&target) {
             return;
         }
-        close_apply(&planned, &[target.clone()]);
+        close_apply(&planned, std::slice::from_ref(&target));
         unlock_folder(&target);
         fs::write(target.join("a.md"), b"da pessoa").unwrap();
 
