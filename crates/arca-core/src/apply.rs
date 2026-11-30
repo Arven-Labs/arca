@@ -389,12 +389,24 @@ fn sync_parents(planned: &[Planned]) -> Result<(), EngineError> {
 /// esvaziaram (nunca a raiz). O commit já valeu; devolve `false` se algum original de lado não
 /// pôde ser apagado (P-44), para quem chama manter o diário e deixar o `recover` terminar.
 pub(crate) fn finish(planned: &[Planned]) -> bool {
+    let mut clean = true;
     for p in planned {
-        let Ok(Some(folder)) = open_parent(&p.root, &p.dest) else {
-            continue;
+        let folder = match open_parent(&p.root, &p.dest) {
+            Ok(Some(folder)) => folder,
+            // a pasta sumiu: o original de lado foi junto
+            Ok(None) => continue,
+            // não deu para abrir (link trocado, erro): não dá para saber se o original saiu
+            Err(_) => {
+                clean = false;
+                continue;
+            }
         };
         if matches!(p.kind, Kind::Update | Kind::Remove) {
-            let _ = folder.unlink(&old_name(p.n));
+            match folder.unlink(&old_name(p.n)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => clean = false,
+            }
         }
         if p.kind == Kind::Remove {
             remove_emptied_folders(&p.root, &p.dest);
@@ -403,7 +415,7 @@ pub(crate) fn finish(planned: &[Planned]) -> bool {
     // para o `.arca-old-<n>` apagado não reaparecer depois de uma queda e travar o próximo
     // `apply` (P-33 item 3); melhor esforço, o commit já valeu
     let _ = sync_parents(planned);
-    true
+    clean
 }
 
 /// Remove as pastas que a remoção de `dest` esvaziou, de baixo para cima, nunca a raiz. Cada uma
