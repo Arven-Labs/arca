@@ -5621,6 +5621,37 @@ mod tests {
         }
     }
 
+    /// P-42b: o `restore` de um manifest autenticado com um nome que engana a leitura (controle de
+    /// direção, invisível) recusa o manifest inteiro e não grava nada, em qualquer componente.
+    #[tokio::test]
+    async fn a_name_with_a_spoofing_format_character_is_never_restored() {
+        let h = hist().await;
+        for spoofed in [
+            "fatura-\u{202E}fdp.exe",
+            "sub\u{200B}/c.md",
+            "a/b\u{FEFF}.md",
+        ] {
+            let forged = put_forged_raw(&h.rig, |m| {
+                m.files[0].path = spoofed.to_string();
+                m.files
+                    .sort_by(|a, b| (a.class, &a.path).cmp(&(b.class, &b.path)));
+            })
+            .await;
+            let target = h.rig.dir("restaurado");
+            let result = h
+                .rig
+                .engine("pc")
+                .restore(&forged, &vault_only(&target))
+                .await;
+            assert_eq!(
+                result.err(),
+                Some(EngineError::Object(Error::InvalidPath("format character"))),
+                "{spoofed:?}"
+            );
+            assert!(tree(&target).is_empty(), "{spoofed:?}: {:?}", tree(&target));
+        }
+    }
+
     /// Se o desfazer não pôde devolver o original porque a pessoa recriou o arquivo, o erro
     /// diz isso (e o original continua ao lado), em vez do erro que provocou a volta.
     #[tokio::test]

@@ -134,6 +134,9 @@ pub fn validate_path(path: &str) -> Result<(), Error> {
     {
         return Err(Error::InvalidPath("forbidden character"));
     }
+    if path.chars().any(is_spoofing_format_char) {
+        return Err(Error::InvalidPath("format character"));
+    }
     if !is_nfc(path) {
         return Err(Error::InvalidPath("not in Unicode NFC"));
     }
@@ -142,6 +145,19 @@ pub fn validate_path(path: &str) -> Result<(), Error> {
         validate_component(component)?;
     }
     Ok(())
+}
+
+/// Caractere de formatação Unicode (categoria Cf) que serve para enganar quem lê um nome de
+/// arquivo (P-42b): controles de direção (`U+202A..=U+202E`, `U+2066..=U+2069`: um nome que termina
+/// em `.exe` aparece como `.pdf`) e os invisíveis `U+200B`, `U+2060` e `U+FEFF`. A lista é da
+/// decisão do dono de 2026-11-30. Não barra a categoria inteira: ZWJ (`U+200D`, emoji composto) e
+/// ZWNJ (`U+200C`, persa e línguas indianas) são legítimos, e as marcas de direção `U+200E`,
+/// `U+200F` e `U+061C` ficam de fora porque aparecem em nomes em hebraico e árabe.
+fn is_spoofing_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}' | '\u{2060}' | '\u{FEFF}'
+    )
 }
 
 fn validate_component(component: &str) -> Result<(), Error> {
@@ -545,6 +561,76 @@ mod tests {
         ] {
             assert_eq!(validate_path(p), Ok(()), "should accept {p:?}");
         }
+    }
+
+    /// P-42b: os caracteres de formatação que enganam a leitura de um nome (controles de direção e
+    /// invisíveis) nunca entram num manifest, no começo, no meio ou no fim de qualquer componente.
+    /// A lista é a de `PENDING.md` (P-42b), na decisão de 2026-11-30. Coleta todas as falhas e
+    /// afirma no fim, para um caractere que passa não esconder os outros.
+    #[test]
+    fn spoofing_format_characters_are_rejected_in_any_component_and_position() {
+        let banned = [
+            '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}', '\u{200B}', '\u{2060}', '\u{FEFF}',
+        ];
+        let mut passed = Vec::new();
+        for c in banned {
+            for p in [
+                format!("{c}a.md"),
+                format!("a{c}b.md"),
+                format!("a.md{c}"),
+                format!("dir{c}/x.md"),
+                format!("dir/{c}sub/x.md"),
+            ] {
+                if validate_path(&p) != Err(Error::InvalidPath("format character")) {
+                    passed.push(format!(
+                        "U+{:04X} em {p:?}: {:?}",
+                        c as u32,
+                        validate_path(&p)
+                    ));
+                }
+            }
+        }
+        assert!(
+            passed.is_empty(),
+            "não recusados pelo motivo certo: {passed:#?}"
+        );
+    }
+
+    /// O caso que dá nome à regra: um `.exe` que aparece como `.pdf` pela inversão de direção. O
+    /// motivo é o do caractere, não o de outra regra (um `InvalidPath(_)` qualquer passaria).
+    #[test]
+    fn a_name_that_reads_as_another_extension_is_refused_for_its_format_character() {
+        assert_eq!(
+            validate_path("fatura-\u{202E}fdp.exe"),
+            Err(Error::InvalidPath("format character"))
+        );
+    }
+
+    /// Os limites da lista: ZWJ e ZWNJ (nomes legítimos), as marcas de direção que ficaram de fora
+    /// por decisão, e os vizinhos de cada faixa (`U+2029`, `U+202F`, `U+2065`, `U+206A`).
+    #[test]
+    fn joiners_direction_marks_and_neighbours_of_the_banned_ranges_are_accepted() {
+        let mut refused = Vec::new();
+        for p in [
+            "fam\u{ed}lia-\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}.md", // emoji composto (ZWJ)
+            "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}.txt", // persa (ZWNJ)
+            "a\u{200E}b.md",                                               // LRM
+            "a\u{200F}b.md",                                               // RLM
+            "a\u{61C}b.md",                                                // ALM
+            "a\u{2029}b.md", // logo antes de U+202A (não é Cf)
+            "a\u{202F}b.md", // logo depois de U+202E
+            "a\u{2065}b.md", // logo antes de U+2066
+            "a\u{206A}b.md", // logo depois de U+2069
+            "a\u{200A}b.md", // logo antes de U+200B
+            "a\u{2061}b.md", // logo depois de U+2060
+            "a\u{FEFE}b.md", // logo antes de U+FEFF
+        ] {
+            if validate_path(p) != Ok(()) {
+                refused.push(format!("{p:?}: {:?}", validate_path(p)));
+            }
+        }
+        assert!(refused.is_empty(), "recusados sem dever: {refused:#?}");
     }
 
     #[test]
