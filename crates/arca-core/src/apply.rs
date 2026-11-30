@@ -346,7 +346,6 @@ pub(crate) fn commit(log: &mut Vec<Undo>, planned: &[Planned]) -> Result<(), Eng
             open_parent(&p.root, &p.dest)?.ok_or(EngineError::Io(io::ErrorKind::NotFound))?;
         if matches!(p.kind, Kind::Update | Kind::Remove) {
             let aside = old_name(p.n);
-            absent_in(&folder, &aside)?;
             folder.rename(name, &aside).map_err(io_error)?;
             log.push(Undo::RenameBack {
                 root: p.root.clone(),
