@@ -209,7 +209,7 @@ pub fn merge_files(base: &[FileEntry], left: Side, right: Side) -> Result<Merged
             candidate = copy_path(&conflict.path, &conflict.loser_device, &stamp, Some(n));
             n += 1;
         }
-        validate_path(&candidate)?;
+        validate_path(&candidate.replace('\u{200B}', ""))?;
         taken.insert((Class::Vault, candidate.to_lowercase()));
         copies.push(FileEntry {
             path: candidate.clone(),
