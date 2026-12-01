@@ -191,7 +191,7 @@ fn without_spoofing_format_chars(path: &str) -> String {
 /// todo dispositivo que funde o mesmo par chega ao mesmo nome (ADR 0014).
 pub(crate) fn conflict_copy_base(path: &str) -> String {
     let cleaned = without_spoofing_format_chars(path);
-    if cleaned == path || validate_path(&cleaned).is_ok() {
+    if cleaned == path || !cleaned.is_empty() {
         return cleaned;
     }
     let digest = Sha256::digest(path.as_bytes());
