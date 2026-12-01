@@ -177,7 +177,7 @@ fn is_spoofing_format_char(c: char) -> bool {
 /// conflito legado é gravado em disco (P-42b, a), já que o disco nunca recebe esses caracteres.
 pub(crate) fn without_spoofing_format_chars(path: &str) -> String {
     path.chars()
-        .filter(|c| !is_spoofing_format_char(*c))
+        .filter(|c| !is_spoofing_format_char(*c) && *c != '\u{200D}')
         .collect()
 }
 
