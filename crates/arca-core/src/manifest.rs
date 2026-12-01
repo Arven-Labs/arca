@@ -192,7 +192,7 @@ fn without_spoofing_format_chars(path: &str) -> String {
 pub(crate) fn conflict_copy_base(path: &str) -> String {
     let cleaned = without_spoofing_format_chars(path);
     if cleaned == path || validate_path(&cleaned).is_ok() {
-        return cleaned;
+        return path.to_string();
     }
     let digest = Sha256::digest(path.as_bytes());
     let hash: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
