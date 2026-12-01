@@ -82,6 +82,8 @@ pub enum ConflictKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conflict {
     pub class: Class,
+    /// Mesma regra de `FileEntry::path`: pode ser um nome legado com caracteres de formatação
+    /// enganosos; quem o mostra a uma pessoa deve sanitizá-lo.
     pub path: String,
     pub kind: ConflictKind,
     /// A entrada que perdeu o lugar; `None` quando o perdedor é uma remoção.
