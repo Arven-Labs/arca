@@ -1064,11 +1064,14 @@ impl<S: BlobStore> Engine<S> {
                     continue;
                 }
                 // só conta o que este dispositivo aplicaria: uma entrada que o filtro recusa (um
-                // nome estranho publicado por outro dispositivo) não faz da pasta vazia um
-                // "esvaziei a classe"
+                // nome estranho publicado por outro dispositivo, ou um nome legado com caractere de
+                // formatação enganoso, que o `apply` pula) não faz da pasta vazia um "esvaziei a
+                // classe"
                 let had = base_files
                     .iter()
-                    .filter(|f| f.class == class && self.accepts(f))
+                    .filter(|f| {
+                        f.class == class && self.accepts(f) && !is_legacy_spoofed_name(&f.path)
+                    })
                     .count();
                 if had > 0 && !present(class) {
                     return Err(EngineError::ClassEmptied { class, had });
