@@ -205,7 +205,8 @@ pub fn merge_files(base: &[FileEntry], left: Side, right: Side) -> Result<Merged
             left.manifest.created_at
         };
         let stamp = utc_stamp(loser_at);
-        let base = conflict_copy_base(&conflict.path);
+        let _clean = conflict_copy_base(&conflict.path);
+        let base = conflict.path.clone();
         let mut candidate = copy_path(&base, &conflict.loser_device, &stamp, None);
         let mut n = 2;
         while taken.contains(&(Class::Vault, candidate.to_lowercase())) {
