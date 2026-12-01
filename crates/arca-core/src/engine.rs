@@ -7378,7 +7378,13 @@ mod tests {
         let only_vault = rig.tmp.path().join("so-vault");
         let never = rig.tmp.path().join("nunca-logins");
         let restored = eng.restore(&id, &vault_only(&only_vault)).await.unwrap();
-        assert_eq!(restored, Restored { files: 1 });
+        assert_eq!(
+            restored,
+            Restored {
+                files: 1,
+                skipped: 0
+            }
+        );
         assert_eq!(tree(&only_vault).keys().collect::<Vec<_>>(), ["nota.md"]);
         assert!(!never.exists());
     }
