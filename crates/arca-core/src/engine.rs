@@ -156,7 +156,8 @@ pub enum EngineError {
     OriginalKept,
     /// Há um diário de `apply` numa pasta de classe: um `apply` anterior foi interrompido no
     /// meio da troca de arquivos, ou terminou a troca mas não conseguiu apagar um original de
-    /// lado (`.arca-old-<n>`, P-44) e deixou o diário `committed` para o `recover` terminar.
+    /// lado (`.arca-old-<n>`, P-44) e deixou o diário `committed` para o `recover` terminar
+    /// (se o `recover` também não conseguir apagá-lo, devolve `CleanupBlocked`).
     /// Nada foi lido nem escrito; chame `Engine::recover` antes.
     #[error("an interrupted apply left a journal; run recover first")]
     Interrupted,
@@ -1529,7 +1530,7 @@ impl<S: BlobStore> Engine<S> {
     /// pela metade, ou termina a que já valeu. Nunca sobrescreve nem apaga o que não bate com
     /// o diário. Sem diário, não faz nada. Idempotente. Se não conseguir apagar um original de
     /// lado já substituído (`unlink` ou `stat` com erro que não seja "não existe"), devolve
-    /// `Io` e **mantém todos os diários** (P-44): enquanto a causa durar, o `apply` e o
+    /// `CleanupBlocked` e **mantém todos os diários** (P-44): enquanto a causa durar, o `apply` e o
     /// `snapshot` seguem recusando com `Interrupted`, e o que já tinha ido para `kept` nesta
     /// tentativa não é reportado.
     pub async fn recover(&self, roots: &Roots) -> Result<Recovered, EngineError> {
