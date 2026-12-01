@@ -2,6 +2,13 @@
 
 Mais recente no topo.
 
+### 2026-12-01 — Sessão 159 (P-42b: resultado parcial da medição, `total: 0` no PC do dono)
+
+- **Medição colada por você** (terminal real do PC, prompt `❯`): o bloco de `find` com `perl` deu **`total: 0`**. Antes, a saída de um `!` (que roda nesta VM, não no PC) tinha vindo igual; não a registrei como medição, e a VM também deu `0`, sem cofre do Warden.
+- **O que o resultado cobre**: nenhum arquivo com os 12 caracteres no nome sob o `$HOME` do PC. **O que não cobre** (registrado no P-42b): os outros aparelhos e o celular (não informados); os manifests **já gravados** com esses nomes, que o `find` não vê e que travariam `snapshot`, `merge` e `begin_epoch` (a prova é um ciclo do Warden no rev `d6be7ea` sem "cannot be read; refusing to build on them"); e nomes futuros de um aparelho no rev antigo.
+- **Não mudei código**; a etapa 2 do P-42b e o `rev` do Warden (warden#392) seguem decisões suas, com urgência menor.
+- **Em aberto, suas**: rodar um ciclo no PC com o Warden compilado em `d6be7ea` (você compila, ADR 0017) e dizer se apareceu o erro; o resultado dos outros aparelhos e do celular; a etapa 2 e a lista de caracteres.
+
 ### 2026-12-01 — Sessão 158 (P-42b: auditoria do que já está mesclado e na `main` do Warden; medição entregue ao dono, sem resultado; docs corrigidos)
 
 - **Pedido**: "vamos de p42b ent". Você escolheu "medição + auditoria + doc" (não a mitigação da frota mista). Sessão individual com 2 subagentes só de leitura (`security-auditor` e `adversarial-reviewer`, sem `git checkout`).
