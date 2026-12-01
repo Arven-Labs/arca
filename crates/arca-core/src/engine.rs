@@ -4792,7 +4792,7 @@ mod tests {
             assert!(
                 on_disk
                     .keys()
-                    .all(|k| !k.contains(|c| matches!(c, '\u{200B}' | '\u{202E}' | '\u{FEFF}'))),
+                    .all(|k| !k.contains(['\u{200B}', '\u{202E}', '\u{FEFF}'])),
                 "{legacy:?}: {:?}",
                 on_disk.keys().collect::<Vec<_>>()
             );
