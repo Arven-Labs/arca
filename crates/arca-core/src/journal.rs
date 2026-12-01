@@ -302,6 +302,20 @@ fn remove_if_regular(folder: &Folder, name: &str) {
     }
 }
 
+/// Apaga o original de lado `name` se for um arquivo regular. Diferente de `remove_if_regular`,
+/// uma falha do `unlink` (que não seja "não existe") é devolvida: o diário `committed` só pode
+/// sair quando o original saiu de fato, senão a sobra ficaria sem diário e sem aviso (P-44).
+fn remove_aside(folder: &Folder, name: &str) -> Result<(), EngineError> {
+    if !folder.stat(name).is_ok_and(|e| e.is_file) {
+        return Ok(());
+    }
+    match folder.unlink(name) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_error(e)),
+    }
+}
+
 /// Recupera as raízes de `roots` (P-33 item 2). Lê **todos** os diários antes de tocar em
 /// qualquer raiz (um ilegível em qualquer uma recusa tudo) e decide por `apply`, não por raiz:
 /// o marcador `committed` só é gravado depois de **todos** os arquivos de **todas** as raízes
@@ -406,8 +420,11 @@ fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootReco
                     continue;
                 }
                 let aside = old_name(e.n);
-                if folder.stat(&aside).is_err() {
-                    continue;
+                // só "não existe" dispensa a entrada: qualquer outro erro mantém o diário (P-44)
+                match folder.stat(&aside) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(io_error(err)),
                 }
                 let in_place = match (e.kind, sha_in(&folder, name)) {
                     (Kind::Update, Ok(Some(sha))) => Some(sha) == e.to_sha,
@@ -415,7 +432,7 @@ fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootReco
                     _ => false,
                 };
                 if in_place {
-                    remove_if_regular(&folder, &aside);
+                    remove_aside(&folder, &aside)?;
                     if e.kind == Kind::Remove {
                         remove_emptied_folders(root, &dest);
                     }

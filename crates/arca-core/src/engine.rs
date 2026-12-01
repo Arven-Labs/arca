@@ -155,7 +155,9 @@ pub enum EngineError {
     )]
     OriginalKept,
     /// Há um diário de `apply` numa pasta de classe: um `apply` anterior foi interrompido no
-    /// meio da troca de arquivos. Nada foi lido nem escrito; chame `Engine::recover` antes.
+    /// meio da troca de arquivos, ou terminou a troca mas não conseguiu apagar um original de
+    /// lado (`.arca-old-<n>`, P-44) e deixou o diário `committed` para o `recover` terminar.
+    /// Nada foi lido nem escrito; chame `Engine::recover` antes.
     #[error("an interrupted apply left a journal; run recover first")]
     Interrupted,
     /// O diário de `apply` existe mas não é válido (ilegível, grande demais, versão desconhecida,
@@ -1505,10 +1507,7 @@ impl<S: BlobStore> Engine<S> {
             return Err(abandon(log, e, journals).await);
         }
         run(move || {
-            finish(&planned);
-            for root in &journals.roots {
-                Journal::remove(root);
-            }
+            close_apply(&planned, &journals.roots);
             Ok(())
         })
         .await?;
@@ -1518,7 +1517,11 @@ impl<S: BlobStore> Engine<S> {
 
     /// Recupera um `apply` interrompido nas pastas ligadas de `roots` (P-27): desfaz a troca
     /// pela metade, ou termina a que já valeu. Nunca sobrescreve nem apaga o que não bate com
-    /// o diário. Sem diário, não faz nada. Idempotente.
+    /// o diário. Sem diário, não faz nada. Idempotente. Se não conseguir apagar um original de
+    /// lado já substituído (`unlink` ou `stat` com erro que não seja "não existe"), devolve
+    /// `Io` e **mantém todos os diários** (P-44): enquanto a causa durar, o `apply` e o
+    /// `snapshot` seguem recusando com `Interrupted`, e o que já tinha ido para `kept` nesta
+    /// tentativa não é reportado.
     pub async fn recover(&self, roots: &Roots) -> Result<Recovered, EngineError> {
         let dirs: Vec<PathBuf> = roots
             .enabled()
@@ -2095,6 +2098,16 @@ fn mark_committed(
         journal.save(root)?;
     }
     Ok(())
+}
+
+/// Fecha um `apply` que já trocou tudo: apaga os originais de lado e, só então, os diários.
+/// Se algum original não saiu (P-44), os diários `committed` ficam e o `recover` termina.
+fn close_apply(planned: &[Planned], roots: &[PathBuf]) {
+    if finish(planned) {
+        for root in roots {
+            Journal::remove(root);
+        }
+    }
 }
 
 /// Desfaz o diário em memória e, se o disco ficou limpo, apaga o diário em disco. Se a tarefa
@@ -6235,6 +6248,201 @@ mod tests {
                 .join(format!(".arca-kept-{}", &sha(b"1").to_string()[..16]))]
         );
         assert_eq!(fs::read(h.target.join("a.md")).unwrap(), b"da pessoa");
+    }
+
+    /// P-44: deixa `target` logo depois do commit de `sub/c.md` (1 → 2), com o diário `committed`
+    /// na raiz e o original em `sub/.arca-old-0`; falta só o que `close_apply` faz. O arquivo fica
+    /// numa subpasta para um teste poder travar só ela: o diário mora na raiz, e travar a raiz
+    /// faria o `Journal::remove` falhar junto e esconderia o que se quer provar.
+    fn committed_apply(target: &Path) -> Vec<Planned> {
+        let entry = |data: &[u8]| FileEntry {
+            path: "sub/c.md".to_string(),
+            class: Class::Vault,
+            blob: Hash32([0u8; 32]),
+            size: data.len() as u64,
+            sha256: sha(data),
+        };
+        let (planned, _) = plan(vec![Item {
+            kind: Kind::Update,
+            root: target.to_path_buf(),
+            dest: target.join("sub/c.md"),
+            from: Some(entry(b"1")),
+            to: Some(entry(b"2")),
+        }])
+        .unwrap();
+        let mut journal = Journal::open(target, &planned);
+        journal.phase = Phase::Committed;
+        journal.save(target).unwrap();
+        let mut log = Vec::new();
+        stage(&mut log, &planned[0], b"2").unwrap();
+        commit(&mut log, &planned).unwrap();
+        planned
+    }
+
+    /// Tira a escrita da pasta; `false` se rodando como root (a permissão não barra nada).
+    #[cfg(unix)]
+    fn lock_folder(dir: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::write(dir.join("sonda"), b"").is_ok() {
+            fs::remove_file(dir.join("sonda")).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+            return false;
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    fn unlock_folder(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// P-44, caminho feliz: nada falhou, o original de lado e o diário saem.
+    #[test]
+    fn close_apply_removes_the_old_file_and_the_journal_when_nothing_fails() {
+        let dir = TempDir::new();
+        let target = dir.path();
+        write(target, "sub/c.md", b"1");
+        let planned = committed_apply(target);
+        close_apply(&planned, &[target.to_path_buf()]);
+        assert!(!Journal::exists(target), "o diário devia ter saído");
+        assert_eq!(fs::read(target.join("sub/c.md")).unwrap(), b"2");
+        no_leftovers(&tree(target));
+        assert!(!target.join("sub/.arca-old-0").exists());
+    }
+
+    /// P-44: o `unlink` do original de lado falhou, então o diário `committed` FICA (é o único
+    /// atestado de que o `.arca-old-0` é nosso); o `apply` seguinte é `Interrupted` e não toca em
+    /// nada; o `recover` termina a limpeza quando a pasta volta a deixar, e a pasta volta a
+    /// ser aplicável.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_cleanup_keeps_the_journal_and_recover_finishes_it() {
+        let h = hist().await;
+        let target = h.target.clone();
+        let planned = committed_apply(&target);
+        let sub = target.join("sub");
+        if !lock_folder(&sub) {
+            return;
+        }
+        close_apply(&planned, std::slice::from_ref(&target));
+        unlock_folder(&sub);
+
+        assert!(Journal::exists(&target), "o diário devia ter ficado");
+        assert_eq!(fs::read(sub.join(".arca-old-0")).unwrap(), b"1");
+        let eng = h.rig.engine("pc");
+        let roots = vault_only(&target);
+        let before = tree(&target);
+        assert_eq!(
+            eng.apply(Some(&h.v1), &h.v2, &roots).await,
+            Err(EngineError::Interrupted)
+        );
+        assert_eq!(tree(&target), before, "o apply recusado não toca em nada");
+
+        let recovered = eng.recover(&roots).await.unwrap();
+        assert_eq!(recovered.completed, 1);
+        assert_eq!(recovered.kept, Vec::<PathBuf>::new());
+        assert!(!Journal::exists(&target));
+        assert!(!sub.join(".arca-old-0").exists());
+        assert_eq!(fs::read(sub.join("c.md")).unwrap(), b"2");
+        assert_eq!(eng.recover(&roots).await, Ok(Recovered::default()));
+    }
+
+    /// P-44: se a causa do `unlink` falho continua quando o `recover` roda (pasta ainda sem
+    /// escrita), o `recover` recusa e o diário FICA com a sobra; sem isso a sobra ficaria sem
+    /// diário e sem aviso. Quando a pasta volta a deixar, o `recover` seguinte termina.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recover_keeps_the_journal_while_the_old_file_still_cannot_be_removed() {
+        let h = hist().await;
+        let target = h.target.clone();
+        let planned = committed_apply(&target);
+        let sub = target.join("sub");
+        if !lock_folder(&sub) {
+            return;
+        }
+        close_apply(&planned, std::slice::from_ref(&target));
+        let eng = h.rig.engine("pc");
+        let roots = vault_only(&target);
+
+        let result = eng.recover(&roots).await;
+        unlock_folder(&sub);
+        assert_eq!(
+            result,
+            Err(EngineError::Io(io::ErrorKind::PermissionDenied))
+        );
+        assert!(Journal::exists(&target), "o diário devia ter ficado");
+        assert_eq!(fs::read(sub.join(".arca-old-0")).unwrap(), b"1");
+
+        let recovered = eng.recover(&roots).await.unwrap();
+        assert_eq!(recovered.completed, 1);
+        assert!(!Journal::exists(&target));
+        assert!(!sub.join(".arca-old-0").exists());
+    }
+
+    /// P-44: se nem dá para conferir se o original de lado existe (`stat` falha com erro que não
+    /// é "não existe", aqui a subpasta sem permissão de busca), o `recover` recusa e o diário
+    /// FICA; tratar o erro como "não há original" apagaria o diário e deixaria a sobra sem aviso.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recover_keeps_the_journal_when_the_old_file_cannot_even_be_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = hist().await;
+        let target = h.target.clone();
+        let _ = committed_apply(&target);
+        let sub = target.join("sub");
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o600)).unwrap();
+        if fs::metadata(sub.join("c.md")).is_ok() {
+            // rodando como root: a permissão não barra o `stat`, o teste não prova nada
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let eng = h.rig.engine("pc");
+        let roots = vault_only(&target);
+        let result = eng.recover(&roots).await;
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            result,
+            Err(EngineError::Io(io::ErrorKind::PermissionDenied))
+        );
+        assert!(Journal::exists(&target), "o diário devia ter ficado");
+        assert_eq!(fs::read(sub.join(".arca-old-0")).unwrap(), b"1");
+
+        let recovered = eng.recover(&roots).await.unwrap();
+        assert_eq!(recovered.completed, 1);
+        assert!(!Journal::exists(&target));
+        assert!(!sub.join(".arca-old-0").exists());
+    }
+
+    /// P-44: se a pessoa editou o destino entre a falha e o `recover`, a recuperação não apaga o
+    /// original de lado: move para `.arca-kept-*` e deixa o arquivo dela.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_cleanup_then_an_edited_destination_is_kept_not_deleted() {
+        let h = hist().await;
+        let target = h.target.clone();
+        let planned = committed_apply(&target);
+        let sub = target.join("sub");
+        if !lock_folder(&sub) {
+            return;
+        }
+        close_apply(&planned, std::slice::from_ref(&target));
+        unlock_folder(&sub);
+        fs::write(sub.join("c.md"), b"da pessoa").unwrap();
+
+        let recovered = h
+            .rig
+            .engine("pc")
+            .recover(&vault_only(&target))
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered.kept,
+            vec![sub.join(format!(".arca-kept-{}", &sha(b"1").to_string()[..16]))]
+        );
+        assert_eq!(fs::read(sub.join("c.md")).unwrap(), b"da pessoa");
+        assert!(!sub.join(".arca-old-0").exists());
     }
 
     /// P-33 item 5, ponta a ponta: o que a recuperação deixou em `.arca-kept-*` aparece em

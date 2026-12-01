@@ -386,14 +386,30 @@ fn sync_parents(planned: &[Planned]) -> Result<(), EngineError> {
 }
 
 /// Depois do sucesso: apaga os originais postos de lado e as pastas que as remoções
-/// esvaziaram (nunca a raiz). Melhor esforço: o commit já valeu.
-pub(crate) fn finish(planned: &[Planned]) {
+/// esvaziaram (nunca a raiz). O commit já valeu; devolve `false` se algum original de lado não
+/// pôde ser apagado, ou se a pasta de um `Update`/`Remove` não pôde ser aberta e não dá para saber
+/// (P-44), para quem chama manter o diário e deixar o `recover` terminar. `NotFound` e pasta que
+/// sumiu contam como limpo; `Create` não tem original de lado e nunca marca sujo.
+pub(crate) fn finish(planned: &[Planned]) -> bool {
+    let mut clean = true;
     for p in planned {
-        let Ok(Some(folder)) = open_parent(&p.root, &p.dest) else {
-            continue;
+        let folder = match open_parent(&p.root, &p.dest) {
+            Ok(Some(folder)) => folder,
+            // a pasta sumiu: o original de lado foi junto
+            Ok(None) => continue,
+            // não deu para abrir (link trocado, erro): num `Update`/`Remove` não dá para saber se
+            // o original saiu; um `Create` não tem original de lado, então não há o que limpar
+            Err(_) => {
+                clean &= p.kind == Kind::Create;
+                continue;
+            }
         };
         if matches!(p.kind, Kind::Update | Kind::Remove) {
-            let _ = folder.unlink(&old_name(p.n));
+            match folder.unlink(&old_name(p.n)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => clean = false,
+            }
         }
         if p.kind == Kind::Remove {
             remove_emptied_folders(&p.root, &p.dest);
@@ -402,6 +418,7 @@ pub(crate) fn finish(planned: &[Planned]) {
     // para o `.arca-old-<n>` apagado não reaparecer depois de uma queda e travar o próximo
     // `apply` (P-33 item 3); melhor esforço, o commit já valeu
     let _ = sync_parents(planned);
+    clean
 }
 
 /// Remove as pastas que a remoção de `dest` esvaziou, de baixo para cima, nunca a raiz. Cada uma
@@ -613,20 +630,64 @@ mod tests {
         let mut log = Vec::new();
         stage(&mut log, &p, b"novo").unwrap();
         commit(&mut log, std::slice::from_ref(&p)).unwrap();
-        finish(std::slice::from_ref(&p));
+        assert!(finish(std::slice::from_ref(&p)), "nada falhou");
         assert_eq!(fs::read(root.join("a.md")).unwrap(), b"novo");
         assert_eq!(fs::read_dir(root).unwrap().count(), 1);
     }
 
-    /// P-44 (caracterização, passa na `main`): se o `unlink` do original de lado falha depois do
-    /// commit, `finish` o ignora (`let _`) e o `.arca-old-<n>` sobra, legível e com o conteúdo
-    /// antigo. O `apply` seguinte reaproveita o mesmo `n` e é recusado com `Io(AlreadyExists)`
-    /// (erro cru, sem dizer o que fazer), e o original que sobrou continua lá. O teste fixa o que
-    /// acontece hoje; a correção (devolver o erro, ou mover a sobra) é decisão do dono.
+    /// P-44: depois do commit, a pasta-pai virou um link. Num `Create` não há original de lado a
+    /// limpar, então `finish` continua dizendo que limpou (senão o diário ficaria retido, e o
+    /// `recover` falharia com o mesmo link, travando o sync por nada).
+    #[cfg(unix)]
+    #[test]
+    fn finish_ignores_a_create_whose_folder_became_a_link() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("sub")).unwrap();
+        let p = planned(Kind::Create, root, "sub/x.md", None);
+        assert!(
+            finish(std::slice::from_ref(&p)),
+            "Create não tem o que limpar"
+        );
+    }
+
+    /// P-44: o mesmo link num `Update` não deixa saber se o original de lado saiu: `finish`
+    /// avisa (o diário fica e o `recover` recusa até a pessoa consertar a pasta).
+    #[cfg(unix)]
+    #[test]
+    fn finish_reports_an_update_whose_folder_became_a_link() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("sub")).unwrap();
+        let p = planned(Kind::Update, root, "sub/a.md", Some(b"x"));
+        assert!(!finish(std::slice::from_ref(&p)), "não dá para saber");
+    }
+
+    /// P-44: um original de lado que já não existe (outro `recover`, a pessoa) não é falha.
+    #[test]
+    fn finish_treats_an_old_file_that_is_already_gone_as_clean() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        fs::write(root.join("a.md"), b"original").unwrap();
+        let p = planned(Kind::Update, root, "a.md", Some(b"original"));
+        let mut log = Vec::new();
+        stage(&mut log, &p, b"novo").unwrap();
+        commit(&mut log, std::slice::from_ref(&p)).unwrap();
+        fs::remove_file(root.join(".arca-old-0")).unwrap();
+        assert!(finish(std::slice::from_ref(&p)), "NotFound não é falha");
+        assert_eq!(fs::read(root.join("a.md")).unwrap(), b"novo");
+    }
+
+    /// P-44: se o `unlink` do original de lado falha depois do commit, `finish` devolve `false`
+    /// (quem chama mantém o diário e o `recover` termina) e o `.arca-old-<n>` sobra, legível. O
+    /// `commit` seguinte no mesmo `n` continua recusado com `Io(AlreadyExists)`: essa recusa é
+    /// também a proteção do original (sem ela o `rename` o sobrescreveria).
     /// A falha do `unlink` é provocada tirando a escrita da pasta, só em Unix e fora de root.
     #[cfg(unix)]
     #[test]
-    fn a_leftover_old_file_that_finish_could_not_remove_blocks_the_next_apply() {
+    fn finish_reports_an_old_file_it_could_not_remove_and_the_next_commit_still_refuses() {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new();
         let root = dir.path();
@@ -643,10 +704,11 @@ mod tests {
             fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
             return;
         }
-        finish(std::slice::from_ref(&p));
+        let clean = finish(std::slice::from_ref(&p));
         fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
 
-        // `finish` não devolve nada: o original antigo ficou ao lado, legível
+        // `finish` avisa: o original antigo ficou ao lado, legível
+        assert!(!clean, "o unlink falhou e finish disse que limpou");
         assert_eq!(fs::read(root.join("a.md")).unwrap(), b"novo");
         assert_eq!(fs::read(root.join(".arca-old-0")).unwrap(), b"original");
 
