@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-01 — Sessão 162 (P-42b (a): perdedor de conflito com nome legado é gravado sem o caractere Cf; arca#287 aguardando merge)
+
+- **Pedido**: "vamos no save losers" (item (a) aberto do P-42b, depois da etapa 2 mesclada em `0df5d92`). Plan mode; decisão sua: **opção B**, gravar sob o nome sem os caracteres Cf (descartadas: pular e contar, porque a versão perdedora some; manter o aborto, que trava o `merge`).
+- **Causa** (lida no código): `merge_with_losers` grava o perdedor **antes** do manifest de fusão, e `save_conflict_losers` montava o nome com `conflict.path` legado e passava pelo `safe_join` estrito, que devolve `InvalidPath("format character")`: o merge nunca terminava.
+- **Mudança**: `without_spoofing_format_chars` em `manifest.rs` e seu uso no nome da cópia em `engine.rs`. `SavedLosers` não mudou.
+- **Teste e provas**: 1 teste novo com 4 variantes. O 1º run (`b21eb47`) não conta: parou no Clippy (`manual_pattern_char_comparison`) antes de rodar testes. Em `cf5cfb2`: 702 passaram, o teste novo falhou por asserção. Em `466a635` (com a variante de ZWJ e ZWNJ, acrescentada ao responder "que outro valor passaria?"): **CI verde, 703**. 4 mutações (#288 a #291, fechadas, branches apagadas pelo `limpar-branch.sh`) caíram no passo Test, todas no mesmo teste, cada uma na variante prevista (M1 e M4 na 1ª, M2 na 2ª, M3 na de ZWJ). A M2 não saiu na 1ª tentativa: o lint barrou (rustfmt junta a linha encurtada) e foi refeita.
+- **Não verificado**: `merge_with_losers` ponta a ponta com perdedor legado; o resíduo do caminho que fica inválido sem o caractere; o efeito no Warden; na VM só rodou `cargo fmt --check` (ADR 0017). Não rodei `security-auditor` (o conteúdo gravado pode ser segredo, mas o lugar e o conteúdo não mudam, só o nome).
+- **Em aberto, suas**: mesclar o #287; o Warden mostrar `skipped` e `forged` (e subir o `rev`); a lista de caracteres; `format_version` para versões misturadas; se rodo o auditor sobre as etapas 2 e (a).
+
 ### 2026-12-01 — Sessão 161 (P-42b etapa 2: manifest legado com Cf abre, `apply` e `restore` pulam e contam; arca#279 aguardando merge)
 
 - **Pedido**: "sessão individual, vamos de etapa 2 do p42b". Plan mode; decisões suas: **tolerar na leitura** (opção A) e **lista de caracteres fora desta etapa**.

@@ -173,6 +173,14 @@ fn is_spoofing_format_char(c: char) -> bool {
     )
 }
 
+/// `path` sem os caracteres de `is_spoofing_format_char`: o nome sob o qual um perdedor de
+/// conflito legado é gravado em disco (P-42b, a), já que o disco nunca recebe esses caracteres.
+pub(crate) fn without_spoofing_format_chars(path: &str) -> String {
+    path.chars()
+        .filter(|c| !is_spoofing_format_char(*c))
+        .collect()
+}
+
 fn validate_component(component: &str) -> Result<(), Error> {
     if component.is_empty() {
         return Err(Error::InvalidPath("empty component"));

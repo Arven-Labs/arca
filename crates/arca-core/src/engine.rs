@@ -19,7 +19,10 @@ use crate::heads::{equivalent_merges, tips, Head};
 use crate::journal::{recover_all, ApplyGroup, Journal, Phase};
 use crate::kept::{self, KeptOriginal};
 use crate::losers::{self, ClearReport, LoserCopy};
-use crate::manifest::{validate_device, validate_path, Class, FileEntry, Hash32, Manifest};
+use crate::manifest::{
+    validate_device, validate_path, without_spoofing_format_chars, Class, FileEntry, Hash32,
+    Manifest,
+};
 use crate::merge::{common_ancestor, merge_files, reachable, Conflict, Side};
 use crate::object::{ObjectId, ObjectKind};
 use crate::replicate::{replicate, replicate_filtered, ReplicateReport, Verdict};
@@ -1617,7 +1620,10 @@ impl<S: BlobStore> Engine<S> {
                 .collect();
             let relative = format!(
                 "{class_dir}/{}.conflito-{}-{hex}",
-                conflict.path, conflict.loser_device
+                // nome legado (P-42b): o disco não recebe o caractere, e a cópia tem de caber
+                // no `list`/`clear`, que usam o `validate_path` estrito
+                without_spoofing_format_chars(&conflict.path),
+                conflict.loser_device
             );
             to_write.push((safe_join(&conflicts_dir, &relative)?, plain));
         }
@@ -4747,6 +4753,79 @@ mod tests {
         };
         let dir = rig.tmp.path().join("conflitos");
         Vault3 { rig, roots, dir }
+    }
+
+    /// P-42b (a): o perdedor de um conflito cujo nome é legado (caractere de formatação enganoso,
+    /// em arquivo ou em pasta) não pode abortar o salvamento, porque `merge_with_losers` grava o
+    /// perdedor antes do manifest de fusão e o aborto travaria o `merge`. O texto do perdedor (pode
+    /// ser um segredo) é gravado sob o nome sem o caractere, de forma idempotente, e a cópia
+    /// aparece em `list_conflict_losers`.
+    #[tokio::test]
+    async fn a_loser_with_a_legacy_spoofing_name_is_saved_under_the_name_without_the_character() {
+        let data = b"perdedor";
+        for (class, class_dir, legacy, clean) in [
+            (Class::Config, "config", "app\u{200B}.toml", "app.toml"),
+            (
+                Class::Config,
+                "config",
+                "fatura-\u{202E}fdp.exe",
+                "fatura-fdp.exe",
+            ),
+            (
+                Class::Secret,
+                "secret",
+                "oauth/sub\u{FEFF}/x.json",
+                "oauth/sub/x.json",
+            ),
+            // ZWJ e ZWNJ são nomes legítimos e ficam como estão: o filtro não tira a mais
+            (
+                Class::Config,
+                "config",
+                "a\u{200D}b\u{200C}.toml",
+                "a\u{200D}b\u{200C}.toml",
+            ),
+        ] {
+            let v = vault3();
+            let loser = stored_loser(&v.rig, class, legacy, data).await;
+            let conflicts = [conflict(class, legacy, "pa", Some(loser))];
+            let eng = v.rig.engine("pc");
+
+            let saved = eng.save_conflict_losers(&conflicts, &v.dir, &v.roots).await;
+            assert_eq!(
+                saved,
+                Ok(SavedLosers {
+                    saved: 1,
+                    already: 0
+                }),
+                "{legacy:?}"
+            );
+            let name = format!("{class_dir}/{clean}.conflito-pa-{}", short_hex(data));
+            assert_eq!(fs::read(v.dir.join(&name)).unwrap(), data, "{legacy:?}");
+            let on_disk = tree(&v.dir);
+            assert!(
+                on_disk
+                    .keys()
+                    .all(|k| !k.contains(['\u{200B}', '\u{202E}', '\u{FEFF}'])),
+                "{legacy:?}: {:?}",
+                on_disk.keys().collect::<Vec<_>>()
+            );
+
+            // repetir não regrava
+            let again = eng.save_conflict_losers(&conflicts, &v.dir, &v.roots).await;
+            assert_eq!(
+                again,
+                Ok(SavedLosers {
+                    saved: 0,
+                    already: 1
+                }),
+                "{legacy:?}"
+            );
+
+            // e a cópia é enxergada pelo `list` com o nome limpo
+            let listed = eng.list_conflict_losers(&v.dir, &v.roots).await.unwrap();
+            assert_eq!(listed.len(), 1, "{legacy:?}");
+            assert_eq!(listed[0].path, clean, "{legacy:?}");
+        }
     }
 
     #[tokio::test]
