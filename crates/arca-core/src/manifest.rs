@@ -88,7 +88,11 @@ pub enum Class {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileEntry {
-    /// Relativo à raiz da classe, separador `/`, NFC (ver `validate_path`).
+    /// Relativo à raiz da classe, separador `/`, NFC (ver `validate_path`). **Quem mostra este
+    /// nome a uma pessoa deve sanitizá-lo:** um manifest gravado antes da regra do P-42b (ou por
+    /// outro dispositivo) continua abrindo com caracteres de formatação que enganam a leitura
+    /// (`validate_path_shape` não os recusa); eles nunca viram arquivo em disco (`apply` e
+    /// `restore` pulam a entrada), mas aparecem aqui.
     pub path: String,
     pub class: Class,
     /// Id (hash dos bytes cifrados) do blob com o conteúdo.

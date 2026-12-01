@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-01 — Sessão 165 (P-42b: itens 4 e 6 só documentados, itens 5 e d dispensados; arca#301 aguardando merge)
+
+- **Pedido**: "vamos de equipe, vamos de p42b". Estimei o custo (2 tarefas pequenas no mesmo crate) e recomendei individual; você escolheu **individual + onda de mutação** e, como o resultado não tem código, não houve mutação. Plan mode; decisões suas: item 4 só documentar (descartado: pular a entrada legada no `merge`/`reseal_carried`, perderia o conteúdo de outro aparelho); itens 5 e (d) **dispensados com data** (descartados: montar o cenário, ADR de `format_version`).
+- **Leitura que sustentou as opções**: `reseal_carried` clona a entrada e só troca o blob (`engine.rs`); o `scan` recusa o nome com Cf (`scan.rs:94`); `FORMAT_VERSION` está no envelope de todo blob e versão desconhecida é recusada (`envelope.rs:74-76`).
+- **arca#301**: só `///` em `FileEntry::path`, `Conflict::path` e `reseal_carried`, e um trecho no `SPEC-TECNICA.md`: o nome legado circula no manifest, `apply` e `restore` o pulam, e quem o mostra deve sanitizá-lo. Sem mudança de comportamento, sem teste novo, sem mutação, sem `security-auditor`.
+- **CI**: verde no commit anterior `e81fb5c` (Rust e CI Private Files, runs 46745786256 e 46745786267, vistos `completed`/`success`).
+- **Não verificado**: o cenário real de versões misturadas (nunca montado; a dispensa vale pela Sessão 160); nada rodou na VM além de `cargo fmt --check` (ADR 0017).
+- **Em aberto, suas**: mesclar o #301; a lista de caracteres (e); P184 e P185 e o `head_lists_files` no Warden; build do desktop e `vite build` no PC.
+
 ### 2026-12-01 — Sessão 164 (auditoria do P-42b etapa 2 e (a): piso `ClassEmptied` e cópia de conflito legada; arca#293 e arca#294 aguardando merge)
 
 - **Pedido**: "blz pode rodar o auditor" e, depois do relatório, "segue as recomendações". Rodei o `security-auditor` (somente leitura, `git show`, sem `checkout`) sobre arca#279 (`0df5d92`) e arca#287 (`14d0a2e`).

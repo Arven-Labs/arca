@@ -1237,7 +1237,10 @@ impl<S: BlobStore> Engine<S> {
     /// e grava, e a entrada sai com o blob novo. Só roda depois de `old.verify_carried` e do
     /// piso `ClassEmptied`. Um erro no meio deixa só blobs órfãos da época nova, que nenhum
     /// manifest cita e que uma nova tentativa não reaproveita (o nonce é aleatório: ela grava
-    /// outros).
+    /// outros). O `path` de cada entrada vai **como está**, inclusive um nome legado com
+    /// caractere de formatação (P-42b, opção A da etapa 2: tolerar na leitura): o nome some do
+    /// manifest só quando um dispositivo com a classe ligada faz `snapshot`, já que o `scan` o
+    /// pula.
     async fn reseal_carried(
         &self,
         old: &Engine<S>,
