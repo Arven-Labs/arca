@@ -2,6 +2,24 @@
 
 Mais recente no topo.
 
+### 2026-12-01 — Sessão 164 (auditoria do P-42b etapa 2 e (a): piso `ClassEmptied` e cópia de conflito legada; arca#293 e arca#294 aguardando merge)
+
+- **Pedido**: "blz pode rodar o auditor" e, depois do relatório, "segue as recomendações". Rodei o `security-auditor` (somente leitura, `git show`, sem `checkout`) sobre arca#279 (`0df5d92`) e arca#287 (`14d0a2e`).
+- **Auditoria**: nenhum nome Cf chega ao disco como nome do manifest nem ao diário, o pulo no `apply` é seguro e consistente, e um perdedor de conflito não sobrescreve outro (hash de 64 bits mais `hard_link`). Três achados importantes, de disponibilidade: (1) o `save_conflict_losers` ainda travava ou deixava a cópia invisível ao `list`/`clear` quando o nome limpo ficava inválido (**conferi o `losers.rs:145`**); (2) o `merge` de conflito legado na classe Vault ainda dava `ConflictCopyName`, e o `pull` deixou de barrar esses manifests desde a etapa 2; (3) o piso `ClassEmptied` contava entrada legada (**conferi: `had` só filtrava por `accepts`**). Quatro sugestões (itens 4 a 7). **Não conferi por conta própria**: o item 2 (li o código do `merge.rs:212` e o `pull`, mas não montei o cenário de dois manifests irmãos com nome legado), o item 4 e o item 5.
+- **arca#293 (item 3)**: `check_floor` exclui `is_legacy_spoofed_name` do `had`. Prova "antes" em `018e81f` (2 falhas por asserção: `had: 1` e `had: 6`), CI verde em `d4b6554`.
+- **arca#294 (itens 1 e 2)**: `conflict_copy_base` (nome normal igual; legado sem os caracteres; se o limpo seria inválido, `conflito~<8 hex do sha256 do path original>`), usado no `merge.rs` e no `save_conflict_losers`. Prova "antes" em `85449c1` (4 falhas por asserção, 702 passaram), CI verde em `b32dc47` (706). 6 mutações (M1, M2, M3, M7, M4, M5; #295 a #300, fechadas, branches apagadas pelo `limpar-branch.sh`) caíram nos testes previstos; **M6 é equivalente e não rodou**. O teste `a_conflict_copy_of_a_legacy_spoofing_name_is_still_refused` mudou de expectativa de propósito.
+- **Warden**: o item 7 (texto do aviso, "aplicados" e dispositivo perdido ou revogado) entrou no warden#398 (`163e25a`). A falha do `Android (arm64 APK)` em `102b64c` foi de rede (`kotlin-stdlib:2.2.21` não baixou); o job passou em `cd6f31c` e `163e25a` com o código real.
+- **Não verificado**: nada rodou na VM além de `cargo fmt --check` (ADR 0017); o build do desktop e o `vite build`; o `head_lists_files` do Warden (item 3 do lado dele) fica para depois de o `rev` subir; o cenário real de versões misturadas.
+- **Em aberto, suas**: mesclar #397, #398, #292, #293 e #294 (os dois do arca tocam o `engine.rs` em trechos diferentes); rodar no PC o build do desktop e o `vite build`; P184 e P185 no Warden; lista de caracteres; `format_version`; itens 4 a 6 da auditoria.
+
+### 2026-12-01 — Sessão 163 (P-42b (b): o Warden sobe o `rev` para `14d0a2e` e mostra `skipped` e `forged`; warden#397 e warden#398 aguardando merge)
+
+- **Pedido**: "vamos continuar na primeira opção então" (a 1ª da lista de abertos do P-42b: o Warden mostrar `skipped` e `forged`). O trabalho foi no repo do **Warden**; o detalhe está no `SESSIONS.md` dele. Plan mode; decisões suas: rev + `skipped` + `forged` (a lista de arquivos do Vault pulados no snapshot ficou de fora, virou P184) e `forged` como aviso informativo que não promete sumir.
+- **warden#397**: o `rev` do `arca-core` de `d6be7ea` para `14d0a2e` (3 `Cargo.toml`, 4 linhas, e 1 linha do `Cargo.lock`); CI verde em `1f4da84`.
+- **warden#398** (empilhado): o ciclo conta `entries_skipped` e `forged` e o CLI e o desktop os mostram. Provas: os 5 testes novos falharam por asserção em `19c0d8e` (o 5º só depois de eu corrigir o setup: o `hub.store(id)` do harness emite token novo e invalida o anterior), passaram em `4a96aba` com CI verde, e 10 mutações (#399 a #408, fechadas) caíram nos testes previstos. A pergunta "que outro valor passaria?" achou `entries_skipped = applied.created` (vale 1, como `skipped`): o teste ganhou um 2º arquivo real.
+- **Não verificado**: o build do desktop e o `vite build` (só o PC do dono); a tela numa janela real; o `merge` ponta a ponta já tem teste no Warden (o peer com nome disfarçado faz 1 merge), mas o `restore` do arca não é chamado nesse ciclo.
+- **Em aberto, suas**: mesclar o #397 e depois o #398 (empilhados); rodar no PC o build do desktop e o `vite build`; P184 e P185 no Warden; a lista de caracteres do arca; `format_version` para versões misturadas; se rodo o `security-auditor` sobre as etapas 2 e (a) do arca.
+
 ### 2026-12-01 — Sessão 162 (P-42b (a): perdedor de conflito com nome legado é gravado sem o caractere Cf; arca#287 aguardando merge)
 
 - **Pedido**: "vamos no save losers" (item (a) aberto do P-42b, depois da etapa 2 mesclada em `0df5d92`). Plan mode; decisão sua: **opção B**, gravar sob o nome sem os caracteres Cf (descartadas: pular e contar, porque a versão perdedora some; manter o aborto, que trava o `merge`).
