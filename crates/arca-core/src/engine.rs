@@ -20,8 +20,7 @@ use crate::journal::{recover_all, ApplyGroup, Journal, Phase};
 use crate::kept::{self, KeptOriginal};
 use crate::losers::{self, ClearReport, LoserCopy};
 use crate::manifest::{
-    validate_device, validate_path, without_spoofing_format_chars, Class, FileEntry, Hash32,
-    Manifest,
+    conflict_copy_base, validate_device, validate_path, Class, FileEntry, Hash32, Manifest,
 };
 use crate::merge::{common_ancestor, merge_files, reachable, Conflict, Side};
 use crate::object::{ObjectId, ObjectKind};
@@ -1622,7 +1621,7 @@ impl<S: BlobStore> Engine<S> {
                 "{class_dir}/{}.conflito-{}-{hex}",
                 // nome legado (P-42b): o disco não recebe o caractere, e a cópia tem de caber
                 // no `list`/`clear`, que usam o `validate_path` estrito
-                without_spoofing_format_chars(&conflict.path),
+                conflict_copy_base(&conflict.path),
                 conflict.loser_device
             );
             to_write.push((safe_join(&conflicts_dir, &relative)?, plain));

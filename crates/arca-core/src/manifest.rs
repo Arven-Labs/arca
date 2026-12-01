@@ -8,6 +8,7 @@ use crate::error::Error;
 use crate::object::{hex_digit, ObjectKind};
 use crate::{open, seal, FORMAT_VERSION};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
@@ -175,7 +176,7 @@ fn is_spoofing_format_char(c: char) -> bool {
 
 /// `path` sem os caracteres de `is_spoofing_format_char`: o nome sob o qual um perdedor de
 /// conflito legado é gravado em disco (P-42b, a), já que o disco nunca recebe esses caracteres.
-pub(crate) fn without_spoofing_format_chars(path: &str) -> String {
+fn without_spoofing_format_chars(path: &str) -> String {
     path.chars()
         .filter(|c| !is_spoofing_format_char(*c))
         .collect()
@@ -183,9 +184,19 @@ pub(crate) fn without_spoofing_format_chars(path: &str) -> String {
 
 /// Base do nome de uma cópia de conflito (P-42b, auditoria): o `path` do arquivo em conflito pode
 /// ser legado (com caractere de formatação enganoso), mas a cópia é um nome **novo** e tem de passar
-/// em `validate_path`. Esqueleto: ainda devolve o `path` como veio.
+/// em `validate_path`. O nome normal fica como está; o legado sai sem os caracteres enganosos; e
+/// se o nome limpo seria inválido (componente vazio, termina em ponto, nome reservado, não NFC),
+/// a base vira `conflito~<8 hex do sha256 do path ORIGINAL>`, na raiz. O hash é do nome original,
+/// e não do limpo, para dois nomes que só diferem pelos caracteres não colidirem. Função pura:
+/// todo dispositivo que funde o mesmo par chega ao mesmo nome (ADR 0014).
 pub(crate) fn conflict_copy_base(path: &str) -> String {
-    path.to_string()
+    let cleaned = without_spoofing_format_chars(path);
+    if cleaned == path || validate_path(&cleaned).is_ok() {
+        return cleaned;
+    }
+    let digest = Sha256::digest(path.as_bytes());
+    let hash: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+    format!("conflito~{hash}")
 }
 
 fn validate_component(component: &str) -> Result<(), Error> {
