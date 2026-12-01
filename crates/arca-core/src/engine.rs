@@ -20,8 +20,7 @@ use crate::journal::{recover_all, ApplyGroup, Journal, Phase};
 use crate::kept::{self, KeptOriginal};
 use crate::losers::{self, ClearReport, LoserCopy};
 use crate::manifest::{
-    validate_device, validate_path, without_spoofing_format_chars, Class, FileEntry, Hash32,
-    Manifest,
+    conflict_copy_base, validate_device, validate_path, Class, FileEntry, Hash32, Manifest,
 };
 use crate::merge::{common_ancestor, merge_files, reachable, Conflict, Side};
 use crate::object::{ObjectId, ObjectKind};
@@ -1625,7 +1624,7 @@ impl<S: BlobStore> Engine<S> {
                 "{class_dir}/{}.conflito-{}-{hex}",
                 // nome legado (P-42b): o disco não recebe o caractere, e a cópia tem de caber
                 // no `list`/`clear`, que usam o `validate_path` estrito
-                without_spoofing_format_chars(&conflict.path),
+                conflict_copy_base(&conflict.path),
                 conflict.loser_device
             );
             to_write.push((safe_join(&conflicts_dir, &relative)?, plain));
@@ -4828,6 +4827,57 @@ mod tests {
             let listed = eng.list_conflict_losers(&v.dir, &v.roots).await.unwrap();
             assert_eq!(listed.len(), 1, "{legacy:?}");
             assert_eq!(listed[0].path, clean, "{legacy:?}");
+        }
+    }
+
+    /// P-42b (auditoria, item 1): quando o nome sem os caracteres enganosos seria inválido
+    /// (componente vazio, termina em ponto, nome reservado), o salvamento não pode abortar (o
+    /// `merge_with_losers` travaria) nem gravar uma cópia que `list` e `clear` não enxergam (texto
+    /// claro, possivelmente um segredo, preso no disco). Grava sob `conflito~<8 hex>`, a cópia
+    /// aparece no `list` e o `clear` a apaga.
+    #[tokio::test]
+    async fn a_loser_whose_cleaned_name_would_be_invalid_is_saved_under_a_reserve_name_and_can_be_cleared(
+    ) {
+        let data = b"perdedor";
+        for (class, legacy) in [
+            (Class::Config, "d/\u{200B}/x.toml"),
+            (Class::Config, "CO\u{200B}N.toml"),
+            (Class::Config, "x.\u{200B}"),
+            (Class::Config, "d/\u{200B}"),
+            (Class::Secret, "oauth/\u{200B}"),
+        ] {
+            let v = vault3();
+            let loser = stored_loser(&v.rig, class, legacy, data).await;
+            let conflicts = [conflict(class, legacy, "pa", Some(loser))];
+            let eng = v.rig.engine("pc");
+
+            let saved = eng.save_conflict_losers(&conflicts, &v.dir, &v.roots).await;
+            assert_eq!(
+                saved,
+                Ok(SavedLosers {
+                    saved: 1,
+                    already: 0
+                }),
+                "{legacy:?}"
+            );
+            let listed = eng.list_conflict_losers(&v.dir, &v.roots).await.unwrap();
+            assert_eq!(
+                listed.len(),
+                1,
+                "a cópia tem de aparecer no list: {legacy:?}"
+            );
+            assert!(
+                listed[0].path.starts_with("conflito~"),
+                "{legacy:?}: {:?}",
+                listed[0].path
+            );
+
+            let report = eng
+                .clear_conflict_losers(&v.dir, &v.roots, &listed)
+                .await
+                .unwrap();
+            assert_eq!(report.removed, 1, "{legacy:?}");
+            assert!(tree(&v.dir).is_empty(), "{legacy:?}: {:?}", tree(&v.dir));
         }
     }
 
