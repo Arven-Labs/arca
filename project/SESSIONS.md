@@ -2,6 +2,14 @@
 
 Mais recente no topo.
 
+### 2026-12-01 — Sessão 163 (P-42b (b): o Warden sobe o `rev` para `14d0a2e` e mostra `skipped` e `forged`; warden#397 e warden#398 aguardando merge)
+
+- **Pedido**: "vamos continuar na primeira opção então" (a 1ª da lista de abertos do P-42b: o Warden mostrar `skipped` e `forged`). O trabalho foi no repo do **Warden**; o detalhe está no `SESSIONS.md` dele. Plan mode; decisões suas: rev + `skipped` + `forged` (a lista de arquivos do Vault pulados no snapshot ficou de fora, virou P184) e `forged` como aviso informativo que não promete sumir.
+- **warden#397**: o `rev` do `arca-core` de `d6be7ea` para `14d0a2e` (3 `Cargo.toml`, 4 linhas, e 1 linha do `Cargo.lock`); CI verde em `1f4da84`.
+- **warden#398** (empilhado): o ciclo conta `entries_skipped` e `forged` e o CLI e o desktop os mostram. Provas: os 5 testes novos falharam por asserção em `19c0d8e` (o 5º só depois de eu corrigir o setup: o `hub.store(id)` do harness emite token novo e invalida o anterior), passaram em `4a96aba` com CI verde, e 10 mutações (#399 a #408, fechadas) caíram nos testes previstos. A pergunta "que outro valor passaria?" achou `entries_skipped = applied.created` (vale 1, como `skipped`): o teste ganhou um 2º arquivo real.
+- **Não verificado**: o build do desktop e o `vite build` (só o PC do dono); a tela numa janela real; o `merge` ponta a ponta já tem teste no Warden (o peer com nome disfarçado faz 1 merge), mas o `restore` do arca não é chamado nesse ciclo.
+- **Em aberto, suas**: mesclar o #397 e depois o #398 (empilhados); rodar no PC o build do desktop e o `vite build`; P184 e P185 no Warden; a lista de caracteres do arca; `format_version` para versões misturadas; se rodo o `security-auditor` sobre as etapas 2 e (a) do arca.
+
 ### 2026-12-01 — Sessão 162 (P-42b (a): perdedor de conflito com nome legado é gravado sem o caractere Cf; arca#287 aguardando merge)
 
 - **Pedido**: "vamos no save losers" (item (a) aberto do P-42b, depois da etapa 2 mesclada em `0df5d92`). Plan mode; decisão sua: **opção B**, gravar sob o nome sem os caracteres Cf (descartadas: pular e contar, porque a versão perdedora some; manter o aborto, que trava o `merge`).
