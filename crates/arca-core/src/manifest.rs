@@ -181,6 +181,13 @@ pub(crate) fn without_spoofing_format_chars(path: &str) -> String {
         .collect()
 }
 
+/// Base do nome de uma cópia de conflito (P-42b, auditoria): o `path` do arquivo em conflito pode
+/// ser legado (com caractere de formatação enganoso), mas a cópia é um nome **novo** e tem de passar
+/// em `validate_path`. Esqueleto: ainda devolve o `path` como veio.
+pub(crate) fn conflict_copy_base(path: &str) -> String {
+    path.to_string()
+}
+
 fn validate_component(component: &str) -> Result<(), Error> {
     if component.is_empty() {
         return Err(Error::InvalidPath("empty component"));
@@ -652,6 +659,43 @@ mod tests {
             }
         }
         assert!(refused.is_empty(), "recusados sem dever: {refused:#?}");
+    }
+
+    /// P-42b (auditoria, itens 1 e 2): a base do nome da cópia de conflito é o próprio nome quando
+    /// ele é normal, o nome sem os caracteres enganosos quando o resultado é válido, e um nome de
+    /// reserva `conflito~<8 hex do sha256 do path original>` quando o nome limpo seria inválido
+    /// (componente vazio, termina em ponto, nome reservado...). É uma função pura: todo dispositivo
+    /// que funde o mesmo par chega ao mesmo nome (ADR 0014).
+    #[test]
+    fn the_conflict_copy_base_is_the_name_cleaned_or_a_reserve_name() {
+        assert_eq!(conflict_copy_base("app.toml"), "app.toml");
+        assert_eq!(conflict_copy_base("app\u{200B}.toml"), "app.toml");
+        assert_eq!(conflict_copy_base("sub\u{FEFF}/x.json"), "sub/x.json");
+        // ZWJ e ZWNJ são legítimos: nada a limpar
+        assert_eq!(
+            conflict_copy_base("a\u{200D}b\u{200C}.toml"),
+            "a\u{200D}b\u{200C}.toml"
+        );
+        for p in [
+            "d/\u{200B}/x",
+            "CO\u{200B}N.toml",
+            "x.\u{200B}",
+            "d/\u{200B}",
+            "\u{200B}",
+        ] {
+            let base = conflict_copy_base(p);
+            assert!(
+                base.starts_with("conflito~") && base.len() == "conflito~".len() + 8,
+                "{p:?} -> {base:?}"
+            );
+            assert_eq!(validate_path(&base), Ok(()), "{p:?} -> {base:?}");
+            assert_eq!(conflict_copy_base(p), base, "determinístico: {p:?}");
+        }
+        // o hash é do nome ORIGINAL: dois nomes que só diferem pelos caracteres não colidem
+        assert_ne!(
+            conflict_copy_base("d/\u{200B}/x"),
+            conflict_copy_base("d/\u{200B}\u{200B}/x")
+        );
     }
 
     /// P-42b etapa 2: um manifest já gravado com um nome enganoso abre, serializa e sela de novo

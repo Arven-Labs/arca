@@ -4828,6 +4828,57 @@ mod tests {
         }
     }
 
+    /// P-42b (auditoria, item 1): quando o nome sem os caracteres enganosos seria inválido
+    /// (componente vazio, termina em ponto, nome reservado), o salvamento não pode abortar (o
+    /// `merge_with_losers` travaria) nem gravar uma cópia que `list` e `clear` não enxergam (texto
+    /// claro, possivelmente um segredo, preso no disco). Grava sob `conflito~<8 hex>`, a cópia
+    /// aparece no `list` e o `clear` a apaga.
+    #[tokio::test]
+    async fn a_loser_whose_cleaned_name_would_be_invalid_is_saved_under_a_reserve_name_and_can_be_cleared(
+    ) {
+        let data = b"perdedor";
+        for (class, legacy) in [
+            (Class::Config, "d/\u{200B}/x.toml"),
+            (Class::Config, "CO\u{200B}N.toml"),
+            (Class::Config, "x.\u{200B}"),
+            (Class::Config, "d/\u{200B}"),
+            (Class::Secret, "oauth/\u{200B}"),
+        ] {
+            let v = vault3();
+            let loser = stored_loser(&v.rig, class, legacy, data).await;
+            let conflicts = [conflict(class, legacy, "pa", Some(loser))];
+            let eng = v.rig.engine("pc");
+
+            let saved = eng.save_conflict_losers(&conflicts, &v.dir, &v.roots).await;
+            assert_eq!(
+                saved,
+                Ok(SavedLosers {
+                    saved: 1,
+                    already: 0
+                }),
+                "{legacy:?}"
+            );
+            let listed = eng.list_conflict_losers(&v.dir, &v.roots).await.unwrap();
+            assert_eq!(
+                listed.len(),
+                1,
+                "a cópia tem de aparecer no list: {legacy:?}"
+            );
+            assert!(
+                listed[0].path.starts_with("conflito~"),
+                "{legacy:?}: {:?}",
+                listed[0].path
+            );
+
+            let report = eng
+                .clear_conflict_losers(&v.dir, &v.roots, &listed)
+                .await
+                .unwrap();
+            assert_eq!(report.removed, 1, "{legacy:?}");
+            assert!(tree(&v.dir).is_empty(), "{legacy:?}: {:?}", tree(&v.dir));
+        }
+    }
+
     #[tokio::test]
     async fn config_and_secret_losers_are_saved_outside_the_class_folders() {
         let v = vault3();

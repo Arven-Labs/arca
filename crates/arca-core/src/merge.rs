@@ -2,7 +2,9 @@
 //! e regra de conflito por arquivo, em três vias. Funções puras: não leem nem gravam nada.
 
 use crate::error::Error;
-use crate::manifest::{validate_path, Class, FileEntry, Manifest, MAX_COMPONENT_BYTES};
+use crate::manifest::{
+    conflict_copy_base, validate_path, Class, FileEntry, Manifest, MAX_COMPONENT_BYTES,
+};
 use crate::object::ObjectId;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -203,10 +205,11 @@ pub fn merge_files(base: &[FileEntry], left: Side, right: Side) -> Result<Merged
             left.manifest.created_at
         };
         let stamp = utc_stamp(loser_at);
-        let mut candidate = copy_path(&conflict.path, &conflict.loser_device, &stamp, None);
+        let base = conflict_copy_base(&conflict.path);
+        let mut candidate = copy_path(&base, &conflict.loser_device, &stamp, None);
         let mut n = 2;
         while taken.contains(&(Class::Vault, candidate.to_lowercase())) {
-            candidate = copy_path(&conflict.path, &conflict.loser_device, &stamp, Some(n));
+            candidate = copy_path(&base, &conflict.loser_device, &stamp, Some(n));
             n += 1;
         }
         validate_path(&candidate)?;
@@ -755,17 +758,44 @@ mod tests {
         assert!(matches!(result, Err(Error::InvalidPath(_))), "{result:?}");
     }
 
-    /// P-42b etapa 2: o manifest aceita um nome legado com caractere enganoso, mas a **cópia de
-    /// conflito** é um nome novo e continua barrada (o nome da cópia herda o caractere).
+    /// P-42b (auditoria, item 2): o manifest aceita um nome legado com caractere enganoso, e o
+    /// `merge` não pode travar por causa dele. O vencedor mantém o nome que já tinha; a **cópia de
+    /// conflito** é um nome novo e sai sem o caractere. (`try_run` já confere que as duas
+    /// orientações dão o mesmo resultado: é o que faz dois dispositivos chegarem ao mesmo nome.)
     #[test]
-    fn a_conflict_copy_of_a_legacy_spoofing_name_is_still_refused() {
+    fn a_conflict_copy_of_a_legacy_spoofing_name_is_saved_without_the_character() {
         let name = "nota\u{200B}.md";
-        let result = try_run(
+        let m = run(
             &[v(name, 1)],
             ("pa", 10, vec![v(name, 2)]),
             ("pb", 20, vec![v(name, 3)]),
         );
-        assert_eq!(result.err(), Some(Error::InvalidPath("format character")));
+        let copy = m.conflicts[0].copy_path.clone().unwrap();
+        assert!(copy.starts_with("nota.md.conflito-pa-"), "{copy}");
+        validate_path(&copy).unwrap();
+        assert!(
+            m.files.iter().any(|f| f.path == name),
+            "o vencedor mantém o nome"
+        );
+        assert!(m.files.iter().any(|f| f.path == copy), "{copy}");
+    }
+
+    /// Item 2, o caso em que o nome limpo seria inválido: a cópia vai para um nome de reserva
+    /// `conflito~<8 hex>` na raiz, em vez de travar o `merge`.
+    #[test]
+    fn a_conflict_copy_whose_cleaned_name_would_be_invalid_gets_a_reserve_name() {
+        for name in ["d/\u{200B}/x.md", "CO\u{200B}N.md", "x.\u{200B}"] {
+            let m = run(
+                &[v(name, 1)],
+                ("pa", 10, vec![v(name, 2)]),
+                ("pb", 20, vec![v(name, 3)]),
+            );
+            let copy = m.conflicts[0].copy_path.clone().unwrap();
+            assert!(copy.starts_with("conflito~"), "{name:?} -> {copy}");
+            assert!(copy.contains(".conflito-pa-"), "{name:?} -> {copy}");
+            validate_path(&copy).unwrap();
+            assert!(m.files.iter().any(|f| f.path == name), "{name:?}");
+        }
     }
 
     // ---------- fusão: classes config e secret (ADR 0010) ----------
