@@ -209,7 +209,8 @@ pub enum EngineError {
     /// `kind`: este erro nunca leva caminho nem nome de arquivo.
     #[error(
         "an interrupted apply could not be finished: a leftover copy of an old file cannot be \
-         removed ({0}); make the vault's folders writable again and run recover again"
+         checked or removed ({0}); nothing was lost, the journal was kept. Fix the folder's \
+         permissions (or the disk error) and the next recover finishes it"
     )]
     CleanupBlocked(io::ErrorKind),
     #[error("i/o error: {0}")]
