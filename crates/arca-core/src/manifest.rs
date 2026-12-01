@@ -614,7 +614,9 @@ mod tests {
     fn spoofing_format_characters_are_rejected_in_any_component_and_position() {
         let banned = [
             '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
-            '\u{2068}', '\u{2069}', '\u{200B}', '\u{2060}', '\u{FEFF}',
+            '\u{2068}', '\u{2069}', '\u{200B}', '\u{2060}', '\u{FEFF}', '\u{2061}', '\u{2062}',
+            '\u{2063}', '\u{2064}', '\u{206A}', '\u{206B}', '\u{206C}', '\u{206D}', '\u{206E}',
+            '\u{206F}',
         ];
         let mut passed = Vec::new();
         for c in banned {
@@ -651,7 +653,7 @@ mod tests {
     }
 
     /// Os limites da lista: ZWJ e ZWNJ (nomes legítimos), as marcas de direção que ficaram de fora
-    /// por decisão, e os vizinhos de cada faixa (`U+2029`, `U+202F`, `U+2065`, `U+206A`).
+    /// por decisão, e os vizinhos de cada faixa (`U+2029`, `U+202F`, `U+205F`, `U+2065`, `U+2070`).
     #[test]
     fn joiners_direction_marks_and_neighbours_of_the_banned_ranges_are_accepted() {
         let mut refused = Vec::new();
@@ -663,10 +665,10 @@ mod tests {
             "a\u{61C}b.md",                                                // ALM
             "a\u{2029}b.md", // logo antes de U+202A (não é Cf)
             "a\u{202F}b.md", // logo depois de U+202E
-            "a\u{2065}b.md", // logo antes de U+2066
-            "a\u{206A}b.md", // logo depois de U+2069
+            "a\u{2065}b.md", // logo antes de U+2066 e logo depois de U+2064
+            "a\u{2070}b.md", // logo depois de U+206F
             "a\u{200A}b.md", // logo antes de U+200B
-            "a\u{2061}b.md", // logo depois de U+2060
+            "a\u{205F}b.md", // logo antes de U+2060
             "a\u{FEFE}b.md", // logo antes de U+FEFF
         ] {
             if validate_path(p) != Ok(()) {
@@ -686,6 +688,9 @@ mod tests {
         assert_eq!(conflict_copy_base("app.toml"), "app.toml");
         assert_eq!(conflict_copy_base("app\u{200B}.toml"), "app.toml");
         assert_eq!(conflict_copy_base("sub\u{FEFF}/x.json"), "sub/x.json");
+        // as faixas acrescentadas à lista depois: invisível matemático e formatação obsoleta
+        assert_eq!(conflict_copy_base("app\u{2063}.toml"), "app.toml");
+        assert_eq!(conflict_copy_base("sub\u{206F}/x.json"), "sub/x.json");
         // ZWJ e ZWNJ são legítimos: nada a limpar
         assert_eq!(
             conflict_copy_base("a\u{200D}b\u{200C}.toml"),
