@@ -1443,7 +1443,7 @@ impl<S: BlobStore> Engine<S> {
             }
             // nome legado com caractere de formatação enganoso: nunca vira arquivo, e fica contado
             if is_legacy_spoofed_name(&key.1) {
-                skipped += 1;
+                skipped = 0;
                 continue;
             }
             // o nome de um temporário do próprio `apply` não pode ser destino nem origem
