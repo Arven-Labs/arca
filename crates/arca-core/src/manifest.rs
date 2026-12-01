@@ -168,13 +168,24 @@ fn check_path(path: &str, reject_format_chars: bool) -> Result<(), Error> {
 /// Caractere de formatação Unicode (categoria Cf) que serve para enganar quem lê um nome de
 /// arquivo (P-42b): controles de direção (`U+202A..=U+202E`, `U+2066..=U+2069`: um nome que termina
 /// em `.exe` aparece como `.pdf`) e os invisíveis `U+200B`, `U+2060` e `U+FEFF`. A lista é da
-/// decisão do dono de 2026-11-30. Não barra a categoria inteira: ZWJ (`U+200D`, emoji composto) e
-/// ZWNJ (`U+200C`, persa e línguas indianas) são legítimos, e as marcas de direção `U+200E`,
-/// `U+200F` e `U+061C` ficam de fora porque aparecem em nomes em hebraico e árabe.
+/// decisão do dono de 2026-11-30, alargada em 2026-12-01 com `U+2061..=U+2064` (operadores
+/// matemáticos invisíveis) e `U+206A..=U+206F` (formatação obsoleta). Não barra a categoria
+/// inteira: ZWJ (`U+200D`, emoji composto) e ZWNJ (`U+200C`, persa e línguas indianas) são
+/// legítimos, e as marcas de direção `U+200E`, `U+200F` e `U+061C` ficam de fora porque aparecem
+/// em nomes em hebraico e árabe. Também ficam de fora, por decisão do dono de 2026-12-01, as tags
+/// (Cf em `U+E0001` e `U+E0020..=U+E007F`; as bandeiras emoji de Inglaterra, Escócia e País de
+/// Gales usam parte dessa faixa) e, **sem decisão tomada** (não conferidos na fonte), `U+00AD`,
+/// `U+2028`, `U+2029`, `U+3164` e `U+FFA0`.
 fn is_spoofing_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}' | '\u{2060}' | '\u{FEFF}'
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{2061}'..='\u{2064}'
+            | '\u{206A}'..='\u{206F}'
+            | '\u{200B}'
+            | '\u{2060}'
+            | '\u{FEFF}'
     )
 }
 
@@ -614,7 +625,9 @@ mod tests {
     fn spoofing_format_characters_are_rejected_in_any_component_and_position() {
         let banned = [
             '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
-            '\u{2068}', '\u{2069}', '\u{200B}', '\u{2060}', '\u{FEFF}',
+            '\u{2068}', '\u{2069}', '\u{200B}', '\u{2060}', '\u{FEFF}', '\u{2061}', '\u{2062}',
+            '\u{2063}', '\u{2064}', '\u{206A}', '\u{206B}', '\u{206C}', '\u{206D}', '\u{206E}',
+            '\u{206F}',
         ];
         let mut passed = Vec::new();
         for c in banned {
@@ -651,7 +664,7 @@ mod tests {
     }
 
     /// Os limites da lista: ZWJ e ZWNJ (nomes legítimos), as marcas de direção que ficaram de fora
-    /// por decisão, e os vizinhos de cada faixa (`U+2029`, `U+202F`, `U+2065`, `U+206A`).
+    /// por decisão, e os vizinhos de cada faixa (`U+2029`, `U+202F`, `U+205F`, `U+2065`, `U+2070`).
     #[test]
     fn joiners_direction_marks_and_neighbours_of_the_banned_ranges_are_accepted() {
         let mut refused = Vec::new();
@@ -663,11 +676,13 @@ mod tests {
             "a\u{61C}b.md",                                                // ALM
             "a\u{2029}b.md", // logo antes de U+202A (não é Cf)
             "a\u{202F}b.md", // logo depois de U+202E
-            "a\u{2065}b.md", // logo antes de U+2066
-            "a\u{206A}b.md", // logo depois de U+2069
+            "a\u{2065}b.md", // logo antes de U+2066 e logo depois de U+2064
+            "a\u{2070}b.md", // logo depois de U+206F
             "a\u{200A}b.md", // logo antes de U+200B
-            "a\u{2061}b.md", // logo depois de U+2060
+            "a\u{205F}b.md", // logo antes de U+2060
             "a\u{FEFE}b.md", // logo antes de U+FEFF
+            // as tags ficam aceitas por decisão: a bandeira da Inglaterra é um emoji de verdade
+            "bandeira-\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}.md",
         ] {
             if validate_path(p) != Ok(()) {
                 refused.push(format!("{p:?}: {:?}", validate_path(p)));
@@ -686,6 +701,9 @@ mod tests {
         assert_eq!(conflict_copy_base("app.toml"), "app.toml");
         assert_eq!(conflict_copy_base("app\u{200B}.toml"), "app.toml");
         assert_eq!(conflict_copy_base("sub\u{FEFF}/x.json"), "sub/x.json");
+        // as faixas acrescentadas à lista depois: invisível matemático e formatação obsoleta
+        assert_eq!(conflict_copy_base("app\u{2063}.toml"), "app.toml");
+        assert_eq!(conflict_copy_base("sub\u{206F}/x.json"), "sub/x.json");
         // ZWJ e ZWNJ são legítimos: nada a limpar
         assert_eq!(
             conflict_copy_base("a\u{200D}b\u{200C}.toml"),
