@@ -2,7 +2,17 @@
 
 Mais recente no topo.
 
-### 2026-12-01 — Sessão 156 (P-44, etapa 3, item 3: `recover` devolve `CleanupBlocked`; arca#271 aguardando merge)
+### 2026-12-01 — Sessão 157 (P-44, etapa 3b no Warden: `rev` do `arca-core` sobe para `d6be7ea` e o ciclo explica o `CleanupBlocked`; warden#392 e warden#393 aguardando merge)
+
+- **Pedido**: "vamos na etapa 3b no warden". Sessão individual, sem workers.
+- **Dispensa e decisões suas**: (1) você dispensou em 2026-12-01 o bloqueio "o Warden espera o P-42b" e aceitou o rev `d6be7ea`, que traz o P-42b (arca#248) junto; **a medição do P-42b continua pendente**. (2) plano de 2 PRs empilhados: o bump sozinho ([warden#392](https://github.com/Arven-Labs/warden/pull/392)) e o texto ([warden#393](https://github.com/Arven-Labs/warden/pull/393)). Assumidas e não revertidas: o texto não manda apagar o `.arca-old-*` à mão; não nomeia a pasta; o hint de `SyncFirst` não mudou.
+- **O que mudou**: no Warden, 4 `Cargo.toml` e 1 linha do `Cargo.lock` (#392) e o ramo `CleanupBlocked` em `engine_failure` mais 2 testes (#393). O arca não mudou de código nesta sessão. O detalhe, as provas e os run ids estão no `SESSIONS.md` do Warden.
+- **Prova**: CI verde nos dois PRs (#392 `a7992ef`, run 46565849127; #393 `1beb3ad`, run 46569976086). Esqueleto vermelho por asserção (run 46567391343). 3 mutações no passo Tests, previsões batidas: M1 (apaga o ramo) derruba os 2 testes novos (run 46658462875), M2 (`recover` engole o erro) só o de ponta a ponta (46658514257), M3 (`kind` fixo) só o unitário (46658692682).
+- **Conferência cruzada** (`adversarial-reviewer`, sem crítico): achou que o texto não cobria a pasta de logins nem dava como achar a pasta; corrigido. O ponto da rotação ("beco sem saída") foi **desmentido por leitura**: o sync mostra o texto novo.
+- **Não verificado**: falha real do `unlink` em uso, root e não-Unix, o texto renderizado no desktop e no celular, o `desktop-e2e` e o Windows (não rodam nos PRs), nomes reais que o P-42b recusa em cofres de verdade.
+- **Corrigido aqui**: o cabeçalho da Sessão 156 dizia "aguardando merge"; o arca#271 está mesclado (`d6be7ea`).
+
+### 2026-12-01 — Sessão 156 (P-44, etapa 3, item 3: `recover` devolve `CleanupBlocked`; arca#271 mesclado em `d6be7ea`)
 
 - **Pedido**: "segue na etapa 3 do p44". Sessão individual, sem workers.
 - **Decisões suas**: (1) variante nova `EngineError::CleanupBlocked(io::ErrorKind)` no arca-core (opção B), sem caminho (regra do enum: nunca carrega caminho, nome de arquivo nem bytes); (2) só o item 3 da etapa 3; (3) **o Warden espera**: ele fixa `arca-core` em `c8e0941` (`warden-sync/Cargo.toml:34`), anterior ao arca#263, e subir o rev leva junto o P-42b (arca#248, medição sem resultado).
