@@ -168,13 +168,23 @@ fn check_path(path: &str, reject_format_chars: bool) -> Result<(), Error> {
 /// Caractere de formatação Unicode (categoria Cf) que serve para enganar quem lê um nome de
 /// arquivo (P-42b): controles de direção (`U+202A..=U+202E`, `U+2066..=U+2069`: um nome que termina
 /// em `.exe` aparece como `.pdf`) e os invisíveis `U+200B`, `U+2060` e `U+FEFF`. A lista é da
-/// decisão do dono de 2026-11-30. Não barra a categoria inteira: ZWJ (`U+200D`, emoji composto) e
-/// ZWNJ (`U+200C`, persa e línguas indianas) são legítimos, e as marcas de direção `U+200E`,
-/// `U+200F` e `U+061C` ficam de fora porque aparecem em nomes em hebraico e árabe.
+/// decisão do dono de 2026-11-30, alargada em 2026-12-01 com `U+2061..=U+2064` (operadores
+/// matemáticos invisíveis) e `U+206A..=U+206F` (formatação obsoleta). Não barra a categoria
+/// inteira: ZWJ (`U+200D`, emoji composto) e ZWNJ (`U+200C`, persa e línguas indianas) são
+/// legítimos, e as marcas de direção `U+200E`, `U+200F` e `U+061C` ficam de fora porque aparecem
+/// em nomes em hebraico e árabe. Também ficam de fora, **por decisão e sem conferir na fonte**, as
+/// tags `U+E0000..=U+E007F` (`U+E0020..=U+E007F` formam as bandeiras emoji de Inglaterra,
+/// Escócia e País de Gales) e `U+00AD`, `U+2028`, `U+2029`, `U+3164` e `U+FFA0`.
 fn is_spoofing_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}' | '\u{2060}' | '\u{FEFF}'
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{2061}'..='\u{2064}'
+            | '\u{206A}'..='\u{206F}'
+            | '\u{200B}'
+            | '\u{2060}'
+            | '\u{FEFF}'
     )
 }
 
