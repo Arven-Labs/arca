@@ -1431,6 +1431,7 @@ impl<S: BlobStore> Engine<S> {
         let keys: BTreeSet<&(Class, String)> = from_ix.keys().chain(to_ix.keys()).collect();
         let mut items = Vec::new();
         let mut same = 0;
+        let mut skipped = 0;
         for key in keys {
             let Some((_, root)) = enabled.iter().find(|(class, _)| *class == key.0) else {
                 continue;
@@ -1438,6 +1439,11 @@ impl<S: BlobStore> Engine<S> {
             let (f, t) = (from_ix.get(key), to_ix.get(key));
             // entrada que o filtro recusa (de um lado ou do outro): o arquivo local fica como está
             if f.is_some_and(|e| !self.accepts(e)) || t.is_some_and(|e| !self.accepts(e)) {
+                continue;
+            }
+            // nome legado com caractere de formatação enganoso: nunca vira arquivo, e fica contado
+            if is_legacy_spoofed_name(&key.1) {
+                skipped += 1;
                 continue;
             }
             // o nome de um temporário do próprio `apply` não pode ser destino nem origem
@@ -1471,7 +1477,7 @@ impl<S: BlobStore> Engine<S> {
             updated: counts(Kind::Update),
             removed: counts(Kind::Remove),
             unchanged: same + already,
-            skipped: 0,
+            skipped,
         };
 
         // 2. diário em disco (P-27): se o processo morrer daqui em diante, `recover` sabe voltar
@@ -1783,11 +1789,16 @@ impl<S: BlobStore> Engine<S> {
         created: &mut Created,
     ) -> Result<Restored, EngineError> {
         let mut files = 0;
+        let mut skipped = 0;
         for entry in &manifest.files {
             let Some((_, root)) = enabled.iter().find(|(class, _)| *class == entry.class) else {
                 continue;
             };
             if !self.accepts(entry) {
+                continue;
+            }
+            if is_legacy_spoofed_name(&entry.path) {
+                skipped += 1;
                 continue;
             }
             let plain = self.plain_blob(entry).await?;
@@ -1799,7 +1810,7 @@ impl<S: BlobStore> Engine<S> {
             created.files.push(written?);
             files += 1;
         }
-        Ok(Restored { files, skipped: 0 })
+        Ok(Restored { files, skipped })
     }
 }
 
@@ -2308,6 +2319,13 @@ fn place(root: &Path, dest: PathBuf, plain: &[u8]) -> (Vec<PathBuf>, Result<Path
         .map(|()| dest.clone())
         .map_err(io_error);
     (new_dirs, written)
+}
+
+/// O nome é válido para o manifest mas tem um caractere de formatação que engana a leitura
+/// (P-42b): um manifest antigo o aceita, e o disco nunca o recebe. Só esse motivo conta; qualquer
+/// outro erro de caminho segue sendo erro (`safe_join`).
+fn is_legacy_spoofed_name(rel: &str) -> bool {
+    validate_path(rel) == Err(Error::InvalidPath("format character"))
 }
 
 /// `root` + `rel` (separador `/`), recusando qualquer componente que possa sair da raiz.

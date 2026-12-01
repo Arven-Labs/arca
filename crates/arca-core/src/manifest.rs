@@ -119,8 +119,21 @@ pub struct Manifest {
     pub files: Vec<FileEntry>,
 }
 
-/// Valida um `path` de entrada. Os motivos são fixos e não repetem o caminho.
+/// Valida um `path` **novo** (scan, cópia de conflito, diário, gravação em disco): a forma de
+/// `validate_path_shape` mais a recusa dos caracteres de formatação que enganam a leitura
+/// (P-42b). Os motivos são fixos e não repetem o caminho.
 pub fn validate_path(path: &str) -> Result<(), Error> {
+    check_path(path, true)
+}
+
+/// Valida um `path` que **já está** num manifest (`Manifest::validate`): tudo de `validate_path`
+/// menos a checagem Cf. Um manifest gravado antes dessa regra continua abrindo, sendo fundido e
+/// selado de novo; o nome só é recusado onde nasce ou onde vira arquivo (P-42b, etapa 2).
+pub(crate) fn validate_path_shape(path: &str) -> Result<(), Error> {
+    check_path(path, false)
+}
+
+fn check_path(path: &str, reject_format_chars: bool) -> Result<(), Error> {
     if path.is_empty() {
         return Err(Error::InvalidPath("empty"));
     }
@@ -134,7 +147,7 @@ pub fn validate_path(path: &str) -> Result<(), Error> {
     {
         return Err(Error::InvalidPath("forbidden character"));
     }
-    if path.chars().any(is_spoofing_format_char) {
+    if reject_format_chars && path.chars().any(is_spoofing_format_char) {
         return Err(Error::InvalidPath("format character"));
     }
     if !is_nfc(path) {
@@ -239,7 +252,7 @@ impl Manifest {
         }
         let mut folded = HashSet::with_capacity(self.files.len());
         for (i, file) in self.files.iter().enumerate() {
-            validate_path(&file.path)?;
+            validate_path_shape(&file.path)?;
             if i > 0 {
                 let prev = &self.files[i - 1];
                 if (prev.class, &prev.path) >= (file.class, &file.path) {
