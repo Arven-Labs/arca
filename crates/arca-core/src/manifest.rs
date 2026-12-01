@@ -633,6 +633,32 @@ mod tests {
         assert!(refused.is_empty(), "recusados sem dever: {refused:#?}");
     }
 
+    /// P-42b etapa 2: um manifest já gravado com um nome enganoso abre, serializa e sela de novo
+    /// sem mudar (o `merge` e o `carried` re-selam entradas herdadas); só nome **novo** é barrado,
+    /// por `validate_path` (scan, cópia de conflito, diário).
+    #[test]
+    fn a_manifest_with_a_legacy_spoofing_name_still_opens_and_reseals() {
+        for p in [
+            "nota\u{200B}.md",
+            "fatura-\u{202E}fdp.exe",
+            "sub\u{FEFF}/c.md",
+        ] {
+            let m = manifest(3, &[p]);
+            let json = m
+                .to_vec()
+                .unwrap_or_else(|e| panic!("to_vec recusou {p:?}: {e:?}"));
+            assert_eq!(Manifest::from_slice(&json), Ok(m.clone()), "{p:?}");
+            let sealed = m.seal(&keys(3)).unwrap();
+            assert_eq!(Manifest::open(&keys(3), &sealed.bytes), Ok(m), "{p:?}");
+            // e o mesmo nome, como nome novo, segue recusado
+            assert_eq!(
+                validate_path(p),
+                Err(Error::InvalidPath("format character")),
+                "{p:?}"
+            );
+        }
+    }
+
     #[test]
     fn path_error_never_repeats_the_path() {
         let err = validate_path("segredo/../nome-secreto.md").unwrap_err();

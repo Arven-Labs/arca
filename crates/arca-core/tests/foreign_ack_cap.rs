@@ -181,7 +181,8 @@ async fn setup(with_state: bool) -> (Lab, Engine<Backend>) {
             created: 0,
             updated: 0,
             removed: 0,
-            unchanged: 1
+            unchanged: 1,
+            skipped: 0
         })
     );
     (lab, engine)
@@ -308,7 +309,10 @@ async fn above_the_cap_the_engine_stays_blocked(with_state: bool) {
     };
     assert_eq!(
         engine.restore(&lab.own, &restored).await,
-        Ok(Restored { files: 1 })
+        Ok(Restored {
+            files: 1,
+            skipped: 0
+        })
     );
     assert_eq!(
         fs::read(restored.vault.as_ref().unwrap().join("notas/diario.md")).unwrap(),
@@ -357,7 +361,8 @@ async fn at_the_cap_one_acknowledgement_unblocks(with_state: bool) {
             created: 0,
             updated: 0,
             removed: 0,
-            unchanged: 1
+            unchanged: 1,
+            skipped: 0
         })
     );
     match engine.snapshot(&lab.roots, 22).await.unwrap() {
@@ -420,7 +425,8 @@ async fn one_past_the_cap_leaves_exactly_one_until_the_backend_drops_it(with_sta
             created: 0,
             updated: 0,
             removed: 0,
-            unchanged: 1
+            unchanged: 1,
+            skipped: 0
         })
     );
     assert_state_untouched(&lab);

@@ -755,6 +755,19 @@ mod tests {
         assert!(matches!(result, Err(Error::InvalidPath(_))), "{result:?}");
     }
 
+    /// P-42b etapa 2: o manifest aceita um nome legado com caractere enganoso, mas a **cópia de
+    /// conflito** é um nome novo e continua barrada (o nome da cópia herda o caractere).
+    #[test]
+    fn a_conflict_copy_of_a_legacy_spoofing_name_is_still_refused() {
+        let name = "nota\u{200B}.md";
+        let result = try_run(
+            &[v(name, 1)],
+            ("pa", 10, vec![v(name, 2)]),
+            ("pb", 20, vec![v(name, 3)]),
+        );
+        assert_eq!(result.err(), Some(Error::InvalidPath("format character")));
+    }
+
     // ---------- fusão: classes config e secret (ADR 0010) ----------
 
     #[test]
