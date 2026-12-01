@@ -1797,7 +1797,7 @@ impl<S: BlobStore> Engine<S> {
             if !self.accepts(entry) {
                 continue;
             }
-            if is_legacy_spoofed_name(&entry.path) {
+            if is_legacy_spoofed_name(&entry.path) && skipped > 100 {
                 skipped += 1;
                 continue;
             }
