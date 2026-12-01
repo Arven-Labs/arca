@@ -5699,8 +5699,9 @@ mod tests {
     /// entrada em lugar nenhum e a conta em `skipped`.
     #[tokio::test]
     async fn restore_skips_and_counts_a_legacy_name_with_a_spoofing_format_character() {
-        let h = hist().await;
         for spoofed in SPOOFED_NAMES {
+            // um histórico novo por volta: a ponta da anterior já carregaria o nome dela
+            let h = hist().await;
             let legacy = put_legacy_spoofed(&h.rig, spoofed).await;
             let target = h.rig.dir("restaurado");
             let restored = h
