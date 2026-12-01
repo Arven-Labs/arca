@@ -156,7 +156,8 @@ pub enum EngineError {
     OriginalKept,
     /// Há um diário de `apply` numa pasta de classe: um `apply` anterior foi interrompido no
     /// meio da troca de arquivos, ou terminou a troca mas não conseguiu apagar um original de
-    /// lado (`.arca-old-<n>`, P-44) e deixou o diário `committed` para o `recover` terminar.
+    /// lado (`.arca-old-<n>`, P-44) e deixou o diário `committed` para o `recover` terminar
+    /// (se o `recover` também não conseguir apagá-lo, devolve `CleanupBlocked`).
     /// Nada foi lido nem escrito; chame `Engine::recover` antes.
     #[error("an interrupted apply left a journal; run recover first")]
     Interrupted,
@@ -201,6 +202,17 @@ pub enum EngineError {
     /// O manifest (ou um blob que ele cita) não está no armazenamento.
     #[error("object referenced is missing from the store")]
     MissingObject,
+    /// `recover` não conseguiu apagar (ou conferir) o original de lado (`.arca-old-<n>`) de um
+    /// `apply` que já trocou os arquivos (P-44 etapa 3). Nada foi perdido: o diário `committed`
+    /// ficou, o arquivo antigo continua ao lado e o `recover` seguinte termina a limpeza assim que
+    /// a causa (em geral a pasta sem permissão de escrita) deixar de existir. Só carrega o
+    /// `kind`: este erro nunca leva caminho nem nome de arquivo.
+    #[error(
+        "an interrupted apply could not be finished: a leftover copy of an old file cannot be \
+         checked or removed ({0}); nothing was lost, the journal was kept. Fix the folder's \
+         permissions (or the disk error) and the next recover finishes it"
+    )]
+    CleanupBlocked(io::ErrorKind),
     #[error("i/o error: {0}")]
     Io(io::ErrorKind),
 }
@@ -1519,7 +1531,7 @@ impl<S: BlobStore> Engine<S> {
     /// pela metade, ou termina a que já valeu. Nunca sobrescreve nem apaga o que não bate com
     /// o diário. Sem diário, não faz nada. Idempotente. Se não conseguir apagar um original de
     /// lado já substituído (`unlink` ou `stat` com erro que não seja "não existe"), devolve
-    /// `Io` e **mantém todos os diários** (P-44): enquanto a causa durar, o `apply` e o
+    /// `CleanupBlocked` e **mantém todos os diários** (P-44): enquanto a causa durar, o `apply` e o
     /// `snapshot` seguem recusando com `Interrupted`, e o que já tinha ido para `kept` nesta
     /// tentativa não é reportado.
     pub async fn recover(&self, roots: &Roots) -> Result<Recovered, EngineError> {
@@ -6370,7 +6382,7 @@ mod tests {
         unlock_folder(&sub);
         assert_eq!(
             result,
-            Err(EngineError::Io(io::ErrorKind::PermissionDenied))
+            Err(EngineError::CleanupBlocked(io::ErrorKind::PermissionDenied))
         );
         assert!(Journal::exists(&target), "o diário devia ter ficado");
         assert_eq!(fs::read(sub.join(".arca-old-0")).unwrap(), b"1");
@@ -6404,7 +6416,7 @@ mod tests {
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(
             result,
-            Err(EngineError::Io(io::ErrorKind::PermissionDenied))
+            Err(EngineError::CleanupBlocked(io::ErrorKind::PermissionDenied))
         );
         assert!(Journal::exists(&target), "o diário devia ter ficado");
         assert_eq!(fs::read(sub.join(".arca-old-0")).unwrap(), b"1");
@@ -6413,6 +6425,33 @@ mod tests {
         assert_eq!(recovered.completed, 1);
         assert!(!Journal::exists(&target));
         assert!(!sub.join(".arca-old-0").exists());
+    }
+
+    /// P-44 etapa 3: só a limpeza do original de lado vira `CleanupBlocked`. Uma pasta que o
+    /// `recover` nem consegue abrir segue sendo `Io` (causa diferente, outra saída), e o diário
+    /// também fica.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recover_that_cannot_open_the_folder_stays_a_plain_io_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = hist().await;
+        let target = h.target.clone();
+        let _ = committed_apply(&target);
+        let sub = target.join("sub");
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&sub).is_ok() {
+            // rodando como root: a permissão não barra a abertura, o teste não prova nada
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let result = h.rig.engine("pc").recover(&vault_only(&target)).await;
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            result,
+            Err(EngineError::Io(io::ErrorKind::PermissionDenied))
+        );
+        assert!(Journal::exists(&target), "o diário devia ter ficado");
+        assert_eq!(fs::read(sub.join(".arca-old-0")).unwrap(), b"1");
     }
 
     /// P-44: se a pessoa editou o destino entre a falha e o `recover`, a recuperação não apaga o

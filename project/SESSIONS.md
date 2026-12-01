@@ -2,6 +2,18 @@
 
 Mais recente no topo.
 
+### 2026-12-01 — Sessão 156 (P-44, etapa 3, item 3: `recover` devolve `CleanupBlocked`; arca#271 aguardando merge)
+
+- **Pedido**: "segue na etapa 3 do p44". Sessão individual, sem workers.
+- **Decisões suas**: (1) variante nova `EngineError::CleanupBlocked(io::ErrorKind)` no arca-core (opção B), sem caminho (regra do enum: nunca carrega caminho, nome de arquivo nem bytes); (2) só o item 3 da etapa 3; (3) **o Warden espera**: ele fixa `arca-core` em `c8e0941` (`warden-sync/Cargo.toml:34`), anterior ao arca#263, e subir o rev leva junto o P-42b (arca#248, medição sem resultado).
+- **O que mudou** ([arca#271](https://github.com/Arven-Labs/arca/pull/271)): `engine.rs` (variante, doc de `Interrupted` e `recover`), `journal.rs` (o `unlink` em `remove_aside` e o `stat` do `.arca-old-n` na fase `committed` devolvem `CleanupBlocked(kind)`; o resto do `recover` segue `Io`).
+- **Prova antes da correção**: esqueleto `8de4232` (Rust, run 46558831823): 696 passaram e 2 falharam por asserção (`recover_keeps_the_journal_while_the_old_file_still_cannot_be_removed` e `recover_keeps_the_journal_when_the_old_file_cannot_even_be_checked`). O teste novo `recover_that_cannot_open_the_folder_stays_a_plain_io_error` passa já no esqueleto de propósito: guarda o que **não** muda.
+- **CI verde**: correção `a35f5d8` (Rust 46559454150) e, depois do ajuste de texto, `ec6b745` (Rust 46559775617, CI Private Files 46559775610).
+- **Revisão** (`adversarial-reviewer`, sem crítico): aceito o item 1 (o texto mandava "tornar gravável", falso para o `stat`; ficou neutro em `ec6b745`). O resto virou limitação registrada (abaixo).
+- **Mutações** (base `ec6b745`, no passo Test, nomes lidos no log): M1 `remove_aside` volta a `io_error` (run 46560348814): caiu só o teste do `unlink`; M2 `stat` volta a `io_error` (46560378623): caiu só o teste do `stat`; **M3 `kind` fixo em `PermissionDenied` (46560406160): sobreviveu, 698 passaram.** M3 é lacuna: os testes só usam `PermissionDenied`, então o repasse do `kind` não está provado. Os 3 PRs de mutação (#272 a #274) foram fechados.
+- **Não verificado**: falha real do `unlink` em uso (a permissão é tirada à mão), root e não-Unix (os testes saem calados como root; o CI não é root), vários diários com a variante, o texto que a pessoa vê no desktop e no celular (o Warden não subiu o rev).
+- **Limitações abertas** (P-44): `keep()` engole o erro do `link`/`unlink` com a pasta sem escrita e o destino editado (pré-existente; o `.arca-old-n` volta como `kept` e o diário sai); `.arca-new-n` também é engolido; `open_parent` falhando na fase `committed` segue `Io` enquanto o `finish` o trata como limpeza bloqueada (escolha sua); **no Warden, ao subir o rev, a rotação manda "sincronizar primeiro" (`Interrupted` → `Remedy::SyncFirst`) e o sync falha com `CleanupBlocked`: beco sem saída que o PR do Warden tem de tratar**.
+
 ### 2026-11-30 — Sessão 155 (P-44, etapa 2: `finish` informa a falha do `unlink` e o diário `committed` fica; arca#263 aguardando merge)
 
 - **Pedido**: "vamos de equipe e p44". Recomendei "um PR + onda de workers de mutação" (1 tarefa em 1 crate; a equipe só paralelizaria as mutações) e você aceitou; o código fui eu, os workers fizeram só as 7 mutações e os dois revisores. Plan mode, plano aprovado. **O registro da Sessão 154 está defasado**: o #259 já estava `MERGED` (20:23 UTC) quando esta sessão abriu.
