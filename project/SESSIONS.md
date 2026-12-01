@@ -2,6 +2,16 @@
 
 Mais recente no topo.
 
+### 2026-12-01 — Sessão 158 (P-42b: auditoria do que já está mesclado e na `main` do Warden; medição entregue ao dono, sem resultado; docs corrigidos)
+
+- **Pedido**: "vamos de p42b ent". Você escolheu "medição + auditoria + doc" (não a mitigação da frota mista). Sessão individual com 2 subagentes só de leitura (`security-auditor` e `adversarial-reviewer`, sem `git checkout`).
+- **Medição**: esta VM não tem cofre do Warden, então ela é sua. Entreguei um bloco de leitura (`find "$HOME"` com `perl`, lista U+XXXX e o caminho, validado numa pasta de teste: pega U+202E e U+200B, ignora ZWJ, LRM e `.cache`). **Resultado: não informado**; segue "não verificado".
+- **O que as duas revisões acharam e eu conferi no código** (`engine.rs:94, 455-490, 709-719`; Warden `arca_sync.rs:~718, ~1081`): `Manifest::open` recusa também o manifest **já gravado**; ele vai para `rejected` e `rejected` não vazio recusa `snapshot`, `merge` e `begin_epoch`; no Warden o ciclo para antes do `pull` e a rotação cai em `NeedsRepair` sem saída que preserve o estado. Com versões misturadas, o `pull` do aparelho novo descarta como `Forged` o manifest do antigo, em silêncio. Nenhum código do Warden lê `forged` nem avisa de arquivo do Vault pulado pelo scan. **O Warden já carrega o filtro (warden#392).**
+- **Só do revisor/auditor, não conferido por mim**: a ressurreição de arquivo apagado na fusão sem ancestral (leitura), a lista de lacunas de caracteres (tags U+E0000, U+2061 a U+2064, U+206A a U+206F, U+2028 e U+2029, U+3164, U+FFA0, U+00AD), as 21 mutações previstas (M18, M19 e M20 sobrevivem por leitura) e que o P-42b isolado é o commit `2d3a4e5` (os `created_at` em ms vieram de arca#229 e #228, não dele).
+- **Docs corrigidos** (arca, PR de docs): `AMEACAS.md` T26 (estava "LACUNA (P-42)", é coberta desde arca#168), nova T26b (spoofing Cf, com o risco de disponibilidade) e T28 (P-44 etapas 2 e 3); `PENDING.md` P-42b com a auditoria e a etapa 2 aberta.
+- **Não verificado**: a prevalência real dos nomes (medição), qualquer execução (ADR 0017: nada rodou), se `begin_epoch` consegue sair de um estado com `rejected` (o remédio), e a UI.
+- **Em aberto, suas**: (1) colar o resultado da medição; (2) a **etapa 2 do P-42b**: separar validação de escrita e de leitura (tolerar o nome legado na leitura) ou manter a recusa com migração; (3) a lista (lacunas acima); (4) enquanto isso, **o Warden `main` já traz o risco**: decidir se reverte o rev (warden#392) até a etapa 2.
+
 ### 2026-12-01 — Sessão 157 (P-44, etapa 3b no Warden: `rev` do `arca-core` sobe para `d6be7ea` e o ciclo explica o `CleanupBlocked`; warden#392 e warden#393 aguardando merge)
 
 - **Pedido**: "vamos na etapa 3b no warden". Sessão individual, sem workers.
