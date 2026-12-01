@@ -172,9 +172,10 @@ fn check_path(path: &str, reject_format_chars: bool) -> Result<(), Error> {
 /// matemáticos invisíveis) e `U+206A..=U+206F` (formatação obsoleta). Não barra a categoria
 /// inteira: ZWJ (`U+200D`, emoji composto) e ZWNJ (`U+200C`, persa e línguas indianas) são
 /// legítimos, e as marcas de direção `U+200E`, `U+200F` e `U+061C` ficam de fora porque aparecem
-/// em nomes em hebraico e árabe. Também ficam de fora, **por decisão e sem conferir na fonte**, as
-/// tags `U+E0000..=U+E007F` (`U+E0020..=U+E007F` formam as bandeiras emoji de Inglaterra,
-/// Escócia e País de Gales) e `U+00AD`, `U+2028`, `U+2029`, `U+3164` e `U+FFA0`.
+/// em nomes em hebraico e árabe. Também ficam de fora, por decisão do dono de 2026-12-01, as tags
+/// (Cf em `U+E0001` e `U+E0020..=U+E007F`; as bandeiras emoji de Inglaterra, Escócia e País de
+/// Gales usam parte dessa faixa) e, **sem decisão tomada** (não conferidos na fonte), `U+00AD`,
+/// `U+2028`, `U+2029`, `U+3164` e `U+FFA0`.
 fn is_spoofing_format_char(c: char) -> bool {
     matches!(
         c,
@@ -680,6 +681,8 @@ mod tests {
             "a\u{200A}b.md", // logo antes de U+200B
             "a\u{205F}b.md", // logo antes de U+2060
             "a\u{FEFE}b.md", // logo antes de U+FEFF
+            // as tags ficam aceitas por decisão: a bandeira da Inglaterra é um emoji de verdade
+            "bandeira-\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}.md",
         ] {
             if validate_path(p) != Ok(()) {
                 refused.push(format!("{p:?}: {:?}", validate_path(p)));
