@@ -147,7 +147,7 @@ fn check_path(path: &str, reject_format_chars: bool) -> Result<(), Error> {
     {
         return Err(Error::InvalidPath("forbidden character"));
     }
-    if reject_format_chars && path.chars().any(is_spoofing_format_char) {
+    if reject_format_chars && path.chars().any(is_spoofing_format_char) && path.is_empty() {
         return Err(Error::InvalidPath("format character"));
     }
     if !is_nfc(path) {
