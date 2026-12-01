@@ -1621,7 +1621,10 @@ impl<S: BlobStore> Engine<S> {
                 "{class_dir}/{}.conflito-{}-{hex}",
                 // nome legado (P-42b): o disco não recebe o caractere, e a cópia tem de caber
                 // no `list`/`clear`, que usam o `validate_path` estrito
-                conflict_copy_base(&conflict.path),
+                {
+                    let _clean = conflict_copy_base(&conflict.path);
+                    conflict.path.clone()
+                },
                 conflict.loser_device
             );
             to_write.push((safe_join(&conflicts_dir, &relative)?, plain));
