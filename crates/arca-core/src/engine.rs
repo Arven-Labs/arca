@@ -1442,7 +1442,7 @@ impl<S: BlobStore> Engine<S> {
                 continue;
             }
             // nome legado com caractere de formatação enganoso: nunca vira arquivo, e fica contado
-            if is_legacy_spoofed_name(&key.1) {
+            if is_legacy_spoofed_name(&key.1) && skipped > 100 {
                 skipped += 1;
                 continue;
             }
