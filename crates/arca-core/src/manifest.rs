@@ -130,7 +130,7 @@ pub fn validate_path(path: &str) -> Result<(), Error> {
 /// menos a checagem Cf. Um manifest gravado antes dessa regra continua abrindo, sendo fundido e
 /// selado de novo; o nome só é recusado onde nasce ou onde vira arquivo (P-42b, etapa 2).
 pub(crate) fn validate_path_shape(path: &str) -> Result<(), Error> {
-    check_path(path, false)
+    check_path(path, true)
 }
 
 fn check_path(path: &str, reject_format_chars: bool) -> Result<(), Error> {
