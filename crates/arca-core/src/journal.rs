@@ -424,7 +424,7 @@ fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootReco
                 match folder.stat(&aside) {
                     Ok(_) => {}
                     Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                    Err(err) => return Err(EngineError::CleanupBlocked(err.kind())),
+                    Err(err) => return Err(io_error(err)),
                 }
                 let in_place = match (e.kind, sha_in(&folder, name)) {
                     (Kind::Update, Ok(Some(sha))) => Some(sha) == e.to_sha,
