@@ -1798,7 +1798,7 @@ impl<S: BlobStore> Engine<S> {
                 continue;
             }
             if is_legacy_spoofed_name(&entry.path) {
-                skipped += 1;
+                skipped = 0;
                 continue;
             }
             let plain = self.plain_blob(entry).await?;
