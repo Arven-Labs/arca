@@ -4777,6 +4777,13 @@ mod tests {
                 "oauth/sub\u{FEFF}/x.json",
                 "oauth/sub/x.json",
             ),
+            // ZWJ e ZWNJ são nomes legítimos e ficam como estão: o filtro não tira a mais
+            (
+                Class::Config,
+                "config",
+                "a\u{200D}b\u{200C}.toml",
+                "a\u{200D}b\u{200C}.toml",
+            ),
         ] {
             let v = vault3();
             let loser = stored_loser(&v.rig, class, legacy, data).await;
