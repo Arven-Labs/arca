@@ -186,6 +186,7 @@ fn is_spoofing_format_char(c: char) -> bool {
             | '\u{200B}'
             | '\u{2060}'
             | '\u{FEFF}'
+            | '\u{E0020}'..='\u{E007F}'
     )
 }
 
