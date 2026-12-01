@@ -307,6 +307,9 @@ pub struct Applied {
     pub removed: usize,
     /// Já estava no estado de destino (igual nos dois manifests, ou já aplicado antes).
     pub unchanged: usize,
+    /// Entradas do manifest que o `apply` não gravou porque o nome tem um caractere de
+    /// formatação que engana a leitura (P-42b, etapa 2): o manifest as aceita, o disco não.
+    pub skipped: usize,
 }
 
 /// Resultado de `Engine::recover`.
@@ -324,6 +327,8 @@ pub struct Recovered {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Restored {
     pub files: usize,
+    /// Como em `Applied::skipped`: entradas com nome de formatação enganoso, não gravadas.
+    pub skipped: usize,
 }
 
 /// Decide se uma entrada de manifest que veio de fora pode ser aplicada (`with_entry_filter`).
@@ -1426,6 +1431,7 @@ impl<S: BlobStore> Engine<S> {
         let keys: BTreeSet<&(Class, String)> = from_ix.keys().chain(to_ix.keys()).collect();
         let mut items = Vec::new();
         let mut same = 0;
+        let mut skipped = 0;
         for key in keys {
             let Some((_, root)) = enabled.iter().find(|(class, _)| *class == key.0) else {
                 continue;
@@ -1433,6 +1439,11 @@ impl<S: BlobStore> Engine<S> {
             let (f, t) = (from_ix.get(key), to_ix.get(key));
             // entrada que o filtro recusa (de um lado ou do outro): o arquivo local fica como está
             if f.is_some_and(|e| !self.accepts(e)) || t.is_some_and(|e| !self.accepts(e)) {
+                continue;
+            }
+            // nome legado com caractere de formatação enganoso: nunca vira arquivo, e fica contado
+            if is_legacy_spoofed_name(&key.1) {
+                skipped += 1;
                 continue;
             }
             // o nome de um temporário do próprio `apply` não pode ser destino nem origem
@@ -1466,6 +1477,7 @@ impl<S: BlobStore> Engine<S> {
             updated: counts(Kind::Update),
             removed: counts(Kind::Remove),
             unchanged: same + already,
+            skipped,
         };
 
         // 2. diário em disco (P-27): se o processo morrer daqui em diante, `recover` sabe voltar
@@ -1777,11 +1789,16 @@ impl<S: BlobStore> Engine<S> {
         created: &mut Created,
     ) -> Result<Restored, EngineError> {
         let mut files = 0;
+        let mut skipped = 0;
         for entry in &manifest.files {
             let Some((_, root)) = enabled.iter().find(|(class, _)| *class == entry.class) else {
                 continue;
             };
             if !self.accepts(entry) {
+                continue;
+            }
+            if is_legacy_spoofed_name(&entry.path) {
+                skipped += 1;
                 continue;
             }
             let plain = self.plain_blob(entry).await?;
@@ -1793,7 +1810,7 @@ impl<S: BlobStore> Engine<S> {
             created.files.push(written?);
             files += 1;
         }
-        Ok(Restored { files })
+        Ok(Restored { files, skipped })
     }
 }
 
@@ -2302,6 +2319,13 @@ fn place(root: &Path, dest: PathBuf, plain: &[u8]) -> (Vec<PathBuf>, Result<Path
         .map(|()| dest.clone())
         .map_err(io_error);
     (new_dirs, written)
+}
+
+/// O nome é válido para o manifest mas tem um caractere de formatação que engana a leitura
+/// (P-42b): um manifest antigo o aceita, e o disco nunca o recebe. Só esse motivo conta; qualquer
+/// outro erro de caminho segue sendo erro (`safe_join`).
+fn is_legacy_spoofed_name(rel: &str) -> bool {
+    validate_path(rel) == Err(Error::InvalidPath("format character"))
 }
 
 /// `root` + `rel` (separador `/`), recusando qualquer componente que possa sair da raiz.
@@ -5371,7 +5395,8 @@ mod tests {
                 created: 2,
                 updated: 1,
                 removed: 3,
-                unchanged: 2
+                unchanged: 2,
+                skipped: 0
             }
         );
         let after = tree(&h.target);
@@ -5396,7 +5421,8 @@ mod tests {
                 created: 0,
                 updated: 0,
                 removed: 0,
-                unchanged: 8
+                unchanged: 8,
+                skipped: 0
             }
         );
         assert_eq!(tree(&h.target), h.v2_tree);
@@ -5418,7 +5444,8 @@ mod tests {
                 created: 5, // a.md, sub/other.md, keep.md, new.md, deep/new/x.md
                 updated: 0,
                 removed: 0,
-                unchanged: 0
+                unchanged: 0,
+                skipped: 0
             }
         );
         assert_eq!(tree(&fresh), h.v2_tree);
@@ -5536,7 +5563,8 @@ mod tests {
                 created: 0,
                 updated: 0,
                 removed: 0,
-                unchanged: 0
+                unchanged: 0,
+                skipped: 0
             }
         );
         assert_eq!(tree(&h.target), before);
@@ -5646,34 +5674,103 @@ mod tests {
         }
     }
 
-    /// P-42b: o `restore` de um manifest autenticado com um nome que engana a leitura (controle de
-    /// direção, invisível) recusa o manifest inteiro e não grava nada, em qualquer componente.
+    /// Nomes que enganam a leitura (P-42b), em qualquer componente, para os testes da etapa 2.
+    const SPOOFED_NAMES: [&str; 3] = [
+        "fatura-\u{202E}fdp.exe",
+        "sub\u{200B}/c.md",
+        "a/b\u{FEFF}.md",
+    ];
+
+    /// Um manifest legado: o da ponta mais uma entrada com `spoofed` no nome (o blob é o de um
+    /// arquivo de verdade, então só o nome a denuncia).
+    async fn put_legacy_spoofed(rig: &Rig, spoofed: &str) -> ObjectId {
+        put_forged_raw(rig, |m| {
+            let mut extra = m.files[0].clone();
+            extra.path = spoofed.to_string();
+            m.files.push(extra);
+            m.files
+                .sort_by(|a, b| (a.class, &a.path).cmp(&(b.class, &b.path)));
+        })
+        .await
+    }
+
+    /// P-42b etapa 2: o `restore` de um manifest já gravado com um nome que engana a leitura
+    /// (controle de direção, invisível) não recusa o manifest: restaura o resto, não grava essa
+    /// entrada em lugar nenhum e a conta em `skipped`.
     #[tokio::test]
-    async fn a_name_with_a_spoofing_format_character_is_never_restored() {
-        let h = hist().await;
-        for spoofed in [
-            "fatura-\u{202E}fdp.exe",
-            "sub\u{200B}/c.md",
-            "a/b\u{FEFF}.md",
-        ] {
-            let forged = put_forged_raw(&h.rig, |m| {
-                m.files[0].path = spoofed.to_string();
-                m.files
-                    .sort_by(|a, b| (a.class, &a.path).cmp(&(b.class, &b.path)));
-            })
-            .await;
+    async fn restore_skips_and_counts_a_legacy_name_with_a_spoofing_format_character() {
+        for spoofed in SPOOFED_NAMES {
+            // um histórico novo por volta: a ponta da anterior já carregaria o nome dela
+            let h = hist().await;
+            let legacy = put_legacy_spoofed(&h.rig, spoofed).await;
             let target = h.rig.dir("restaurado");
-            let result = h
+            let restored = h
                 .rig
                 .engine("pc")
-                .restore(&forged, &vault_only(&target))
-                .await;
+                .restore(&legacy, &vault_only(&target))
+                .await
+                .unwrap();
             assert_eq!(
-                result.err(),
-                Some(EngineError::Object(Error::InvalidPath("format character"))),
+                restored,
+                Restored {
+                    files: h.v2_tree.len(),
+                    skipped: 1
+                },
                 "{spoofed:?}"
             );
-            assert!(tree(&target).is_empty(), "{spoofed:?}: {:?}", tree(&target));
+            assert_eq!(tree(&target), h.v2_tree, "{spoofed:?}");
+        }
+    }
+
+    /// P-42b etapa 2: o `apply` aplica o que o manifest legado tem de normal e pula, contando, a
+    /// entrada com nome enganoso. Antes, o `safe_join` abortava o `apply` inteiro.
+    #[tokio::test]
+    async fn apply_skips_and_counts_a_legacy_name_with_a_spoofing_format_character() {
+        for spoofed in SPOOFED_NAMES {
+            let h = hist().await;
+            let legacy = put_legacy_spoofed(&h.rig, spoofed).await;
+            let applied = h
+                .rig
+                .engine("pc")
+                .apply(Some(&h.v1), &legacy, &vault_only(&h.target))
+                .await
+                .unwrap();
+            assert_eq!(
+                applied,
+                Applied {
+                    created: 2,
+                    updated: 1,
+                    removed: 3,
+                    unchanged: 2,
+                    skipped: 1
+                },
+                "{spoofed:?}"
+            );
+            assert_eq!(tree(&h.target), h.v2_tree, "{spoofed:?}");
+        }
+    }
+
+    /// P-42b etapa 2: um manifest legado como ponta não é `rejected` (isso travaria `snapshot`,
+    /// `merge` e `begin_epoch`), e o `snapshot` seguinte funciona e não carrega o nome enganoso.
+    #[tokio::test]
+    async fn a_legacy_tip_is_not_rejected_and_the_next_snapshot_drops_the_name() {
+        for spoofed in SPOOFED_NAMES {
+            let h = hist().await;
+            let legacy = put_legacy_spoofed(&h.rig, spoofed).await;
+            let eng = h.rig.engine("pc");
+            let heads = eng.heads().await.unwrap();
+            assert!(
+                heads.rejected.is_empty(),
+                "{spoofed:?}: {:?}",
+                heads.rejected
+            );
+            assert!(heads.tips.iter().any(|t| t.id == legacy), "{spoofed:?}");
+            let (_, manifest, ..) = created(eng.snapshot(&vault_only(&h.target), 3).await.unwrap());
+            assert!(
+                manifest.files.iter().all(|f| f.path != spoofed),
+                "{spoofed:?}: {:?}",
+                file_paths(&manifest)
+            );
         }
     }
 
@@ -6637,7 +6734,10 @@ mod tests {
         };
         assert_eq!(
             eng.restore(&id, &restored_roots).await.unwrap(),
-            Restored { files: 5 }
+            Restored {
+                files: 5,
+                skipped: 0
+            }
         );
         assert_eq!(tree(&target.join("vault")), tree(&vault));
         assert_eq!(tree(&target.join("config")), tree(&config));
@@ -6934,7 +7034,13 @@ mod tests {
             .restore(&id, &vault_only(&target))
             .await
             .unwrap();
-        assert_eq!(restored, Restored { files: 5 });
+        assert_eq!(
+            restored,
+            Restored {
+                files: 5,
+                skipped: 0
+            }
+        );
         assert_eq!(tree(&target), tree(&vault));
     }
 
@@ -7291,7 +7397,13 @@ mod tests {
         let only_vault = rig.tmp.path().join("so-vault");
         let never = rig.tmp.path().join("nunca-logins");
         let restored = eng.restore(&id, &vault_only(&only_vault)).await.unwrap();
-        assert_eq!(restored, Restored { files: 1 });
+        assert_eq!(
+            restored,
+            Restored {
+                files: 1,
+                skipped: 0
+            }
+        );
         assert_eq!(tree(&only_vault).keys().collect::<Vec<_>>(), ["nota.md"]);
         assert!(!never.exists());
     }

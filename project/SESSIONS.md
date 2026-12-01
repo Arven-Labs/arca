@@ -2,6 +2,16 @@
 
 Mais recente no topo.
 
+### 2026-12-01 — Sessão 161 (P-42b etapa 2: manifest legado com Cf abre, `apply` e `restore` pulam e contam; arca#279 aguardando merge)
+
+- **Pedido**: "sessão individual, vamos de etapa 2 do p42b". Plan mode; decisões suas: **tolerar na leitura** (opção A) e **lista de caracteres fora desta etapa**.
+- **Desenho**: o corte é por onde o nome nasce, não "ler × escrever". `Manifest::validate` passou a usar `validate_path_shape` (sem Cf), então manifest legado abre, é fundido e re-selado; `validate_path` (estrito) segue no `scan`, na cópia de conflito, no diário, em `losers` e no `safe_join`. `apply` e `write_entries` (`restore`) pulam a entrada que só falha por "format character" e a contam em `skipped` (campo novo de `Applied` e `Restored`).
+- **Testes primeiro**: 4 novos (manifest, `restore`, `apply`, ponta legada não vira `rejected`) e 1 de guarda (`merge`: a cópia de conflito do nome legado segue recusada), substituindo `a_name_with_a_spoofing_format_character_is_never_restored`. O 1º run (`c0d63d1`) **não conta como prova**: quebrou no compilador (`E0063`, um `Restored { files: 1 }` esquecido). Em `12abc97`: 698 passaram, 4 falharam por asserção, nas causas certas. Em `55dfaf0` o teste do `restore` falhou por defeito do próprio teste (pasta reaproveitada e ponta contaminada pela volta anterior); corrigido em `47b1688`, **CI verde: 702 testes**.
+- **Mutações** (M1 a M7, #280 a #286, fechadas e branches apagadas pelo `limpar-branch.sh`): todas caíram no passo **Test**, com os nomes previstos (M1: 4 testes; M2 e M4: `apply_skips…`; M3 e M5: `restore_skips…`; M7: o de `merge`). M6 (a estrita deixa passar Cf) derrubou 7, um a mais do que previ (`a_name_that_reads_as_another_extension…`). Equivalente, não roda: alargar `is_legacy_spoofed_name` para qualquer erro.
+- **Achado na leitura adversária (sem teste)**: `save_losers` (Config e Secret, `engine.rs:~1622`) usa `safe_join` estrito e aborta com `InvalidPath` se o nome do perdedor for legado. Registrado no P-42b, fora do PR.
+- **Não verificado**: classe sem pasta ligada; `merge` real com ponta legada; o efeito no Warden; nada rodou na VM além de `cargo fmt --check` (ADR 0017). Não rodei `security-auditor` nem `adversarial-reviewer` (o §4 manda para parsing de dado externo): decisão sua se rodo antes do merge.
+- **Em aberto, suas**: mesclar o #279; rodar a revisão do auditor; o `rev` do Warden e o aviso de `skipped`/`forged` lá; a lista de caracteres; `format_version` para versões misturadas.
+
 ### 2026-12-01 — Sessão 160 (P-42b: medição concluída, ninguém usa o modo arca fora do desenvolvimento)
 
 - **Pedido**: "por onde continuamos?" e, depois da minha recomendação, "1 é só comandos no terminal?". Entreguei os comandos (`git pull`, `cargo run -p warden-cli`, `/arca sync`, confirmados no `README` e no `interactive.rs` do Warden).

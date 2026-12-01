@@ -390,7 +390,8 @@ async fn a_fresh_second_device_with_the_new_key_receives_the_resealed_entries() 
             created: 6,
             updated: 0,
             removed: 0,
-            unchanged: 0
+            unchanged: 0,
+            skipped: 0
         })
     );
     assert_files_are_the_originals(&roots_c, &published);
@@ -410,7 +411,8 @@ async fn a_fresh_second_device_with_the_new_key_receives_the_resealed_entries() 
             created: 0,
             updated: 0,
             removed: 0,
-            unchanged: 6
+            unchanged: 6,
+            skipped: 0
         })
     );
     match c.snapshot(&roots_c, 9).await.unwrap() {
@@ -488,7 +490,8 @@ async fn a_second_device_that_moves_from_epoch_one_to_the_new_key_receives_the_r
             created: 5,
             updated: 0,
             removed: 0,
-            unchanged: 1
+            unchanged: 1,
+            skipped: 0
         })
     );
     assert_files_are_the_originals(&roots_c, &published);
@@ -655,7 +658,8 @@ async fn a_second_device_on_the_old_key_without_a_state_file_is_blocked_for_appl
             created: 5,
             updated: 0,
             removed: 0,
-            unchanged: 0
+            unchanged: 0,
+            skipped: 0
         })
     );
     for (class, path, bytes) in expected() {
