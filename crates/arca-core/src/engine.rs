@@ -1064,11 +1064,14 @@ impl<S: BlobStore> Engine<S> {
                     continue;
                 }
                 // só conta o que este dispositivo aplicaria: uma entrada que o filtro recusa (um
-                // nome estranho publicado por outro dispositivo) não faz da pasta vazia um
-                // "esvaziei a classe"
+                // nome estranho publicado por outro dispositivo, ou um nome legado com caractere de
+                // formatação enganoso, que o `apply` pula) não faz da pasta vazia um "esvaziei a
+                // classe"
                 let had = base_files
                     .iter()
-                    .filter(|f| f.class == class && self.accepts(f))
+                    .filter(|f| {
+                        f.class == class && self.accepts(f) && !is_legacy_spoofed_name(&f.path)
+                    })
                     .count();
                 if had > 0 && !present(class) {
                     return Err(EngineError::ClassEmptied { class, had });
@@ -5827,6 +5830,47 @@ mod tests {
             );
             assert_eq!(tree(&h.target), h.v2_tree, "{spoofed:?}");
         }
+    }
+
+    /// P-42b (auditoria, item 3): o piso `ClassEmptied` só conta o que este dispositivo aplicaria.
+    /// Uma ponta cujas entradas Vault são todas de nome legado (que o `apply` nunca grava) não faz
+    /// de uma pasta vazia um "esvaziei a classe": o `snapshot` segue e não leva o nome adiante.
+    #[tokio::test]
+    async fn a_tip_with_only_legacy_named_entries_does_not_make_an_empty_folder_a_class_emptied() {
+        let h = hist().await;
+        put_forged_raw(&h.rig, |m| {
+            let mut only = m.files[0].clone();
+            only.path = "nota\u{200B}.md".to_string();
+            m.files = vec![only];
+        })
+        .await;
+        let empty = h.rig.dir("vazia");
+        let snapshot = h
+            .rig
+            .engine("pc")
+            .snapshot(&vault_only(&empty), 3)
+            .await
+            .unwrap_or_else(|e| panic!("o piso contou uma entrada que o apply nunca grava: {e:?}"));
+        let (_, manifest, ..) = created(snapshot);
+        assert!(manifest.files.is_empty(), "{:?}", file_paths(&manifest));
+    }
+
+    /// O reverso do anterior: a entrada legada não conta, mas as normais continuam contando.
+    /// Com a ponta de `hist()` (arquivos normais) mais uma entrada legada, a pasta vazia segue
+    /// sendo `ClassEmptied`, e `had` é o número de entradas normais, sem a legada.
+    #[tokio::test]
+    async fn the_floor_still_counts_the_normal_entries_next_to_a_legacy_one() {
+        let h = hist().await;
+        put_legacy_spoofed(&h.rig, "nota\u{200B}.md").await;
+        let empty = h.rig.dir("vazia");
+        let result = h.rig.engine("pc").snapshot(&vault_only(&empty), 3).await;
+        assert_eq!(
+            result.err(),
+            Some(EngineError::ClassEmptied {
+                class: Class::Vault,
+                had: h.v2_tree.len()
+            })
+        );
     }
 
     /// P-42b etapa 2: um manifest legado como ponta não é `rejected` (isso travaria `snapshot`,
