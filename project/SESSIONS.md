@@ -2,6 +2,14 @@
 
 Mais recente no topo.
 
+### 2026-12-01 — Sessão 160 (P-42b: medição concluída, ninguém usa o modo arca fora do desenvolvimento)
+
+- **Pedido**: "por onde continuamos?" e, depois da minha recomendação, "1 é só comandos no terminal?". Entreguei os comandos (`git pull`, `cargo run -p warden-cli`, `/arca sync`, confirmados no `README` e no `interactive.rs` do Warden).
+- **Resultado** (colado por você, terminal real do PC): o `/arca sync` respondeu "this vault is not in arca mode: turn it on first with /arca on". Você disse que **nenhum aparelho usa o modo arca fora do desenvolvimento**. Juntando o `total: 0` do `find` (Sessão 159): **não há dado real em risco hoje**, e o risco da auditoria (manifests já gravados que o filtro recusa; versões misturadas) é **só futuro**.
+- **Ressalva**: a mensagem vale para o cofre que a sessão abriu (o padrão do `config`); outro cofre ou perfil com o modo arca ligado não foi testado, mas você disse que não há.
+- **Decisões abertas, suas**: a etapa 2 do P-42b (validar na escrita, tolerar o nome legado na leitura) e a lista de caracteres, **recomendo antes do primeiro lançamento com o modo arca ligado**; o `rev` do Warden (warden#392) pode ficar como está. Fora disso: o Warden mostrar `forged` do `pull` e os arquivos do Vault pulados (só 2 pontos de aviso, independente da etapa 2).
+- **Não mudei código.**
+
 ### 2026-12-01 — Sessão 159 (P-42b: resultado parcial da medição, `total: 0` no PC do dono)
 
 - **Medição colada por você** (terminal real do PC, prompt `❯`): o bloco de `find` com `perl` deu **`total: 0`**. Antes, a saída de um `!` (que roda nesta VM, não no PC) tinha vindo igual; não a registrei como medição, e a VM também deu `0`, sem cofre do Warden.
