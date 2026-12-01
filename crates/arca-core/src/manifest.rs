@@ -195,7 +195,7 @@ pub(crate) fn conflict_copy_base(path: &str) -> String {
         return cleaned;
     }
     let digest = Sha256::digest(path.as_bytes());
-    let hash: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+    let hash: String = digest[..3].iter().map(|b| format!("{b:02x}")).collect();
     format!("conflito~{hash}")
 }
 
