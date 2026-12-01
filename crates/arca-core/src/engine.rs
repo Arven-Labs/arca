@@ -4749,6 +4749,72 @@ mod tests {
         Vault3 { rig, roots, dir }
     }
 
+    /// P-42b (a): o perdedor de um conflito cujo nome é legado (caractere de formatação enganoso,
+    /// em arquivo ou em pasta) não pode abortar o salvamento, porque `merge_with_losers` grava o
+    /// perdedor antes do manifest de fusão e o aborto travaria o `merge`. O texto do perdedor (pode
+    /// ser um segredo) é gravado sob o nome sem o caractere, de forma idempotente, e a cópia
+    /// aparece em `list_conflict_losers`.
+    #[tokio::test]
+    async fn a_loser_with_a_legacy_spoofing_name_is_saved_under_the_name_without_the_character() {
+        let data = b"perdedor";
+        for (class, class_dir, legacy, clean) in [
+            (Class::Config, "config", "app\u{200B}.toml", "app.toml"),
+            (
+                Class::Config,
+                "config",
+                "fatura-\u{202E}fdp.exe",
+                "fatura-fdp.exe",
+            ),
+            (
+                Class::Secret,
+                "secret",
+                "oauth/sub\u{FEFF}/x.json",
+                "oauth/sub/x.json",
+            ),
+        ] {
+            let v = vault3();
+            let loser = stored_loser(&v.rig, class, legacy, data).await;
+            let conflicts = [conflict(class, legacy, "pa", Some(loser))];
+            let eng = v.rig.engine("pc");
+
+            let saved = eng.save_conflict_losers(&conflicts, &v.dir, &v.roots).await;
+            assert_eq!(
+                saved,
+                Ok(SavedLosers {
+                    saved: 1,
+                    already: 0
+                }),
+                "{legacy:?}"
+            );
+            let name = format!("{class_dir}/{clean}.conflito-pa-{}", short_hex(data));
+            assert_eq!(fs::read(v.dir.join(&name)).unwrap(), data, "{legacy:?}");
+            let on_disk = tree(&v.dir);
+            assert!(
+                on_disk
+                    .keys()
+                    .all(|k| !k.contains(|c| matches!(c, '\u{200B}' | '\u{202E}' | '\u{FEFF}'))),
+                "{legacy:?}: {:?}",
+                on_disk.keys().collect::<Vec<_>>()
+            );
+
+            // repetir não regrava
+            let again = eng.save_conflict_losers(&conflicts, &v.dir, &v.roots).await;
+            assert_eq!(
+                again,
+                Ok(SavedLosers {
+                    saved: 0,
+                    already: 1
+                }),
+                "{legacy:?}"
+            );
+
+            // e a cópia é enxergada pelo `list` com o nome limpo
+            let listed = eng.list_conflict_losers(&v.dir, &v.roots).await.unwrap();
+            assert_eq!(listed.len(), 1, "{legacy:?}");
+            assert_eq!(listed[0].path, clean, "{legacy:?}");
+        }
+    }
+
     #[tokio::test]
     async fn config_and_secret_losers_are_saved_outside_the_class_folders() {
         let v = vault3();
