@@ -77,6 +77,10 @@ impl std::fmt::Debug for S3Store {
 /// Ids que uma listagem inteira pode somar antes de o cliente desistir (o mesmo do hub).
 pub const MAX_LIST_IDS: usize = 1_000_000;
 
+/// A partir de quantos por cento de `max_list_ids` o `count_near_cap` avisa (`>=`). Valor de
+/// partida, palpite não medido: ninguém mediu quanto de folga o uso real precisa até o teto.
+const NEAR_CAP_PERCENT: usize = 80;
+
 /// Prazo de uma requisição inteira (um blob grande numa linha lenta) e da conexão.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -162,6 +166,69 @@ impl S3Store {
             ObjectKind::Manifest => MAX_MANIFEST_OBJECT_BYTES,
         })
     }
+
+    /// Conta o que o bucket devolve para `kind` (a mesma contagem que o teto do `list`, sem
+    /// acumular ids) e diz se já passou do limiar de aviso (`NEAR_CAP_PERCENT` do teto).
+    /// Acima do teto devolve o mesmo erro do `list`, sem mascará-lo.
+    ///
+    /// Custo: percorre o prefixo inteiro a cada chamada, ou seja, uma requisição de listagem por
+    /// página (com o teto padrão, de 1.000.000, são ~1.000 páginas se o servidor devolver 1.000
+    /// por página; tamanho de página não verificado aqui). Chame sob demanda ou guarde o
+    /// resultado, não a cada ciclo de sync.
+    ///
+    /// O aviso não some sozinho: a v1 não apaga (ADR 0011), então `near_cap` só volta a `false`
+    /// se alguém tirar objetos do bucket por fora do arca ou se passar a usar outro bucket.
+    ///
+    /// Vale só para o `kind` passado (cada tipo tem o seu teto): `near_cap: false` para blobs
+    /// não diz nada sobre manifests. Chame uma vez por tipo.
+    pub async fn count_near_cap(&self, kind: ObjectKind) -> Result<ListCount, StoreError> {
+        let total = self.walk(kind, |_| {}).await?;
+        Ok(ListCount {
+            total,
+            near_cap: total.saturating_mul(100)
+                >= self.max_list_ids.saturating_mul(NEAR_CAP_PERCENT),
+        })
+    }
+
+    /// Percorre a listagem do tipo, chama `on_id` para cada nome que é um id do tipo e devolve
+    /// quantos objetos o bucket devolveu no total. Falha acima de `max_list_ids` (compartilhado
+    /// por `list` e `count_near_cap`).
+    async fn walk(
+        &self,
+        kind: ObjectKind,
+        mut on_id: impl FnMut(ObjectId),
+    ) -> Result<usize, StoreError> {
+        let prefix = Path::from(kind.as_str());
+        let mut stream = self.store.list(Some(&prefix));
+        let mut seen = 0usize;
+        while let Some(item) = stream.next().await {
+            let meta = item.map_err(|e| map_error(&e))?;
+            // o teto conta tudo o que o bucket devolve, não só o que vira id: um bucket
+            // compartilhado com milhões de arquivos de outro uso não pode prender o cliente
+            seen += 1;
+            if seen > self.max_list_ids {
+                return Err(unavailable(io::ErrorKind::InvalidData));
+            }
+            // o nome vem do bucket (entrada não confiável): só `<tipo>/<64 hex minúsculos>`
+            if let Ok(id) = meta.location.as_ref().parse::<ObjectId>() {
+                if id.kind == kind {
+                    on_id(id);
+                }
+            }
+        }
+        Ok(seen)
+    }
+}
+
+/// Resultado de `S3Store::count_near_cap`. `total` e `near_cap` valem só para o que o bucket
+/// devolve sob `<tipo>/` (o `kind` passado), não para o bucket inteiro nem para o outro tipo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ListCount {
+    /// Objetos que o bucket devolveu sob o prefixo do tipo, inclusive os que não são ids.
+    pub total: usize,
+    /// `total` já está no limiar de aviso ou acima dele.
+    pub near_cap: bool,
 }
 
 /// A chave do objeto: `<tipo>/<hex>`.
@@ -228,25 +295,8 @@ impl BlobStore for S3Store {
     }
 
     async fn list(&self, kind: ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
-        let prefix = Path::from(kind.as_str());
-        let mut stream = self.store.list(Some(&prefix));
         let mut ids = Vec::new();
-        let mut seen = 0usize;
-        while let Some(item) = stream.next().await {
-            let meta = item.map_err(|e| map_error(&e))?;
-            // o teto conta tudo o que o bucket devolve, não só o que vira id: um bucket
-            // compartilhado com milhões de arquivos de outro uso não pode prender o cliente
-            seen += 1;
-            if seen > self.max_list_ids {
-                return Err(unavailable(io::ErrorKind::InvalidData));
-            }
-            // o nome vem do bucket (entrada não confiável): só `<tipo>/<64 hex minúsculos>`
-            if let Ok(id) = meta.location.as_ref().parse::<ObjectId>() {
-                if id.kind == kind {
-                    ids.push(id);
-                }
-            }
-        }
+        self.walk(kind, |id| ids.push(id)).await?;
         Ok(ids)
     }
 
@@ -456,6 +506,79 @@ mod tests {
         let at_cap = s.clone().with_limits(1024, 4);
         assert_eq!(at_cap.list(ObjectKind::Blob).await.unwrap().len(), 4);
         let over = s.with_limits(1024, 3);
+        assert_eq!(
+            over.list(ObjectKind::Blob).await,
+            Err(StoreError::Unavailable(io::ErrorKind::InvalidData))
+        );
+    }
+
+    // ---- count_near_cap ----
+
+    /// Monta um bucket com `valid` blobs de verdade, `junk` nomes sob `blob/` que não são id
+    /// (contam para o teto, não viram id) e `other_kind` manifests (outro prefixo: não contam).
+    async fn bucket_with(valid: usize, junk: usize, other_kind: usize) -> S3Store {
+        let (s, mem) = mem_store(false);
+        for i in 0..valid {
+            let id = ObjectId::of(ObjectKind::Blob, format!("valido {i}").as_bytes());
+            raw_put(&mem, &id.to_string(), b"x").await;
+        }
+        for i in 0..junk {
+            raw_put(&mem, &format!("blob/lixo-{i}.txt"), b"x").await;
+        }
+        for i in 0..other_kind {
+            let id = ObjectId::of(ObjectKind::Manifest, format!("manifest {i}").as_bytes());
+            raw_put(&mem, &id.to_string(), b"x").await;
+        }
+        s
+    }
+
+    #[tokio::test]
+    async fn count_near_cap_counts_what_the_bucket_returns_and_flags_the_threshold() {
+        // (teto, ids válidos, nomes que não são id, manifests, total esperado, aviso esperado)
+        // O limiar é 80% do teto, com `>=`: teto 10 -> 8; teto 12 -> 9,6, ou seja, 10.
+        // Em todo caso `total` difere do número de ids e do total do bucket inteiro.
+        let cases = [
+            (10, 0, 0, 3, 0, false), // vazio (só manifests)
+            (10, 3, 2, 4, 5, false), // bem abaixo
+            (10, 4, 3, 5, 7, false), // um abaixo do limiar
+            (10, 5, 3, 2, 8, true),  // exatamente no limiar (só 5 ids: contar ids daria false)
+            (10, 6, 3, 0, 9, true),  // um acima do limiar
+            (10, 7, 3, 5, 10, true), // exatamente no teto: aceito, com aviso
+            (12, 6, 3, 0, 9, false), // 9 < 9,6: o limiar não trunca para 9
+            (12, 6, 4, 0, 10, true), // 10 >= 9,6
+        ];
+        let mut failures = Vec::new();
+        for (max, valid, junk, other, total, near_cap) in cases {
+            let s = bucket_with(valid, junk, other).await.with_limits(1024, max);
+            let got = s.count_near_cap(ObjectKind::Blob).await;
+            let want = Ok(ListCount { total, near_cap });
+            if got != want {
+                failures.push(format!(
+                    "teto {max}, {valid} ids, {junk} lixo, {other} manifests: {got:?}, esperava {want:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    async fn count_near_cap_over_the_cap_gives_the_same_error_as_list() {
+        // 8 ids + 3 nomes que não são id = 11 > 10; só os ids (8) ficariam abaixo do teto
+        let s = bucket_with(8, 3, 2).await.with_limits(1024, 10);
+        let from_list = s.list(ObjectKind::Blob).await.unwrap_err();
+        assert_eq!(
+            from_list,
+            StoreError::Unavailable(io::ErrorKind::InvalidData)
+        );
+        assert_eq!(s.count_near_cap(ObjectKind::Blob).await, Err(from_list));
+    }
+
+    #[tokio::test]
+    async fn list_still_refuses_over_the_cap_and_returns_only_ids_at_the_cap() {
+        // regressão: o `list` conta os nomes que não são id para o teto, mas só devolve ids
+        let at_cap = bucket_with(7, 3, 2).await.with_limits(1024, 10);
+        assert_eq!(at_cap.list(ObjectKind::Blob).await.unwrap().len(), 7);
+        let over = bucket_with(7, 4, 2).await.with_limits(1024, 10);
         assert_eq!(
             over.list(ObjectKind::Blob).await,
             Err(StoreError::Unavailable(io::ErrorKind::InvalidData))
