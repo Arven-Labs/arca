@@ -1607,4 +1607,114 @@ mod tests {
         journal.save(&c.root).unwrap();
         assert!(Journal::load(&c.root).unwrap().is_some());
     }
+
+    // ---------- nomes legados (P-42b): o diário já está em disco, escrito antes da regra ----------
+
+    /// Caracteres de formatação que a lista de hoje barra onde o nome nasce (`validate_path`),
+    /// mas que um diário gravado por versão anterior pode ter.
+    const LEGACY_SPOOFED: [char; 4] = ['\u{200B}', '\u{2061}', '\u{206F}', '\u{202E}'];
+
+    /// Um `apply` que caiu depois do `stage`, sobre arquivos com `name` (um nome que a regra
+    /// de hoje recusa), e o diário gravado como a versão anterior o gravava.
+    fn legacy_crash(name: &str) -> Crash {
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        let dest = root.join(name);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"A0").unwrap();
+        let item = Item {
+            kind: Kind::Update,
+            root: root.clone(),
+            dest,
+            from: Some(entry(name, b"A0")),
+            to: Some(entry(name, b"A1")),
+        };
+        let (planned, _) = plan(vec![item]).unwrap();
+        assert_eq!(planned.len(), 1);
+        let journal = Journal::open(&root, &planned);
+        journal.save(&root).unwrap();
+        let mut log = Vec::new();
+        stage(&mut log, &planned[0], b"A1").unwrap();
+        Crash {
+            _dir: dir,
+            root,
+            planned,
+            journal,
+        }
+    }
+
+    #[test]
+    fn a_legacy_journal_with_a_spoofed_entry_name_still_loads_and_goes_back() {
+        for c in LEGACY_SPOOFED {
+            for name in [format!("nota{c}.md"), format!("sub{c}/b.md")] {
+                let crash = legacy_crash(&name);
+                let journal = Journal::load(&crash.root)
+                    .unwrap_or_else(|e| panic!("{name:?}: o diário legado foi recusado: {e:?}"))
+                    .unwrap();
+                assert_eq!(journal.entries[0].path, name);
+                let r = recover_root(&crash.root).unwrap().unwrap();
+                assert_eq!(r.rolled_back, 1, "{name:?}");
+                assert_eq!(r.kept, Vec::<PathBuf>::new(), "{name:?}");
+                assert_eq!(
+                    tree(&crash.root),
+                    files(&[(name.as_str(), &b"A0"[..])]),
+                    "{name:?}: o arquivo volta ao que era, sem sobras"
+                );
+                assert!(!Journal::exists(&crash.root), "{name:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_legacy_journal_with_a_spoofed_folder_still_loads_and_removes_the_empty_folders() {
+        for c in LEGACY_SPOOFED {
+            let dir = TempDir::new();
+            let (a, b) = (format!("a{c}"), format!("a{c}/b"));
+            fs::create_dir_all(dir.path().join(&b)).unwrap();
+            journal_with_dirs(Phase::Open, &[a.as_str(), b.as_str()])
+                .save(dir.path())
+                .unwrap();
+            assert!(Journal::load(dir.path()).is_ok(), "{a:?}");
+            recover_root(dir.path()).unwrap();
+            assert!(!dir.path().join(&a).exists(), "{a:?}");
+        }
+    }
+
+    /// O caractere de formatação não é salvo-conduto: o resto da forma continua valendo, e é o
+    /// valor mais próximo do válido que viola uma regra só (o `..`, o repetido, o reservado).
+    #[test]
+    fn a_spoofed_name_does_not_excuse_the_rest_of_the_shape() {
+        for dirs in [
+            vec!["a\u{200B}/../x"],
+            vec!["\u{200B}/.."],
+            vec!["a\u{200B}", "a\u{200B}"],
+            vec![".arca-new-1\u{200B}/../x"],
+            vec!["/a\u{200B}"],
+        ] {
+            let dir = TempDir::new();
+            journal_with_dirs(Phase::Open, &dirs)
+                .save(dir.path())
+                .unwrap();
+            assert_eq!(
+                Journal::load(dir.path()),
+                Err(EngineError::CorruptJournal),
+                "{dirs:?}"
+            );
+        }
+        let good = prepared();
+        let text = fs::read_to_string(Journal::path(&good.root)).unwrap();
+        for bad in ["x\u{200B}/../fora.md", "/etc/\u{200B}passwd", ".arca-old-0"] {
+            let c = prepared();
+            fs::write(
+                Journal::path(&c.root),
+                text.replacen("\"a.md\"", &format!("\"{bad}\""), 1),
+            )
+            .unwrap();
+            assert_eq!(
+                Journal::load(&c.root),
+                Err(EngineError::CorruptJournal),
+                "{bad:?}"
+            );
+        }
+    }
 }

@@ -834,4 +834,108 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, "a.toml");
     }
+
+    // ---------- cópias legadas (P-42b): gravadas antes de o nome com Cf ser recusado ----------
+
+    #[test]
+    fn a_legacy_copy_with_a_spoofed_name_is_listed_and_cleared() {
+        for (class_dir, class, path) in [
+            ("config", Class::Config, "nota\u{200B}.toml"),
+            ("secret", Class::Secret, "oauth\u{2061}/slack.json"),
+            ("config", Class::Config, "a/b\u{206F}c.toml"),
+            ("secret", Class::Secret, "fatura-\u{202E}fdp.json"),
+        ] {
+            // uma pasta nova por volta: nada herdado da anterior
+            let tmp = TempDir::new();
+            let file = put(tmp.path(), class_dir, path, "pa", b"perdedor");
+            let found = list(tmp.path()).unwrap();
+            assert_eq!(
+                found,
+                vec![LoserCopy {
+                    class,
+                    path: path.to_string(),
+                    device: "pa".to_string(),
+                    sha_prefix: prefix(b"perdedor"),
+                    file: file.clone(),
+                    edited: false,
+                }],
+                "{path:?}"
+            );
+            let report = clear(tmp.path(), &found).unwrap();
+            assert_eq!(
+                report,
+                ClearReport {
+                    removed: 1,
+                    ..ClearReport::default()
+                },
+                "{path:?}"
+            );
+            assert!(!file.exists(), "{path:?}");
+            assert_eq!(list(tmp.path()).unwrap(), vec![], "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_legacy_copy_the_person_edited_is_never_removed() {
+        let tmp = TempDir::new();
+        let file = put(tmp.path(), "config", "nota\u{200B}.toml", "pa", b"original");
+        let mut listed = list(tmp.path()).unwrap();
+        assert_eq!(listed.len(), 1, "a cópia legada tem de aparecer no list");
+        fs::write(&file, b"resolvido pela pessoa").unwrap();
+        // o chamador mente dizendo que não foi editada
+        listed[0].edited = false;
+        let report = clear(tmp.path(), &listed).unwrap();
+        assert_eq!(
+            report,
+            ClearReport {
+                removed: 0,
+                skipped: vec![(file.clone(), Skip::Edited)],
+                kept: vec![]
+            }
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"resolvido pela pessoa");
+    }
+
+    /// O caractere de formatação não é salvo-conduto: o resto da forma do nome continua valendo
+    /// (o valor mais próximo do válido que viola uma regra só).
+    #[test]
+    fn a_spoofed_name_with_a_bad_shape_is_still_not_a_copy() {
+        let tmp = TempDir::new();
+        // a operação válida primeiro: uma cópia legada boa, para o efeito existir
+        let good = put(tmp.path(), "config", "ok\u{200B}.toml", "pa", b"bom");
+        // controle, `:` e NFD (o `a` + U+0301 não está em NFC)
+        for (i, bad) in [
+            "a\u{200B}\n.toml",
+            "a\u{200B}:b.toml",
+            "a\u{200B}\u{0301}.toml",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = tmp
+                .path()
+                .join("config")
+                .join(format!("{bad}.conflito-pa-{}", hex(b"x")));
+            create_private_dir(file.parent().unwrap()).unwrap();
+            write_atomic(&file, b"x").unwrap();
+            let listed = list(tmp.path()).unwrap();
+            assert_eq!(
+                listed.iter().map(|c| c.file.clone()).collect::<Vec<_>>(),
+                vec![good.clone()],
+                "{i}: {bad:?}: só a cópia boa aparece"
+            );
+            let forged = LoserCopy {
+                class: Class::Config,
+                path: bad.to_string(),
+                device: "pa".to_string(),
+                sha_prefix: prefix(b"x"),
+                file: file.clone(),
+                edited: false,
+            };
+            let report = clear(tmp.path(), &[forged]).unwrap();
+            assert_eq!(report.removed, 0, "{i}: {bad:?}");
+            assert_eq!(report.skipped, vec![(file.clone(), Skip::NotACopy)], "{i}");
+            assert!(file.exists(), "{i}: {bad:?}");
+        }
+    }
 }
