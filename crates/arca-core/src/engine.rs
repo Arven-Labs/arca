@@ -49,13 +49,23 @@ const MAX_CARRIED_BYTES: u64 = 2 * MAX_FILE_BYTES;
 /// Pasta de origem/destino de cada classe. Classe sem pasta está **desligada**: não é lida no
 /// snapshot (as entradas da ponta são mantidas como estão) nem aplicada na restauração.
 ///
-/// As pastas das classes ligadas não podem se sobrepor (iguais, ou uma dentro da outra):
-/// `snapshot`, `snapshot_allowing_empty`, `begin_epoch`, `apply` e `restore` recusam com
-/// `EngineError::OverlappingRoots` antes de tocar o disco. Ficam sem a validação de propósito:
-/// `recover`, `list_kept` e `clear_kept`, que limpam o que um `apply` interrompido deixou e
-/// precisam funcionar mesmo com a configuração ruim, para a pessoa destravar; e
-/// `merge_with_losers` e as operações de perdedores, que só gravam em `dir`, fora das pastas de
-/// classe.
+/// As pastas das classes ligadas não podem se sobrepor (iguais, ou uma dentro da outra) nem
+/// conter um componente `..`: `snapshot`, `snapshot_allowing_empty`, `begin_epoch`, `apply` e
+/// `restore` recusam com `EngineError::OverlappingRoots` ou `EngineError::ParentDirInRoot` antes
+/// de tocar o disco. A checagem só olha os caminhos como vieram: dois caminhos diferentes que
+/// levam à mesma pasta por symlink, ou um relativo contra um absoluto, **não** são pegos.
+///
+/// Ficam sem a validação, de propósito, `recover`, `list_kept` e `clear_kept`, que lidam com o
+/// que um `apply` interrompido deixou, e `merge_with_losers` e as operações de perdedores, que só
+/// gravam em `dir`, fora das pastas de classe. Isso **não** quer dizer que funcionem com
+/// qualquer configuração (conferido só por leitura do código, nada executado):
+/// - `recover` com pastas **iguais** pode devolver `CorruptJournal`: ele passa as pastas a
+///   `recover_all` sem tirar as repetidas, e `decide_phases` (em `journal.rs`) recusa um `apply`
+///   com mais diários do que raízes (`group.len() > peers`) quando o diário tem `apply_id`. Com
+///   pastas aninhadas, funciona.
+/// - `list_kept` com pastas aninhadas pode listar o mesmo `.arca-kept-*` duas vezes: uma com a
+///   classe da pasta de dentro e outra com a da pasta de fora, porque a varredura da de fora
+///   desce na de dentro (`kept::collect`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Roots {
     pub vault: Option<PathBuf>,
