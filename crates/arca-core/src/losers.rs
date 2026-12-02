@@ -224,7 +224,7 @@ pub(crate) fn clear(dir: &Path, copies: &[LoserCopy]) -> Result<ClearReport, Eng
             continue;
         };
         // o mesmo critério do `list`: o que ele não mostraria, o `clear` também não apaga
-        if validate_path_shape(base).is_err() {
+        if crate::manifest::validate_path(base).is_err() {
             skip(&mut report, Skip::NotACopy);
             continue;
         }
