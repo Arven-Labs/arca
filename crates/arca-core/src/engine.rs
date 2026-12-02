@@ -1177,7 +1177,7 @@ impl<S: BlobStore> Engine<S> {
             let size = data.len() as u64;
             let existing = prev_by_key
                 .get(&(candidate.class, candidate.path.as_str()))
-                .filter(|f| f.sha256 == sha256 && f.size == size)
+                .filter(|f| f.size == size)
                 .map(|f| f.blob);
             survivors.push(Survivor {
                 candidate,
