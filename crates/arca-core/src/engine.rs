@@ -1161,10 +1161,8 @@ impl<S: BlobStore> Engine<S> {
         }
         // índice da ponta por (classe, caminho): o manifest recusa duplicata (`validate`), então
         // é uma entrada por chave. Sem ele, cada candidato varreria `prev_files` inteira (N×M).
-        let prev_by_key: HashMap<(Class, &str), &FileEntry> = prev_files
-            .iter()
-            .map(|f| ((f.class, f.path.as_str()), f))
-            .collect();
+        let prev_by_key: HashMap<&str, &FileEntry> =
+            prev_files.iter().map(|f| (f.path.as_str(), f)).collect();
         let mut survivors = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             let root = roots
@@ -1176,7 +1174,7 @@ impl<S: BlobStore> Engine<S> {
             let sha256 = Hash32(Sha256::digest(data.as_slice()).into());
             let size = data.len() as u64;
             let existing = prev_by_key
-                .get(&(candidate.class, candidate.path.as_str()))
+                .get(&candidate.path.as_str())
                 .filter(|f| f.sha256 == sha256 && f.size == size)
                 .map(|f| f.blob);
             survivors.push(Survivor {
