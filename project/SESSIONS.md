@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-02 — Sessão 170 (individual: P-45 (1), a busca linear do `snapshot` vira índice; arca#330 aguardando merge)
+
+- **O que aconteceu:** o dono escolheu o P-45 (1). Plano aprovado em plan mode. **Etapa 0, medição:** arca#329 (rascunho, descartado), teste que falha de propósito e imprime o tempo do `snapshot` com N arquivos (run `46929559387`, build de teste): o 2º snapshot, sem mudança, levou 0,72 s (5 mil), 1,71 s (10 mil), 4,58 s (20 mil) e 13,68 s (40 mil), razão 2,4x, 2,7x e 3,0x ao dobrar N, rumo a 4x. Causa reproduzida, custo moderado. Extrapolação de ~1 min em 100 mil (`MAX_FILES`): hipótese, não medida, e não em release.
+- **arca#330** (`p45-snapshot-mapa`, última `b739f6a`): `build_snapshot` monta um `HashMap<(Class, &str), &FileEntry>` sobre `prev_files` antes do laço (`engine.rs`, +10 -9 linhas). O manifest recusa `(class, path)` duplicado e exige ordem estrita (`manifest.rs:286-310`), então o índice devolve a mesma entrada que o `find`. 6 testes de contrato em `tests/snapshot_reuses_tip_blobs.rs`, que **passam antes e depois** (caracterizam; não há rodada vermelha). CI `rust` verde em `b739f6a` (run `46935379001`).
+- **Mutações** (base `e2394f3`, branch `mut/p45-base`, que desliga os outros binários de teste porque o `cargo test` para no 1º binário que falha: a 1ª rodada, M1, M2 e M4, caiu só nos unitários e o meu binário não rodou): M3 (sem tamanho) derrubou só `a_tip_entry_with_another_size_is_not_reused`; N1 (sem a classe) só `the_same_path_in_two_classes_reuses_its_own_blob`; N2 (sem sha256) só `a_tip_entry_with_another_sha256_is_not_reused`; N4 (nunca reaproveita) 6 testes (previ 4: os dois forjados também caem, por `new_blobs` 3, então não provam a checagem deles). Todas caíram em Tests, nenhuma no clippy.
+- **Não verificado:** o teste espelho (muda só o Vault) não foi derrubado por nenhuma mutação (cobre "sem classe e a 1ª entrada vence", não rodada); o ganho em 100 mil arquivos e em release; a 2ª metade do P-45 (1), `load()` mantendo todos os manifests da época; **o `pull_request` do #330 não disparou o CI** (nem o de nenhum PR depois do #329): os runs foram por `workflow_dispatch`, então não sei se o `guard` obrigatório roda no #330.
+- **Em aberto, suas:** o job `audit` está vermelho por `pin-project-lite 0.2.17` yanked no `Cargo.lock` (bloqueia todo PR; não é deste PR); apagar `mut/p45-base` (local e remoto) e as branches locais `mut-1` a `mut-6`; P-45 (2) e (3); P-46 (2).
+- **CI:** este PR carrega o registro; o CI do commit final é conferido antes do merge.
+
 ### 2026-12-02 — Sessão 169 (equipe, rodada 15: três correções de disponibilidade no `arca-core`; arca#323 e #324 mesclados, arca#320 descartado)
 
 - **O que aconteceu:** 3 workers em paralelo (P-45 itens 3 e 4, P-46 item 7), cada um com PR de controle (só o teste) que falhou como devia: #321 (2 de 717), #322 (2 de 718), #325 (6 de 723) e #326 (2 de 726), todos lidos por mim no log completo e fechados. Revisão adversarial em cada PR, mais a auditoria de segurança no #324 e a revisão do delta de código dele.
