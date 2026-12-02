@@ -150,6 +150,12 @@ pub enum EngineError {
     /// Não carrega caminho.
     #[error("the folders of classes {first:?} and {second:?} overlap; use separate folders")]
     OverlappingRoots { first: Class, second: Class },
+    /// A pasta de uma classe ligada tem um componente `..`: comparar caminhos como vieram deixaria
+    /// passar uma sobreposição (`/r/w/../v/s` contra `/r/v`) e acusaria outra que não existe
+    /// (`/r/v/../s` contra `/r/v`). Nada foi lido, gravado nem criado. `class` é a de menor ordem
+    /// (`Vault < Config < Secret`) com `..`. Não carrega caminho.
+    #[error("the folder of class {class:?} must not contain `..`; use a plain path")]
+    ParentDirInRoot { class: Class },
     /// O armazenamento não continua a história que este dispositivo já aceitou (voltou no
     /// tempo, foi trocado ou esvaziado): nada foi escrito. Para trocar de armazenamento de
     /// propósito, apague o arquivo de estado.
@@ -9136,5 +9142,127 @@ mod tests {
             tree(&fresh),
             contents(&[("a.md", b"1".as_slice()), ("b.md", b"2".as_slice())])
         );
+    }
+
+    // ---------- `..` na pasta de uma classe ----------
+
+    #[test]
+    fn a_parent_dir_component_in_a_folder_is_refused_before_the_overlap_check() {
+        use Class::{Config, Secret, Vault};
+        // (nome, pastas, a classe que o erro cita)
+        type Case<'a> = (&'a str, Vec<(Class, &'a str)>, Class);
+        let cases: Vec<Case> = vec![
+            (
+                "leaves the vault, so no real overlap (false positive today)",
+                vec![(Vault, "/r/v"), (Secret, "/r/v/../s")],
+                Secret,
+            ),
+            (
+                "comes back into the vault",
+                vec![(Vault, "/r/v"), (Secret, "/r/v/../v/s")],
+                Secret,
+            ),
+            (
+                "real overlap that the textual comparison misses (false negative today)",
+                vec![(Vault, "/r/v"), (Secret, "/r/w/../v/s")],
+                Secret,
+            ),
+            (
+                "in vault",
+                vec![(Vault, "/r/v/../w"), (Secret, "/r/s")],
+                Vault,
+            ),
+            (
+                "in config",
+                vec![(Vault, "/r/v"), (Config, "/r/c/../d")],
+                Config,
+            ),
+            (
+                "in secret, far from every other folder",
+                vec![(Config, "/r/c"), (Secret, "/r/s/../t")],
+                Secret,
+            ),
+            ("relative, starting with it", vec![(Vault, "../v")], Vault),
+            (
+                "in config and in secret: the lowest class",
+                vec![(Config, "/r/c/../d"), (Secret, "/r/s/../t")],
+                Config,
+            ),
+            (
+                "wins over an overlap of earlier classes",
+                vec![(Vault, "/r/v"), (Config, "/r/v/c"), (Secret, "/r/s/../t")],
+                Secret,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, folders, class) in cases {
+            let folders: Vec<(Class, &Path)> = folders
+                .into_iter()
+                .map(|(class, path)| (class, Path::new(path)))
+                .collect();
+            let want = EngineError::ParentDirInRoot { class };
+            let text =
+                format!("the folder of class {class:?} must not contain `..`; use a plain path");
+            match roots_in(&folders).check_disjoint() {
+                Err(got) if got == want && got.to_string() == text => {}
+                other => failures.push(format!("{name}: {other:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn a_name_that_only_looks_like_a_parent_dir_is_accepted() {
+        use Class::{Config, Secret, Vault};
+        let cases: Vec<(&str, Vec<(Class, &str)>)> = vec![
+            (
+                "two dots inside a name",
+                vec![(Vault, "/r/a..b"), (Secret, "/r/c")],
+            ),
+            (
+                "three dots as a whole component",
+                vec![(Vault, "/r/v"), (Secret, "/r/x/.../s")],
+            ),
+            (
+                "dots at the start and at the end of a name",
+                vec![(Vault, "/r/..v"), (Config, "/r/v..")],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, folders) in cases {
+            let folders: Vec<(Class, &Path)> = folders
+                .into_iter()
+                .map(|(class, path)| (class, Path::new(path)))
+                .collect();
+            if let Err(error) = roots_in(&folders).check_disjoint() {
+                failures.push(format!("{name}: {error:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    async fn apply_refuses_a_parent_dir_in_a_folder_and_creates_nothing() {
+        let rig = Rig::new();
+        let (_, head) = old_vault(&rig).await;
+        let outer = rig.tmp.path().join("nada");
+        let roots = roots_in(&[(Class::Vault, outer.join("v/../w").as_path())]);
+
+        let refused = rig.engine("pc").apply(None, &head, &roots).await;
+
+        assert_eq!(
+            refused.map(|_| ()),
+            Err(EngineError::ParentDirInRoot {
+                class: Class::Vault
+            })
+        );
+        assert!(!outer.exists(), "a pasta foi criada");
+        let target = rig.dir("alvo");
+        let applied = rig
+            .engine("pc")
+            .apply(None, &head, &vault_only(&target))
+            .await
+            .unwrap();
+        assert_eq!(applied.created, 2);
     }
 }
