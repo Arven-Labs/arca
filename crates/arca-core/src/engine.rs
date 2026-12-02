@@ -48,6 +48,14 @@ const MAX_CARRIED_BYTES: u64 = 2 * MAX_FILE_BYTES;
 
 /// Pasta de origem/destino de cada classe. Classe sem pasta está **desligada**: não é lida no
 /// snapshot (as entradas da ponta são mantidas como estão) nem aplicada na restauração.
+///
+/// As pastas das classes ligadas não podem se sobrepor (iguais, ou uma dentro da outra):
+/// `snapshot`, `snapshot_allowing_empty`, `begin_epoch`, `apply` e `restore` recusam com
+/// `EngineError::OverlappingRoots` antes de tocar o disco. Ficam sem a validação de propósito:
+/// `recover`, `list_kept` e `clear_kept`, que limpam o que um `apply` interrompido deixou e
+/// precisam funcionar mesmo com a configuração ruim, para a pessoa destravar; e
+/// `merge_with_losers` e as operações de perdedores, que só gravam em `dir`, fora das pastas de
+/// classe.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Roots {
     pub vault: Option<PathBuf>,
@@ -80,8 +88,26 @@ impl Roots {
         self.enabled().iter().any(|(c, _)| *c == class)
     }
 
-    /// Esqueleto: ainda aceita qualquer combinação de pastas.
+    /// Recusa duas classes **ligadas** cujas pastas são iguais ou uma contém a outra
+    /// (`OverlappingRoots`); classe desligada não conta. Quem lê ou grava pastas de classe chama
+    /// isto antes de qualquer acesso a disco, à rede ou à trava do estado.
+    ///
+    /// Compara os componentes do caminho (`Path::starts_with`), não o texto: `/a/vault` não
+    /// contém `/a/vault2`, e uma barra no fim não muda nada. **Limite conhecido:** só compara os
+    /// caminhos como vieram, sem tocar o disco. Dois caminhos diferentes que levam à mesma pasta
+    /// (symlink, `..`, caminho relativo contra absoluto) não são pegos.
     fn check_disjoint(&self) -> Result<(), EngineError> {
+        let enabled = self.enabled();
+        for (i, (first, a)) in enabled.iter().enumerate() {
+            for (second, b) in &enabled[i + 1..] {
+                if a.starts_with(b) || b.starts_with(a) {
+                    return Err(EngineError::OverlappingRoots {
+                        first: *first,
+                        second: *second,
+                    });
+                }
+            }
+        }
         Ok(())
     }
 }
