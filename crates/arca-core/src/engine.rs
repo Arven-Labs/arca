@@ -48,6 +48,27 @@ const MAX_CARRIED_BYTES: u64 = 2 * MAX_FILE_BYTES;
 
 /// Pasta de origem/destino de cada classe. Classe sem pasta está **desligada**: não é lida no
 /// snapshot (as entradas da ponta são mantidas como estão) nem aplicada na restauração.
+///
+/// As pastas das classes ligadas não podem se sobrepor (iguais, ou uma dentro da outra) nem
+/// conter um componente `..`: `snapshot`, `snapshot_allowing_empty`, `begin_epoch`, `apply` e
+/// `restore` recusam com `EngineError::OverlappingRoots` ou `EngineError::ParentDirInRoot` antes
+/// de tocar o disco. A checagem só olha os caminhos como vieram: dois caminhos diferentes que
+/// levam à mesma pasta por symlink, ou um relativo contra um absoluto, **não** são pegos.
+///
+/// Ficam sem a validação, de propósito, `recover`, `list_kept` e `clear_kept`, que lidam com o
+/// que um `apply` interrompido deixou, e `merge_with_losers` e as operações de perdedores, que só
+/// gravam em `dir`, fora das pastas de classe. Isso **não** quer dizer que funcionem com
+/// qualquer configuração (conferido só por leitura do código, nada executado):
+/// - `recover` com pastas **iguais** pode devolver `CorruptJournal` (um `apply` de uma raiz só,
+///   `peers == 1`, cujo diário é carregado duas vezes: `decide_phases`, em `journal.rs`, recusa
+///   mais diários do que raízes, `group.len() > peers`, quando o diário tem `apply_id`) ou
+///   recuperar o mesmo diário duas vezes (não lido). Ele passa as pastas a `recover_all` sem tirar
+///   as repetidas. Com pastas aninhadas, **não verificado**: `recover_with` não foi lido contra
+///   um diário cujas entradas caem na subpasta de outra raiz.
+/// - `list_kept` com pastas aninhadas **ou iguais** pode listar o mesmo `.arca-kept-*` duas
+///   vezes: com pastas aninhadas, uma com a classe da pasta de dentro e outra com a da pasta de
+///   fora, porque a varredura da de fora desce na de dentro (`kept::collect`); com pastas iguais,
+///   uma vez por classe.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Roots {
     pub vault: Option<PathBuf>,
@@ -78,6 +99,41 @@ impl Roots {
 
     fn is_enabled(&self, class: Class) -> bool {
         self.enabled().iter().any(|(c, _)| *c == class)
+    }
+
+    /// Recusa a configuração de pastas que não dá para comparar ou que se sobrepõe, só pelo
+    /// caminho (nada de disco): primeiro um componente `..` na pasta de uma classe **ligada**
+    /// (`ParentDirInRoot`, a classe de menor ordem), depois duas classes ligadas cujas pastas são
+    /// iguais ou uma contém a outra (`OverlappingRoots`). Classe desligada não conta. Quem lê ou
+    /// grava pastas de classe chama isto antes de qualquer acesso a disco, à rede ou à trava do
+    /// estado.
+    ///
+    /// Compara os componentes do caminho (`Path::starts_with`), não o texto: `/a/vault` não
+    /// contém `/a/vault2`, e uma barra no fim não muda nada. O `..` é recusado porque a
+    /// comparação por componentes o trataria como um nome qualquer (como `check_conflicts_dir`,
+    /// que também o recusa). **Limite conhecido:** só compara os caminhos como vieram. Dois
+    /// caminhos diferentes que levam à mesma pasta por symlink, ou um relativo contra um
+    /// absoluto, não são pegos.
+    fn check_disjoint(&self) -> Result<(), EngineError> {
+        use std::path::Component;
+        let enabled = self.enabled();
+        if let Some((class, _)) = enabled
+            .iter()
+            .find(|(_, root)| root.components().any(|c| c == Component::ParentDir))
+        {
+            return Err(EngineError::ParentDirInRoot { class: *class });
+        }
+        for (i, (first, a)) in enabled.iter().enumerate() {
+            for (second, b) in &enabled[i + 1..] {
+                if a.starts_with(b) || b.starts_with(a) {
+                    return Err(EngineError::OverlappingRoots {
+                        first: *first,
+                        second: *second,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -113,6 +169,18 @@ pub enum EngineError {
     /// dos logins vivos poderia ser lido como outro login.
     #[error("the conflicts folder must be a real folder outside every enabled class folder")]
     UnsafeConflictsDir,
+    /// As pastas de duas classes ligadas se sobrepõem (iguais, ou uma dentro da outra): o mesmo
+    /// arquivo seria lido ou gravado em duas classes. Nada foi lido, gravado nem criado. `first` e
+    /// `second` seguem a ordem das classes (`Vault < Config < Secret`), não a de quem contém quem.
+    /// Não carrega caminho.
+    #[error("the folders of classes {first:?} and {second:?} overlap; use separate folders")]
+    OverlappingRoots { first: Class, second: Class },
+    /// A pasta de uma classe ligada tem um componente `..`: comparar caminhos como vieram deixaria
+    /// passar uma sobreposição (`/r/w/../v/s` contra `/r/v`) e acusaria outra que não existe
+    /// (`/r/v/../s` contra `/r/v`). Nada foi lido, gravado nem criado. `class` é a de menor ordem
+    /// (`Vault < Config < Secret`) com `..`. Não carrega caminho.
+    #[error("the folder of class {class:?} must not contain `..`; use a plain path")]
+    ParentDirInRoot { class: Class },
     /// O armazenamento não continua a história que este dispositivo já aceitou (voltou no
     /// tempo, foi trocado ou esvaziado): nada foi escrito. Para trocar de armazenamento de
     /// propósito, apague o arquivo de estado.
@@ -964,6 +1032,7 @@ impl<S: BlobStore> Engine<S> {
         now_ms: u64,
         allow_empty: &[Class],
     ) -> Result<Snapshot, EngineError> {
+        roots.check_disjoint()?;
         let _state_lock = self.lock_state().await?;
         ensure_not_interrupted(roots)?;
         let state = self.load_state().await?;
@@ -1301,6 +1370,7 @@ impl<S: BlobStore> Engine<S> {
     where
         S: Clone,
     {
+        roots.check_disjoint()?;
         let next = Engine {
             store: self.store.clone(),
             keys: self.keys.next(new_key)?,
@@ -1405,6 +1475,7 @@ impl<S: BlobStore> Engine<S> {
         to: &ObjectId,
         roots: &Roots,
     ) -> Result<Applied, EngineError> {
+        roots.check_disjoint()?;
         let _state_lock = self.lock_state().await?;
         ensure_not_interrupted(roots)?;
         let state = self.load_state().await?;
@@ -1721,6 +1792,7 @@ impl<S: BlobStore> Engine<S> {
 
     /// Restaura o manifest `id` nas pastas de `roots`, que têm de não existir ou estar vazias.
     pub async fn restore(&self, id: &ObjectId, roots: &Roots) -> Result<Restored, EngineError> {
+        roots.check_disjoint()?;
         let manifest = self.read_manifest(id).await?;
         let enabled = roots.enabled();
 
@@ -8834,5 +8906,543 @@ mod tests {
         let (_, later, ..) = created(next.snapshot(&vault_only(&vault), 6).await.unwrap());
         assert_eq!(file_paths(&later), ["a.md", "ok.md"]);
         assert_eq!(saved(&path).map(|s| s.key_epoch), Some(2));
+    }
+
+    // ---------- pastas de classes que se sobrepõem (P-46 item 7) ----------
+
+    /// As classes dadas ligadas, cada uma na sua pasta; as outras ficam desligadas.
+    fn roots_in(folders: &[(Class, &Path)]) -> Roots {
+        let mut roots = Roots::default();
+        for (class, path) in folders {
+            let folder = Some(path.to_path_buf());
+            match class {
+                Class::Vault => roots.vault = folder,
+                Class::Config => roots.config = folder,
+                Class::Secret => roots.secret = folder,
+            }
+        }
+        roots
+    }
+
+    /// `vault` dentro de `secret`, e nenhuma das duas existe: quem as tocar as cria ou falha com
+    /// `Io`, então só a checagem prévia devolve `OverlappingRoots`. Devolve também a pasta de
+    /// fora, para o teste conferir que continua sem existir.
+    fn overlapping_missing(rig: &Rig) -> (Roots, PathBuf) {
+        let outer = rig.tmp.path().join("nada");
+        let secret = outer.join("secret");
+        let vault = secret.join("vault");
+        (
+            roots_in(&[
+                (Class::Secret, secret.as_path()),
+                (Class::Vault, vault.as_path()),
+            ]),
+            outer,
+        )
+    }
+
+    /// A recusa é a de `vault` com `secret`, com o texto que a pessoa lê.
+    fn assert_refused_vault_and_secret(result: Result<(), EngineError>) {
+        assert_eq!(
+            result,
+            Err(EngineError::OverlappingRoots {
+                first: Class::Vault,
+                second: Class::Secret
+            })
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "the folders of classes Vault and Secret overlap; use separate folders"
+        );
+    }
+
+    #[test]
+    fn overlapping_folders_are_refused_in_both_directions_and_when_equal() {
+        use Class::{Config, Secret, Vault};
+        // (nome, pastas, as duas classes que o erro cita, o texto)
+        type Case<'a> = (&'a str, Vec<(Class, &'a str)>, (Class, Class), &'a str);
+        let cases: Vec<Case> = vec![
+            (
+                "vault inside secret",
+                vec![(Secret, "/r/secret"), (Vault, "/r/secret/vault")],
+                (Vault, Secret),
+                "the folders of classes Vault and Secret overlap; use separate folders",
+            ),
+            (
+                "secret inside vault",
+                vec![(Vault, "/r/vault"), (Secret, "/r/vault/secret")],
+                (Vault, Secret),
+                "the folders of classes Vault and Secret overlap; use separate folders",
+            ),
+            (
+                "equal folders",
+                vec![(Vault, "/r/x"), (Config, "/r/x")],
+                (Vault, Config),
+                "the folders of classes Vault and Config overlap; use separate folders",
+            ),
+            (
+                "equal folders, one with a trailing slash",
+                vec![(Config, "/r/x/"), (Secret, "/r/x")],
+                (Config, Secret),
+                "the folders of classes Config and Secret overlap; use separate folders",
+            ),
+            (
+                "config inside vault, secret apart",
+                vec![(Vault, "/r/v"), (Config, "/r/v/c"), (Secret, "/r/s")],
+                (Vault, Config),
+                "the folders of classes Vault and Config overlap; use separate folders",
+            ),
+            (
+                "only the last two overlap",
+                vec![(Vault, "/r/v"), (Config, "/r/c"), (Secret, "/r/c/s")],
+                (Config, Secret),
+                "the folders of classes Config and Secret overlap; use separate folders",
+            ),
+            (
+                "config enabled in the middle, the overlap is between vault and secret",
+                vec![(Vault, "/r/v"), (Config, "/r/c"), (Secret, "/r/v/s")],
+                (Vault, Secret),
+                "the folders of classes Vault and Secret overlap; use separate folders",
+            ),
+            (
+                "two overlaps: the first pair in class order is cited",
+                vec![(Vault, "/r/v"), (Config, "/r/v/c"), (Secret, "/r/v/c/s")],
+                (Vault, Config),
+                "the folders of classes Vault and Config overlap; use separate folders",
+            ),
+            (
+                "config disabled, vault and secret overlap",
+                vec![(Vault, "/r/x"), (Secret, "/r/x/y")],
+                (Vault, Secret),
+                "the folders of classes Vault and Secret overlap; use separate folders",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, folders, (first, second), text) in cases {
+            let folders: Vec<(Class, &Path)> = folders
+                .into_iter()
+                .map(|(class, path)| (class, Path::new(path)))
+                .collect();
+            let want = EngineError::OverlappingRoots { first, second };
+            match roots_in(&folders).check_disjoint() {
+                Err(got) if got == want && got.to_string() == text => {}
+                other => failures.push(format!("{name}: {other:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    async fn sibling_folders_with_a_common_text_prefix_do_not_overlap() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        let sibling = rig.dir("vault2");
+        write(&vault, "a.md", b"1");
+        write(&sibling, "s.json", b"2");
+        let roots = roots_in(&[
+            (Class::Vault, vault.as_path()),
+            (Class::Secret, sibling.as_path()),
+        ]);
+
+        assert_eq!(roots.check_disjoint(), Ok(()));
+        let (_, manifest, ..) = created(rig.engine("pc").snapshot(&roots, 1).await.unwrap());
+        assert_eq!(file_paths(&manifest), ["a.md", "s.json"]);
+    }
+
+    #[test]
+    fn a_disabled_class_never_overlaps() {
+        let cases: Vec<(&str, Roots)> = vec![
+            ("no class enabled", Roots::default()),
+            ("only vault", roots_in(&[(Class::Vault, Path::new("/r/x"))])),
+            (
+                "config off between vault and secret",
+                roots_in(&[
+                    (Class::Vault, Path::new("/r/x")),
+                    (Class::Secret, Path::new("/r/y")),
+                ]),
+            ),
+            (
+                "vault off next to config and secret",
+                roots_in(&[
+                    (Class::Config, Path::new("/r/c")),
+                    (Class::Secret, Path::new("/r/s")),
+                ]),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, roots) in cases {
+            if let Err(error) = roots.check_disjoint() {
+                failures.push(format!("{name}: {error:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    async fn snapshot_refuses_overlapping_folders_before_touching_the_disk() {
+        let rig = Rig::new();
+        let (vault, _) = old_vault(&rig).await;
+        let before = stored(&rig).await;
+        let (roots, outer) = overlapping_missing(&rig);
+        let state = state_path(&rig);
+        let engine = guarded(&rig, "pc", &state);
+
+        assert_refused_vault_and_secret(engine.snapshot(&roots, 2).await.map(|_| ()));
+
+        assert_eq!(stored(&rig).await, before);
+        assert!(!outer.exists(), "a pasta sobreposta foi criada");
+        assert!(
+            !crate::state::lock_path(&state).exists(),
+            "a trava do estado foi tomada antes da recusa"
+        );
+        // as mesmas operações com a pasta separada seguem funcionando
+        assert!(engine.snapshot(&vault_only(&vault), 3).await.is_ok());
+        // a chamada válida cria a trava: a ausência de antes não era só o arquivo nunca nascer
+        assert!(
+            !cfg!(unix) || crate::state::lock_path(&state).exists(),
+            "a chamada válida não criou a trava do estado"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_allowing_empty_refuses_overlapping_folders() {
+        let rig = Rig::new();
+        let (vault, _) = old_vault(&rig).await;
+        let before = stored(&rig).await;
+        let (roots, outer) = overlapping_missing(&rig);
+        let engine = rig.engine("pc");
+
+        assert_refused_vault_and_secret(
+            engine
+                .snapshot_allowing_empty(&roots, 2, &[Class::Vault])
+                .await
+                .map(|_| ()),
+        );
+
+        assert_eq!(stored(&rig).await, before);
+        assert!(!outer.exists(), "a pasta sobreposta foi criada");
+        assert!(engine
+            .snapshot_allowing_empty(&vault_only(&vault), 3, &[Class::Vault])
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn begin_epoch_refuses_overlapping_folders_and_writes_nothing() {
+        let rig = Rig::new();
+        let (vault, _) = old_vault(&rig).await;
+        let before = stored(&rig).await;
+        let (roots, outer) = overlapping_missing(&rig);
+        let state = state_path(&rig);
+        let engine = guarded(&rig, "pc", &state);
+
+        assert_refused_vault_and_secret(
+            engine.begin_epoch(&new_key(), &roots, 5).await.map(|_| ()),
+        );
+
+        assert_eq!(stored(&rig).await, before);
+        assert!(!outer.exists(), "a pasta sobreposta foi criada");
+        assert!(
+            !crate::state::lock_path(&state).exists(),
+            "a trava do estado foi tomada antes da recusa"
+        );
+        assert!(engine
+            .begin_epoch(&new_key(), &vault_only(&vault), 5)
+            .await
+            .is_ok());
+        // a chamada válida cria a trava: a ausência de antes não era só o arquivo nunca nascer
+        assert!(
+            !cfg!(unix) || crate::state::lock_path(&state).exists(),
+            "a chamada válida não criou a trava do estado"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_refuses_overlapping_folders_and_creates_nothing() {
+        let rig = Rig::new();
+        let (_, head) = old_vault(&rig).await;
+        let (roots, outer) = overlapping_missing(&rig);
+        let state = state_path(&rig);
+        let engine = guarded(&rig, "pc", &state);
+
+        assert_refused_vault_and_secret(engine.apply(None, &head, &roots).await.map(|_| ()));
+
+        assert!(!outer.exists(), "a pasta sobreposta foi criada");
+        assert!(
+            !crate::state::lock_path(&state).exists(),
+            "a trava do estado foi tomada antes da recusa"
+        );
+        let target = rig.dir("alvo");
+        let applied = engine
+            .apply(None, &head, &vault_only(&target))
+            .await
+            .unwrap();
+        assert_eq!(applied.created, 2);
+        // a chamada válida cria a trava: a ausência de antes não era só o arquivo nunca nascer
+        assert!(
+            !cfg!(unix) || crate::state::lock_path(&state).exists(),
+            "a chamada válida não criou a trava do estado"
+        );
+    }
+
+    /// Com um diário pendente numa das pastas, as pastas sobrepostas ainda dão
+    /// `OverlappingRoots`, não `Interrupted`: a checagem vem antes de `ensure_not_interrupted`.
+    #[tokio::test]
+    async fn apply_refuses_overlapping_folders_before_it_looks_for_an_interrupted_apply() {
+        let h = hist().await;
+        interrupt_apply(&h.target);
+        let inner = h.target.join("secret");
+        let roots = roots_in(&[
+            (Class::Secret, inner.as_path()),
+            (Class::Vault, h.target.as_path()),
+        ]);
+        // o diário pendente existe de fato: sem a sobreposição, a recusa seria `Interrupted`
+        assert_eq!(
+            h.rig
+                .engine("pc")
+                .apply(Some(&h.v1), &h.v2, &vault_only(&h.target))
+                .await
+                .map(|_| ()),
+            Err(EngineError::Interrupted)
+        );
+
+        assert_refused_vault_and_secret(
+            h.rig
+                .engine("pc")
+                .apply(Some(&h.v1), &h.v2, &roots)
+                .await
+                .map(|_| ()),
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_overlapping_folders_and_creates_nothing() {
+        let rig = Rig::new();
+        let (_, head) = old_vault(&rig).await;
+        let (roots, outer) = overlapping_missing(&rig);
+
+        assert_refused_vault_and_secret(rig.engine("pc").restore(&head, &roots).await.map(|_| ()));
+
+        assert!(!outer.exists(), "a pasta sobreposta foi criada");
+        let fresh = rig.tmp.path().join("restaurado");
+        rig.engine("pc")
+            .restore(&head, &vault_only(&fresh))
+            .await
+            .unwrap();
+        assert_eq!(
+            tree(&fresh),
+            contents(&[("a.md", b"1".as_slice()), ("b.md", b"2".as_slice())])
+        );
+    }
+
+    // ---------- `..` na pasta de uma classe ----------
+
+    #[test]
+    fn a_parent_dir_component_in_a_folder_is_refused_before_the_overlap_check() {
+        use Class::{Config, Secret, Vault};
+        // (nome, pastas, a classe que o erro cita)
+        type Case<'a> = (&'a str, Vec<(Class, &'a str)>, Class);
+        let cases: Vec<Case> = vec![
+            (
+                "leaves the vault, so no real overlap (false positive today)",
+                vec![(Vault, "/r/v"), (Secret, "/r/v/../s")],
+                Secret,
+            ),
+            (
+                "comes back into the vault",
+                vec![(Vault, "/r/v"), (Secret, "/r/v/../v/s")],
+                Secret,
+            ),
+            (
+                "real overlap that the textual comparison misses (false negative today)",
+                vec![(Vault, "/r/v"), (Secret, "/r/w/../v/s")],
+                Secret,
+            ),
+            (
+                "in vault",
+                vec![(Vault, "/r/v/../w"), (Secret, "/r/s")],
+                Vault,
+            ),
+            (
+                "in config",
+                vec![(Vault, "/r/v"), (Config, "/r/c/../d")],
+                Config,
+            ),
+            (
+                "in secret, far from every other folder",
+                vec![(Config, "/r/c"), (Secret, "/r/s/../t")],
+                Secret,
+            ),
+            ("relative, starting with it", vec![(Vault, "../v")], Vault),
+            (
+                "as the last component",
+                vec![(Vault, "/r/v"), (Config, "/r/c/..")],
+                Config,
+            ),
+            (
+                "in config and in secret: the lowest class",
+                vec![(Config, "/r/c/../d"), (Secret, "/r/s/../t")],
+                Config,
+            ),
+            (
+                "wins over an overlap of earlier classes",
+                vec![(Vault, "/r/v"), (Config, "/r/v/c"), (Secret, "/r/s/../t")],
+                Secret,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, folders, class) in cases {
+            let folders: Vec<(Class, &Path)> = folders
+                .into_iter()
+                .map(|(class, path)| (class, Path::new(path)))
+                .collect();
+            let want = EngineError::ParentDirInRoot { class };
+            let text =
+                format!("the folder of class {class:?} must not contain `..`; use a plain path");
+            match roots_in(&folders).check_disjoint() {
+                Err(got) if got == want && got.to_string() == text => {}
+                other => failures.push(format!("{name}: {other:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn a_name_that_only_looks_like_a_parent_dir_is_accepted() {
+        use Class::{Config, Secret, Vault};
+        let cases: Vec<(&str, Vec<(Class, &str)>)> = vec![
+            (
+                "two dots inside a name",
+                vec![(Vault, "/r/a..b"), (Secret, "/r/c")],
+            ),
+            (
+                "three dots as a whole component",
+                vec![(Vault, "/r/v"), (Secret, "/r/x/.../s")],
+            ),
+            (
+                "dots at the start and at the end of a name",
+                vec![(Vault, "/r/..v"), (Config, "/r/v..")],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, folders) in cases {
+            let folders: Vec<(Class, &Path)> = folders
+                .into_iter()
+                .map(|(class, path)| (class, Path::new(path)))
+                .collect();
+            if let Err(error) = roots_in(&folders).check_disjoint() {
+                failures.push(format!("{name}: {error:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    async fn apply_refuses_a_parent_dir_in_a_folder_and_creates_nothing() {
+        let rig = Rig::new();
+        let (_, head) = old_vault(&rig).await;
+        let outer = rig.tmp.path().join("nada");
+        let roots = roots_in(&[(Class::Vault, outer.join("v/../w").as_path())]);
+
+        let refused = rig.engine("pc").apply(None, &head, &roots).await;
+
+        assert_eq!(
+            refused.map(|_| ()),
+            Err(EngineError::ParentDirInRoot {
+                class: Class::Vault
+            })
+        );
+        assert!(!outer.exists(), "a pasta foi criada");
+        let target = rig.dir("alvo");
+        let applied = rig
+            .engine("pc")
+            .apply(None, &head, &vault_only(&target))
+            .await
+            .unwrap();
+        assert_eq!(applied.created, 2);
+    }
+
+    /// `vault` com `..` no meio, numa pasta que **não existe**: quem a tocar a cria ou falha com
+    /// `Io`, então só a checagem prévia devolve `ParentDirInRoot`. Devolve também a pasta de fora.
+    fn parent_dir_missing(rig: &Rig) -> (Roots, PathBuf) {
+        let outer = rig.tmp.path().join("nada");
+        let vault = outer.join("v/../w");
+        (roots_in(&[(Class::Vault, vault.as_path())]), outer)
+    }
+
+    /// A recusa é a de `..` na pasta do `vault`, com o texto que a pessoa lê.
+    fn assert_refused_parent_dir_in_vault(result: Result<(), EngineError>) {
+        assert_eq!(
+            result,
+            Err(EngineError::ParentDirInRoot {
+                class: Class::Vault
+            })
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "the folder of class Vault must not contain `..`; use a plain path"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_refuses_a_parent_dir_in_a_folder_before_touching_the_disk() {
+        let rig = Rig::new();
+        let (vault, _) = old_vault(&rig).await;
+        let before = stored(&rig).await;
+        let (roots, outer) = parent_dir_missing(&rig);
+
+        assert_refused_parent_dir_in_vault(rig.engine("pc").snapshot(&roots, 2).await.map(|_| ()));
+
+        assert_eq!(stored(&rig).await, before);
+        assert!(!outer.exists(), "a pasta foi criada");
+        assert!(rig
+            .engine("pc")
+            .snapshot(&vault_only(&vault), 3)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn begin_epoch_refuses_a_parent_dir_in_a_folder_and_writes_nothing() {
+        let rig = Rig::new();
+        let (vault, _) = old_vault(&rig).await;
+        let before = stored(&rig).await;
+        let (roots, outer) = parent_dir_missing(&rig);
+
+        assert_refused_parent_dir_in_vault(
+            rig.engine("pc")
+                .begin_epoch(&new_key(), &roots, 5)
+                .await
+                .map(|_| ()),
+        );
+
+        assert_eq!(stored(&rig).await, before);
+        assert!(!outer.exists(), "a pasta foi criada");
+        assert!(rig
+            .engine("pc")
+            .begin_epoch(&new_key(), &vault_only(&vault), 5)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_a_parent_dir_in_a_folder_and_creates_nothing() {
+        let rig = Rig::new();
+        let (_, head) = old_vault(&rig).await;
+        let (roots, outer) = parent_dir_missing(&rig);
+
+        assert_refused_parent_dir_in_vault(
+            rig.engine("pc").restore(&head, &roots).await.map(|_| ()),
+        );
+
+        assert!(!outer.exists(), "a pasta foi criada");
+        let fresh = rig.tmp.path().join("restaurado");
+        rig.engine("pc")
+            .restore(&head, &vault_only(&fresh))
+            .await
+            .unwrap();
+        assert_eq!(
+            tree(&fresh),
+            contents(&[("a.md", b"1".as_slice()), ("b.md", b"2".as_slice())])
+        );
     }
 }
