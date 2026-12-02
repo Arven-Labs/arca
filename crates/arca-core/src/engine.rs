@@ -59,13 +59,16 @@ const MAX_CARRIED_BYTES: u64 = 2 * MAX_FILE_BYTES;
 /// que um `apply` interrompido deixou, e `merge_with_losers` e as operações de perdedores, que só
 /// gravam em `dir`, fora das pastas de classe. Isso **não** quer dizer que funcionem com
 /// qualquer configuração (conferido só por leitura do código, nada executado):
-/// - `recover` com pastas **iguais** pode devolver `CorruptJournal`: ele passa as pastas a
-///   `recover_all` sem tirar as repetidas, e `decide_phases` (em `journal.rs`) recusa um `apply`
-///   com mais diários do que raízes (`group.len() > peers`) quando o diário tem `apply_id`. Com
-///   pastas aninhadas, funciona.
-/// - `list_kept` com pastas aninhadas pode listar o mesmo `.arca-kept-*` duas vezes: uma com a
-///   classe da pasta de dentro e outra com a da pasta de fora, porque a varredura da de fora
-///   desce na de dentro (`kept::collect`).
+/// - `recover` com pastas **iguais** pode devolver `CorruptJournal` (um `apply` de uma raiz só,
+///   `peers == 1`, cujo diário é carregado duas vezes: `decide_phases`, em `journal.rs`, recusa
+///   mais diários do que raízes, `group.len() > peers`, quando o diário tem `apply_id`) ou
+///   recuperar o mesmo diário duas vezes (não lido). Ele passa as pastas a `recover_all` sem tirar
+///   as repetidas. Com pastas aninhadas, **não verificado**: `recover_with` não foi lido contra
+///   um diário cujas entradas caem na subpasta de outra raiz.
+/// - `list_kept` com pastas aninhadas **ou iguais** pode listar o mesmo `.arca-kept-*` duas
+///   vezes: com pastas aninhadas, uma com a classe da pasta de dentro e outra com a da pasta de
+///   fora, porque a varredura da de fora desce na de dentro (`kept::collect`); com pastas iguais,
+///   uma vez por classe.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Roots {
     pub vault: Option<PathBuf>,
@@ -9093,6 +9096,11 @@ mod tests {
         );
         // as mesmas operações com a pasta separada seguem funcionando
         assert!(engine.snapshot(&vault_only(&vault), 3).await.is_ok());
+        // a chamada válida cria a trava: a ausência de antes não era só o arquivo nunca nascer
+        assert!(
+            !cfg!(unix) || crate::state::lock_path(&state).exists(),
+            "a chamada válida não criou a trava do estado"
+        );
     }
 
     #[tokio::test]
@@ -9141,6 +9149,11 @@ mod tests {
             .begin_epoch(&new_key(), &vault_only(&vault), 5)
             .await
             .is_ok());
+        // a chamada válida cria a trava: a ausência de antes não era só o arquivo nunca nascer
+        assert!(
+            !cfg!(unix) || crate::state::lock_path(&state).exists(),
+            "a chamada válida não criou a trava do estado"
+        );
     }
 
     #[tokio::test]
@@ -9164,6 +9177,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(applied.created, 2);
+        // a chamada válida cria a trava: a ausência de antes não era só o arquivo nunca nascer
+        assert!(
+            !cfg!(unix) || crate::state::lock_path(&state).exists(),
+            "a chamada válida não criou a trava do estado"
+        );
     }
 
     /// Com um diário pendente numa das pastas, as pastas sobrepostas ainda dão
@@ -9256,6 +9274,11 @@ mod tests {
             ),
             ("relative, starting with it", vec![(Vault, "../v")], Vault),
             (
+                "as the last component",
+                vec![(Vault, "/r/v"), (Config, "/r/c/..")],
+                Config,
+            ),
+            (
                 "in config and in secret: the lowest class",
                 vec![(Config, "/r/c/../d"), (Secret, "/r/s/../t")],
                 Config,
@@ -9336,5 +9359,90 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(applied.created, 2);
+    }
+
+    /// `vault` com `..` no meio, numa pasta que **não existe**: quem a tocar a cria ou falha com
+    /// `Io`, então só a checagem prévia devolve `ParentDirInRoot`. Devolve também a pasta de fora.
+    fn parent_dir_missing(rig: &Rig) -> (Roots, PathBuf) {
+        let outer = rig.tmp.path().join("nada");
+        let vault = outer.join("v/../w");
+        (roots_in(&[(Class::Vault, vault.as_path())]), outer)
+    }
+
+    /// A recusa é a de `..` na pasta do `vault`, com o texto que a pessoa lê.
+    fn assert_refused_parent_dir_in_vault(result: Result<(), EngineError>) {
+        assert_eq!(
+            result,
+            Err(EngineError::ParentDirInRoot {
+                class: Class::Vault
+            })
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "the folder of class Vault must not contain `..`; use a plain path"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_refuses_a_parent_dir_in_a_folder_before_touching_the_disk() {
+        let rig = Rig::new();
+        let (vault, _) = old_vault(&rig).await;
+        let before = stored(&rig).await;
+        let (roots, outer) = parent_dir_missing(&rig);
+
+        assert_refused_parent_dir_in_vault(rig.engine("pc").snapshot(&roots, 2).await.map(|_| ()));
+
+        assert_eq!(stored(&rig).await, before);
+        assert!(!outer.exists(), "a pasta foi criada");
+        assert!(rig
+            .engine("pc")
+            .snapshot(&vault_only(&vault), 3)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn begin_epoch_refuses_a_parent_dir_in_a_folder_and_writes_nothing() {
+        let rig = Rig::new();
+        let (vault, _) = old_vault(&rig).await;
+        let before = stored(&rig).await;
+        let (roots, outer) = parent_dir_missing(&rig);
+
+        assert_refused_parent_dir_in_vault(
+            rig.engine("pc")
+                .begin_epoch(&new_key(), &roots, 5)
+                .await
+                .map(|_| ()),
+        );
+
+        assert_eq!(stored(&rig).await, before);
+        assert!(!outer.exists(), "a pasta foi criada");
+        assert!(rig
+            .engine("pc")
+            .begin_epoch(&new_key(), &vault_only(&vault), 5)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_a_parent_dir_in_a_folder_and_creates_nothing() {
+        let rig = Rig::new();
+        let (_, head) = old_vault(&rig).await;
+        let (roots, outer) = parent_dir_missing(&rig);
+
+        assert_refused_parent_dir_in_vault(
+            rig.engine("pc").restore(&head, &roots).await.map(|_| ()),
+        );
+
+        assert!(!outer.exists(), "a pasta foi criada");
+        let fresh = rig.tmp.path().join("restaurado");
+        rig.engine("pc")
+            .restore(&head, &vault_only(&fresh))
+            .await
+            .unwrap();
+        assert_eq!(
+            tree(&fresh),
+            contents(&[("a.md", b"1".as_slice()), ("b.md", b"2".as_slice())])
+        );
     }
 }
