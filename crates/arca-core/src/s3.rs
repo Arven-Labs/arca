@@ -170,6 +170,17 @@ impl S3Store {
     /// Conta o que o bucket devolve para `kind` (a mesma contagem que o teto do `list`, sem
     /// acumular ids) e diz se já passou do limiar de aviso (`NEAR_CAP_PERCENT` do teto).
     /// Acima do teto devolve o mesmo erro do `list`, sem mascará-lo.
+    ///
+    /// Custo: percorre o prefixo inteiro a cada chamada, ou seja, uma requisição de listagem por
+    /// página (com o teto padrão, de 1.000.000, são ~1.000 páginas se o servidor devolver 1.000
+    /// por página; tamanho de página não verificado aqui). Chame sob demanda ou guarde o
+    /// resultado, não a cada ciclo de sync.
+    ///
+    /// O aviso não some sozinho: a v1 não apaga (ADR 0011), então `near_cap` só volta a `false`
+    /// se alguém tirar objetos do bucket por fora do arca ou se passar a usar outro bucket.
+    ///
+    /// Vale só para o `kind` passado (cada tipo tem o seu teto): `near_cap: false` para blobs
+    /// não diz nada sobre manifests. Chame uma vez por tipo.
     pub async fn count_near_cap(&self, kind: ObjectKind) -> Result<ListCount, StoreError> {
         let total = self.walk(kind, |_| {}).await?;
         Ok(ListCount {
@@ -209,7 +220,8 @@ impl S3Store {
     }
 }
 
-/// Resultado de `S3Store::count_near_cap`.
+/// Resultado de `S3Store::count_near_cap`. `total` e `near_cap` valem só para o que o bucket
+/// devolve sob `<tipo>/` (o `kind` passado), não para o bucket inteiro nem para o outro tipo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ListCount {
