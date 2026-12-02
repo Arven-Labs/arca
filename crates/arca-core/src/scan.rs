@@ -385,4 +385,54 @@ mod tests {
         assert_eq!(paths(&scan), ["no-limite.bin"]);
         assert_eq!(reasons(&scan), [("grande.bin", "file too large")]);
     }
+
+    /// Teto de subpastas do scan: o mesmo de `losers` e `kept`.
+    const LIMIT: usize = crate::losers::MAX_DEPTH;
+
+    /// Caminho relativo de uma pasta com `components` componentes, todos de 1 byte depois do
+    /// primeiro (`top/x/x/...`), para a árvore do teste caber folgada no limite do SO.
+    fn nested(top: &str, components: usize) -> String {
+        let mut path = top.to_string();
+        for _ in 1..components {
+            path.push_str("/x");
+        }
+        path
+    }
+
+    /// Uma pasta com mais subpastas que o teto não é lida: vai para `skipped` (a pasta, não os
+    /// arquivos dentro dela), o scan devolve `Ok` e o arquivo raso ao lado entra normalmente.
+    #[test]
+    fn a_folder_deeper_than_the_limit_is_skipped_and_the_scan_still_succeeds() {
+        let tmp = TempDir::new();
+        write(tmp.path(), "raso.md", b"1");
+        // 6 níveis além do teto: o scan para no primeiro nível proibido e não conhece o resto
+        let deep = nested("fundo", LIMIT + 6);
+        write(tmp.path(), &format!("{deep}/fundo.md"), b"2");
+
+        let scan = scan_class(Class::Vault, tmp.path()).expect("tree too deep must not abort");
+        assert_eq!(paths(&scan), ["raso.md"]);
+        assert_eq!(
+            reasons(&scan),
+            [(nested("fundo", LIMIT + 1).as_str(), "too deep")]
+        );
+    }
+
+    /// Borda: uma pasta com exatamente `LIMIT` componentes ainda é lida (o arquivo dentro dela
+    /// entra); com `LIMIT + 1`, não.
+    #[test]
+    fn a_folder_at_the_limit_is_read_and_one_level_below_it_is_not() {
+        let tmp = TempDir::new();
+        let at_limit = nested("a64", LIMIT);
+        let past_limit = nested("b65", LIMIT + 1);
+        write(tmp.path(), &format!("{at_limit}/dentro.md"), b"1");
+        write(tmp.path(), &format!("{past_limit}/fora.md"), b"2");
+        write(tmp.path(), "raso.md", b"3");
+
+        let scan = scan_class(Class::Vault, tmp.path()).expect("tree too deep must not abort");
+        assert_eq!(
+            paths(&scan),
+            [format!("{at_limit}/dentro.md").as_str(), "raso.md"]
+        );
+        assert_eq!(reasons(&scan), [(past_limit.as_str(), "too deep")]);
+    }
 }
