@@ -2,6 +2,17 @@
 
 Mais recente no topo.
 
+### 2026-12-02 — Sessão 169 (equipe, rodada 15: três correções de disponibilidade no `arca-core`; arca#323 e #324 aguardando merge, arca#320 precisa de ajuste)
+
+- **O que aconteceu:** 3 workers em paralelo (P-45 itens 3 e 4, P-46 item 7), cada um com PR de controle (só o teste) que falhou como devia: #321 (2 de 717), #322 (2 de 718), #325 (6 de 723) e #326 (2 de 726), todos lidos por mim no log completo e fechados. Revisão adversarial em cada PR, mais a auditoria de segurança no #324 e a revisão do delta de código dele.
+  - **arca#323 (C, S3):** `count_near_cap`, aguardando merge, CI verde em `ebc3890` (o último commit é só doc, sem segunda revisão).
+  - **arca#324 (B, Roots):** `OverlappingRoots` e `ParentDirInRoot`, aguardando merge, CI verde em `01a08d1` (o último commit é só testes e doc, sem segunda revisão).
+  - **arca#320 (A, scan):** **não mesclar como está.** A revisão achou perda silenciosa de dado (`engine.rs:1086-1140`: o manifest só leva o que o scan leu), confirmada por mim na leitura. Decisão do dono: manter as entradas da ponta sob a pasta pulada; o ajuste só parte depois do merge do #324 (mesmo `engine.rs`) e passa por revisão de novo, com teste pelo `snapshot` do engine. O P-45 (3) segue aberto: o teto de 64 não resolve o `ENAMETOOLONG`.
+- **Decisões do dono (2026-12-02):** B recusa com variante nova; C é método próprio do `S3Store`, sem mexer no trait nem em `Capabilities`; `..` recusado na raiz; `recover` com pastas iguais fica fora do #324 (vai para o PENDING); A mantém as entradas da ponta. **Assumidas por mim:** teto de 64 níveis (igual ao de `losers`), limiar de 80%, nome `ParentDirInRoot`.
+- **Mutação:** nenhuma (padrão do plano). **Não verificado:** tudo o que não é o CI do arca (nada rodou na VM além de `fmt --check`); como o Warden consome `skipped`, `EngineError` e o S3 (só leitura de revisor); `recover` e `list_kept` com raízes sobrepostas (leitura); macOS e Windows.
+- **Em aberto, suas:** mesclar #323 e #324 (e depois o A ajustado); P-46 (2), a feature `zeroize`, que ficou de fora por ser §4 e pede sua confirmação; apagar as branches locais `mut-1` a `mut-6`.
+- **CI:** o PR de registro é este (#323); o CI do commit de registro é só docs e é conferido antes do merge.
+
 ### 2026-12-02 — Sessão 168 (registro: o I-1 da Sessão 167 está resolvido no Warden; bump do rev no warden#417 aguardando merge)
 
 - **O que aconteceu** (a sessão trabalhou no Warden; o código está lá, o detalhe no `SESSIONS.md` dele): o achado I-1 (o Warden mostra `LoserItem.path` cru) foi tratado no [warden#409](https://github.com/Arven-Labs/warden/pull/409), **mesclado em `c0a6268e`**, com escape visível `<U+XXXX>` também em `SkippedLogin.path` e `KeptItem.folder` (o revisor achou este último); o `id` fica cru. Depois, o bump do `rev` do `arca-core` no Warden de `14d0a2e` para `6e9b50f` (a `main` com o #312), confirmado por você (§4): [warden#417](https://github.com/Arven-Labs/warden/pull/417), **aguardando merge, CI verde em `b084e63e`** (Rust, Mobile, APK, Frontend, E2E; 3227 testes; o log mostra a compilação do `arca-core` em `6e9b50f`).
