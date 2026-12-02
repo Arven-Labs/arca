@@ -88,16 +88,28 @@ impl Roots {
         self.enabled().iter().any(|(c, _)| *c == class)
     }
 
-    /// Recusa duas classes **ligadas** cujas pastas são iguais ou uma contém a outra
-    /// (`OverlappingRoots`); classe desligada não conta. Quem lê ou grava pastas de classe chama
-    /// isto antes de qualquer acesso a disco, à rede ou à trava do estado.
+    /// Recusa a configuração de pastas que não dá para comparar ou que se sobrepõe, só pelo
+    /// caminho (nada de disco): primeiro um componente `..` na pasta de uma classe **ligada**
+    /// (`ParentDirInRoot`, a classe de menor ordem), depois duas classes ligadas cujas pastas são
+    /// iguais ou uma contém a outra (`OverlappingRoots`). Classe desligada não conta. Quem lê ou
+    /// grava pastas de classe chama isto antes de qualquer acesso a disco, à rede ou à trava do
+    /// estado.
     ///
     /// Compara os componentes do caminho (`Path::starts_with`), não o texto: `/a/vault` não
-    /// contém `/a/vault2`, e uma barra no fim não muda nada. **Limite conhecido:** só compara os
-    /// caminhos como vieram, sem tocar o disco. Dois caminhos diferentes que levam à mesma pasta
-    /// (symlink, `..`, caminho relativo contra absoluto) não são pegos.
+    /// contém `/a/vault2`, e uma barra no fim não muda nada. O `..` é recusado porque a
+    /// comparação por componentes o trataria como um nome qualquer (como `check_conflicts_dir`,
+    /// que também o recusa). **Limite conhecido:** só compara os caminhos como vieram. Dois
+    /// caminhos diferentes que levam à mesma pasta por symlink, ou um relativo contra um
+    /// absoluto, não são pegos.
     fn check_disjoint(&self) -> Result<(), EngineError> {
+        use std::path::Component;
         let enabled = self.enabled();
+        if let Some((class, _)) = enabled
+            .iter()
+            .find(|(_, root)| root.components().any(|c| c == Component::ParentDir))
+        {
+            return Err(EngineError::ParentDirInRoot { class: *class });
+        }
         for (i, (first, a)) in enabled.iter().enumerate() {
             for (second, b) in &enabled[i + 1..] {
                 if a.starts_with(b) || b.starts_with(a) {
