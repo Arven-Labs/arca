@@ -235,7 +235,10 @@ impl Journal {
         let mut dir_seen = HashSet::new();
         for d in &self.dirs {
             let reserved = d.rsplit('/').next().is_some_and(is_reserved_name);
-            if crate::manifest::validate_path(d).is_err() || reserved || !dir_seen.insert(d.as_str()) {
+            if crate::manifest::validate_path(d).is_err()
+                || reserved
+                || !dir_seen.insert(d.as_str())
+            {
                 return Err(EngineError::CorruptJournal);
             }
         }
