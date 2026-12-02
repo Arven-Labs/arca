@@ -908,11 +908,11 @@ mod tests {
         let tmp = TempDir::new();
         // a operação válida primeiro: uma cópia legada boa, para o efeito existir
         let good = put(tmp.path(), "config", "ok\u{200B}.toml", "pa", b"bom");
-        // controle, `:` e NFD (o `a` + U+0301 não está em NFC)
+        // controle, `:` e NFD (`e` + U+0301 compõe em `é`, então não está em NFC)
         for (i, bad) in [
             "a\u{200B}\n.toml",
             "a\u{200B}:b.toml",
-            "a\u{200B}\u{0301}.toml",
+            "a\u{200B}e\u{0301}.toml",
         ]
         .into_iter()
         .enumerate()
