@@ -147,7 +147,7 @@ fn collect(
         let original = parts.join("/");
         // a cópia já está em disco: uma gravada antes da regra do P-42b pode ter caractere de
         // formatação no nome, e continua visível ao `list` e ao `clear` (só a forma vale)
-        if validate_path_shape(&original).is_err() {
+        if crate::manifest::validate_path(&original).is_err() {
             continue;
         }
         // acima do teto da arca não é cópia dela: não se lê (seria só custo), conta como editada
