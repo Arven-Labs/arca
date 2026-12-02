@@ -9445,4 +9445,191 @@ mod tests {
             contents(&[("a.md", b"1".as_slice()), ("b.md", b"2".as_slice())])
         );
     }
+
+    // ---------- teto de profundidade: a ponta não perde o que o scan não abre ----------
+
+    /// Pasta com `MAX_DEPTH + 1` componentes: a primeira que o scan se recusa a abrir.
+    fn too_deep_dir() -> String {
+        let mut dir = String::from("d");
+        for _ in 0..crate::losers::MAX_DEPTH {
+            dir.push_str("/x");
+        }
+        dir
+    }
+
+    /// A linha que o scan põe em `skipped` para essa pasta (uma só, e não uma por arquivo dentro).
+    fn too_deep_row() -> Skipped {
+        Skipped {
+            class: Class::Vault,
+            path: too_deep_dir(),
+            reason: "too deep",
+        }
+    }
+
+    /// Ponta como a de um dispositivo sem o teto de profundidade: o snapshot com o teto atual não
+    /// consegue gerá-la, então o caminho usado é semear um manifest com `put_forged` (o mesmo dos
+    /// testes de integridade): um snapshot raso normal (`raso.md` = "R", `semente.md` = "F") e,
+    /// em cima dele, um manifest forjado em que `semente.md` passa a ser `<pasta funda>/funda.md`,
+    /// com o mesmo blob, `sha256` e `size`. `keep_shallow` mantém ou não o `raso.md` na ponta.
+    /// Devolve o id da ponta e a entrada funda dela.
+    async fn seed_tip_with_deep_entry(rig: &Rig, keep_shallow: bool) -> (ObjectId, FileEntry) {
+        let src = rig.dir("src");
+        write(&src, "raso.md", b"R");
+        write(&src, "semente.md", b"F");
+        let (_, seeded, _, _) = created(
+            rig.engine("origin")
+                .snapshot(&vault_only(&src), 1)
+                .await
+                .unwrap(),
+        );
+        let seed = seeded
+            .files
+            .iter()
+            .find(|f| f.path == "semente.md")
+            .unwrap();
+        let deep = FileEntry {
+            path: format!("{}/funda.md", too_deep_dir()),
+            ..seed.clone()
+        };
+        let pushed = deep.clone();
+        let tip = put_forged(rig, move |m| {
+            m.files.retain(|f| keep_shallow && f.path == "raso.md");
+            m.files.push(pushed);
+            m.files
+                .sort_by(|a, b| (a.class, &a.path).cmp(&(b.class, &b.path)));
+        })
+        .await;
+        (tip, deep)
+    }
+
+    /// Pasta do dispositivo que faz o snapshot: `raso.md` igual ao da ponta, `novo.md` novo, e a
+    /// pasta funda com `funda.md` (texto **diferente** do da ponta) e `nova.md` (que a ponta não
+    /// tem).
+    fn work_with_deep_folder(rig: &Rig) -> PathBuf {
+        let work = rig.dir("work");
+        write(&work, "raso.md", b"R");
+        write(&work, "novo.md", b"N");
+        let deep = too_deep_dir();
+        write(&work, &format!("{deep}/funda.md"), b"F-no-disco");
+        write(&work, &format!("{deep}/nova.md"), b"X");
+        work
+    }
+
+    #[tokio::test]
+    async fn snapshot_keeps_the_tip_entries_under_a_too_deep_folder_as_they_are() {
+        let rig = Rig::new();
+        let (_, deep) = seed_tip_with_deep_entry(&rig, true).await;
+        assert_eq!(deep.sha256, sha(b"F"));
+        let work = work_with_deep_folder(&rig);
+        let blobs_before = rig.count(ObjectKind::Blob).await;
+
+        let (_, manifest, new_blobs, skipped) = created(
+            rig.engine("pc")
+                .snapshot(&vault_only(&work), 2)
+                .await
+                .unwrap(),
+        );
+
+        // a entrada funda é a da ponta, campo a campo: blob, `sha256` e `size` não vêm do disco
+        // (que tem "F-no-disco"); o `nova.md` da pasta funda NÃO entra (o scan não a abre)
+        assert_eq!(
+            manifest.files.iter().find(|f| f.path == deep.path),
+            Some(&deep)
+        );
+        assert_eq!(
+            file_paths(&manifest),
+            [deep.path.as_str(), "novo.md", "raso.md"]
+        );
+        // só o `novo.md` virou blob: nada da pasta funda foi lido nem reenviado
+        assert_eq!(new_blobs, 1);
+        assert_eq!(rig.count(ObjectKind::Blob).await, blobs_before + 1);
+        assert_eq!(skipped, [too_deep_row()]);
+    }
+
+    #[tokio::test]
+    async fn a_second_snapshot_with_the_too_deep_folder_untouched_is_unchanged() {
+        let rig = Rig::new();
+        let (_, deep) = seed_tip_with_deep_entry(&rig, true).await;
+        let roots = vault_only(&work_with_deep_folder(&rig));
+        let pc = rig.engine("pc");
+        let (first, manifest, _, _) = created(pc.snapshot(&roots, 2).await.unwrap());
+        assert_eq!(
+            file_paths(&manifest),
+            [deep.path.as_str(), "novo.md", "raso.md"],
+            "premissa: a entrada funda da ponta entrou no manifest"
+        );
+        let manifests_before = rig.count(ObjectKind::Manifest).await;
+
+        match pc.snapshot(&roots, 3).await.unwrap() {
+            Snapshot::Unchanged { head, skipped } => {
+                assert_eq!(head, first);
+                assert_eq!(skipped, [too_deep_row()]);
+            }
+            other => panic!("esperava Unchanged, veio {other:?}"),
+        }
+        assert_eq!(rig.count(ObjectKind::Manifest).await, manifests_before);
+    }
+
+    #[tokio::test]
+    async fn another_device_applying_the_new_head_does_not_delete_the_deep_file() {
+        let rig = Rig::new();
+        let (tip, deep) = seed_tip_with_deep_entry(&rig, true).await;
+        let work = work_with_deep_folder(&rig);
+        let (new_head, ..) = created(
+            rig.engine("pc")
+                .snapshot(&vault_only(&work), 2)
+                .await
+                .unwrap(),
+        );
+        let dst = rig.dir("dst");
+        let roots = vault_only(&dst);
+        let other = rig.engine("other");
+        let first = other.apply(None, &tip, &roots).await.unwrap();
+        let deep_file = dst.join(&deep.path);
+        assert_eq!(
+            first.created, 2,
+            "premissa: a ponta chegou ao outro dispositivo"
+        );
+        assert_eq!(fs::read(&deep_file).unwrap(), b"F");
+
+        let applied = other.apply(Some(&tip), &new_head, &roots).await.unwrap();
+
+        assert_eq!(applied.removed, 0);
+        assert_eq!(fs::read(&deep_file).unwrap(), b"F");
+        assert_eq!(fs::read(dst.join("novo.md")).unwrap(), b"N");
+    }
+
+    /// Piso: uma classe cujo único conteúdo é a pasta funda não conta como esvaziada (as entradas
+    /// mantidas valem como "tem entradas"): o snapshot sai igual à ponta, sem `ClassEmptied`.
+    #[tokio::test]
+    async fn a_class_whose_only_content_is_a_too_deep_folder_is_not_emptied() {
+        let rig = Rig::new();
+        let (tip, deep) = seed_tip_with_deep_entry(&rig, false).await;
+        let heads = rig.engine("pc").heads().await.unwrap();
+        assert_eq!(
+            heads.tips.last().unwrap().manifest.files,
+            [deep],
+            "premissa: a única entrada da ponta é a funda"
+        );
+        let work = rig.dir("work");
+        write(
+            &work,
+            &format!("{}/funda.md", too_deep_dir()),
+            b"F-no-disco",
+        );
+
+        let snapshot = rig
+            .engine("pc")
+            .snapshot(&vault_only(&work), 2)
+            .await
+            .unwrap();
+
+        match snapshot {
+            Snapshot::Unchanged { head, skipped } => {
+                assert_eq!(head, tip);
+                assert_eq!(skipped, [too_deep_row()]);
+            }
+            other => panic!("esperava Unchanged, veio {other:?}"),
+        }
+    }
 }

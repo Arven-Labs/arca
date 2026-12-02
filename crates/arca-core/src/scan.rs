@@ -41,6 +41,10 @@ pub struct Scan {
     /// Em ordem crescente de `path` (bytes).
     pub candidates: Vec<Candidate>,
     pub skipped: Vec<Skipped>,
+    /// Caminho relativo (separador `/`) de cada pasta que o teto de profundidade impediu de
+    /// abrir, em ordem crescente. É a mesma pasta que aparece em `skipped` com "too deep", mas
+    /// em forma que o `snapshot` consegue usar sem comparar texto de motivo.
+    pub too_deep: Vec<String>,
 }
 
 /// Varre `root` (que tem de existir e ser uma pasta: uma raiz ausente é erro, não "vazia",
@@ -86,6 +90,7 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
                 if depth + 1 > MAX_DEPTH {
                     // nem é aberta: uma árvore funda demais não entra no snapshot e não pode
                     // derrubar o scan (mesmo teto de `losers` e `kept`)
+                    scan.too_deep.push(rel.clone());
                     skip(&mut scan, rel, "too deep");
                 } else {
                     stack.push((entry.path(), rel, depth + 1));
@@ -118,6 +123,7 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
     }
     scan.candidates.sort_by(|a, b| a.path.cmp(&b.path));
     scan.skipped.sort_by(|a, b| a.path.cmp(&b.path));
+    scan.too_deep.sort();
     Ok(scan)
 }
 
@@ -443,5 +449,32 @@ mod tests {
             [format!("{at_limit}/dentro.md").as_str(), "raso.md"]
         );
         assert_eq!(reasons(&scan), [(past_limit.as_str(), "too deep")]);
+    }
+
+    /// `too_deep` traz uma linha por pasta que o teto impediu de abrir (a primeira acima do
+    /// teto, não as de dentro dela), e nada quando nenhuma pasta passou do teto.
+    #[test]
+    fn too_deep_lists_each_folder_the_limit_refused_to_open_as_a_prefix() {
+        let tmp = TempDir::new();
+        write(tmp.path(), "raso/ok.md", b"1");
+        write(tmp.path(), &format!("{}/f.md", nested("a64", LIMIT)), b"2");
+        let none = scan_class(Class::Vault, tmp.path()).unwrap();
+        assert!(none.too_deep.is_empty());
+
+        write(
+            tmp.path(),
+            &format!("{}/f.md", nested("c70", LIMIT + 6)),
+            b"3",
+        );
+        write(
+            tmp.path(),
+            &format!("{}/g.md", nested("b65", LIMIT + 1)),
+            b"4",
+        );
+        let scan = scan_class(Class::Vault, tmp.path()).unwrap();
+        assert_eq!(
+            scan.too_deep,
+            [nested("b65", LIMIT + 1), nested("c70", LIMIT + 1)]
+        );
     }
 }
