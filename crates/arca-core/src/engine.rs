@@ -1101,6 +1101,8 @@ impl<S: BlobStore> Engine<S> {
         // 1. varrer as classes ligadas (nada é lido nem enviado ainda)
         let mut candidates = Vec::new();
         let mut skipped = Vec::new();
+        // pastas que o teto de profundidade impediu de abrir: `<prefixo>/` por classe
+        let mut too_deep: Vec<(Class, String)> = Vec::new();
         for (class, root) in roots.enabled() {
             let root = root.to_path_buf();
             let accept = self
@@ -1111,12 +1113,24 @@ impl<S: BlobStore> Engine<S> {
             let scan = run(move || scan_class_with(class, &root, accept).map_err(io_error)).await?;
             candidates.extend(scan.candidates);
             skipped.extend(scan.skipped);
+            too_deep.extend(scan.too_deep.into_iter().map(|p| (class, format!("{p}/"))));
         }
 
-        // 2. entradas de classes desligadas vêm da ponta como estão
+        // 2. entradas de classes desligadas vêm da ponta como estão; as de uma pasta que o scan não
+        // abriu por ser funda demais também: sem isso o manifest novo as perderia e os outros
+        // dispositivos apagariam o arquivo no `apply`. O arquivo só deixa de ser atualizado
+        // enquanto a pasta for funda demais; um arquivo novo dentro dela não entra. Nenhuma
+        // entrada lida pelo scan colide com essas (o caminho delas tem mais componentes que o
+        // de qualquer arquivo lido). Com `old_tip`, entram na verificação e na recifra do
+        // `carried`, como as de classe desligada.
         let carried: Vec<&FileEntry> = base_files
             .iter()
-            .filter(|f| !roots.is_enabled(f.class))
+            .filter(|f| {
+                !roots.is_enabled(f.class)
+                    || too_deep
+                        .iter()
+                        .any(|(class, prefix)| *class == f.class && f.path.starts_with(prefix))
+            })
             .collect();
         if let Some((old, _)) = old_tip {
             old.verify_carried(&carried).await?;
@@ -1185,7 +1199,13 @@ impl<S: BlobStore> Engine<S> {
                 existing,
             });
         }
-        check_floor(&|class| survivors.iter().any(|s| s.candidate.class == class))?;
+        // as entradas mantidas de uma pasta funda demais contam como "a classe tem entradas": uma
+        // classe cujo único conteúdo é essa pasta não foi esvaziada (para as classes ligadas,
+        // `carried` só tem essas)
+        let has_carried = |class: Class| carried.iter().any(|f| f.class == class);
+        check_floor(&|class| {
+            has_carried(class) || survivors.iter().any(|s| s.candidate.class == class)
+        })?;
 
         // 4. segunda passada: só relê o que precisa de `put`. Os que a 1ª passada achou idênticos
         // à ponta reaproveitam o blob existente com o sha256 e o tamanho da 1ª leitura (o blob
@@ -1236,7 +1256,8 @@ impl<S: BlobStore> Engine<S> {
         // o piso de novo, agora com a lista final: um arquivo que sumiu entre as passadas pode
         // esvaziar uma classe que a primeira passada ainda via cheia, e publicá-la assim seria
         // pior que deixar blobs órfãos
-        check_floor(&|class| files.iter().any(|f| f.class == class))?;
+        // (com `old_tip`, `files` ainda não tem o `carried`, que só entra recifrado depois)
+        check_floor(&|class| has_carried(class) || files.iter().any(|f| f.class == class))?;
 
         if let Some((old, _)) = old_tip {
             let resealed = self.reseal_carried(old, &carried).await?;

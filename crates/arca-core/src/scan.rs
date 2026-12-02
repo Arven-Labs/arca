@@ -27,12 +27,18 @@ pub struct Candidate {
     pub len: u64,
 }
 
-/// Arquivo que ficou de fora do snapshot, e por quê.
+/// Arquivo (ou pasta) que ficou de fora do snapshot, e por quê.
+///
+/// A pasta que passou do teto de profundidade (`reason` "too deep") vem como **uma** linha, com o
+/// caminho da pasta, e não uma por arquivo dentro dela. O `snapshot` mantém no manifest as
+/// entradas que a ponta já tinha sob essa pasta (o arquivo continua no backup, só deixa de ser
+/// atualizado) e os arquivos novos dentro dela não entram.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skipped {
     pub class: Class,
     /// Caminho relativo (local, para o usuário ver); não vai para o manifest.
     pub path: String,
+    /// Motivo fixo, nunca com o caminho ou o conteúdo.
     pub reason: &'static str,
 }
 
