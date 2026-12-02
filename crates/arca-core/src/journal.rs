@@ -1668,6 +1668,32 @@ mod tests {
         }
     }
 
+    /// A volta de verdade: o `commit` já trocou o arquivo (o original está em `.arca-old-N`), e
+    /// a recuperação confere o hash e o põe de volta sob o nome legado (`sha_in`, `link`).
+    #[test]
+    fn a_legacy_journal_after_the_swap_puts_the_original_back_under_the_spoofed_name() {
+        for c in LEGACY_SPOOFED {
+            for name in [format!("nota{c}.md"), format!("sub{c}/b.md")] {
+                let crash = legacy_crash(&name);
+                let mut log = Vec::new();
+                commit(&mut log, &crash.planned).unwrap();
+                drop(log); // o processo morreu antes de gravar `committed`
+                assert_eq!(
+                    fs::read(crash.root.join(&name)).unwrap(),
+                    b"A1",
+                    "{name:?}: o commit trocou"
+                );
+                let r = recover_root(&crash.root).unwrap().unwrap();
+                assert_eq!(r.kept, Vec::<PathBuf>::new(), "{name:?}");
+                assert_eq!(
+                    tree(&crash.root),
+                    files(&[(name.as_str(), &b"A0"[..])]),
+                    "{name:?}: o original volta, sem sobras"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_legacy_journal_with_a_spoofed_folder_still_loads_and_removes_the_empty_folders() {
         for c in LEGACY_SPOOFED {
@@ -1691,7 +1717,8 @@ mod tests {
             vec!["a\u{200B}/../x"],
             vec!["\u{200B}/.."],
             vec!["a\u{200B}", "a\u{200B}"],
-            vec![".arca-new-1\u{200B}/../x"],
+            // só "reservado" é violado: o `..` não está aqui
+            vec!["a\u{200B}/.arca-new-1"],
             vec!["/a\u{200B}"],
         ] {
             let dir = TempDir::new();

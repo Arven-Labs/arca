@@ -1625,7 +1625,7 @@ impl<S: BlobStore> Engine<S> {
                 .collect();
             let relative = format!(
                 "{class_dir}/{}.conflito-{}-{hex}",
-                // nome legado (P-42b): o disco não recebe o caractere novo (o `list` e o `clear`
+                // nome legado (P-42b): o disco não recebe o caractere recusado (o `list` e o `clear`
                 // só leem com `validate_path_shape` as cópias antigas que já o têm)
                 conflict_copy_base(&conflict.path),
                 conflict.loser_device
