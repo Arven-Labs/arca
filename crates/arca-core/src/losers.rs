@@ -10,7 +10,7 @@
 use crate::apply::current_sha;
 use crate::dirfd::{Folder, OpenError};
 use crate::engine::EngineError;
-use crate::manifest::{validate_device, validate_path, Class};
+use crate::manifest::{validate_device, validate_path_shape, Class};
 use crate::scan::MAX_FILE_BYTES;
 use std::fs;
 use std::io;
@@ -21,6 +21,9 @@ use std::path::{Component, Path, PathBuf};
 pub struct LoserCopy {
     pub class: Class,
     /// Caminho original do arquivo em conflito (o do manifest).
+    /// Pode ter caractere de formatação que engana a leitura, se a cópia foi gravada antes da
+    /// regra do P-42b. **Quem mostra este nome a uma pessoa deve sanitizá-lo** (como o
+    /// `FileEntry.path`).
     pub path: String,
     /// Dispositivo cuja versão perdeu.
     pub device: String,
@@ -142,7 +145,9 @@ fn collect(
         };
         parts.push(base);
         let original = parts.join("/");
-        if validate_path(&original).is_err() {
+        // a cópia já está em disco: uma gravada antes da regra do P-42b pode ter caractere de
+        // formatação no nome, e continua visível ao `list` e ao `clear` (só a forma vale)
+        if validate_path_shape(&original).is_err() {
             continue;
         }
         // acima do teto da arca não é cópia dela: não se lê (seria só custo), conta como editada
@@ -219,7 +224,7 @@ pub(crate) fn clear(dir: &Path, copies: &[LoserCopy]) -> Result<ClearReport, Eng
             continue;
         };
         // o mesmo critério do `list`: o que ele não mostraria, o `clear` também não apaga
-        if validate_path(base).is_err() {
+        if validate_path_shape(base).is_err() {
             skip(&mut report, Skip::NotACopy);
             continue;
         }

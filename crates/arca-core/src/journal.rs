@@ -15,7 +15,7 @@ use crate::apply::{
 use crate::dirfd::{Folder, OpenError};
 use crate::disk::write_atomic;
 use crate::engine::EngineError;
-use crate::manifest::{validate_path, Hash32};
+use crate::manifest::{validate_path_shape, Hash32};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -213,6 +213,9 @@ impl Journal {
 
     /// Versão conhecida, caminhos que ficam dentro da raiz e não são nomes de trabalho da
     /// arca, `n` sem repetição (entra no nome do temporário) e hashes coerentes com o tipo.
+    /// Os caminhos valem pela forma (`validate_path_shape`), sem a regra dos caracteres de
+    /// formatação (P-42b): o diário já está em disco, pode ser de versão anterior, e recusá-lo
+    /// tira a recuperação da pessoa. Um diário novo só leva caminhos que passaram no `safe_join`.
     fn validate(&self) -> Result<(), EngineError> {
         if self.version != JOURNAL_VERSION {
             return Err(EngineError::CorruptJournal);
@@ -232,7 +235,7 @@ impl Journal {
         let mut dir_seen = HashSet::new();
         for d in &self.dirs {
             let reserved = d.rsplit('/').next().is_some_and(is_reserved_name);
-            if validate_path(d).is_err() || reserved || !dir_seen.insert(d.as_str()) {
+            if validate_path_shape(d).is_err() || reserved || !dir_seen.insert(d.as_str()) {
                 return Err(EngineError::CorruptJournal);
             }
         }
@@ -245,7 +248,7 @@ impl Journal {
                 Kind::Update => e.from_sha.is_some() && e.to_sha.is_some(),
                 Kind::Remove => e.from_sha.is_some() && e.to_sha.is_none(),
             };
-            if validate_path(&e.path).is_err()
+            if validate_path_shape(&e.path).is_err()
                 || is_reserved_name(name)
                 || !seen.insert(e.n)
                 // o mesmo arquivo duas vezes só serviria para multiplicar leituras (DoS)
