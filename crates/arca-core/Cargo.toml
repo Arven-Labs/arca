@@ -7,6 +7,17 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 publish = false
+# MEDIÇÃO DESCARTÁVEL (P-45 (1)): só o binário `snapshot_reuses_tip_blobs` roda, para o `cargo test`
+# não parar nos testes unitários antes dele.
+autotests = false
+
+[lib]
+test = false
+doctest = false
+
+[[test]]
+name = "snapshot_reuses_tip_blobs"
+path = "tests/snapshot_reuses_tip_blobs.rs"
 
 [lints]
 workspace = true
