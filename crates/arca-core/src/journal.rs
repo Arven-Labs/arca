@@ -248,7 +248,7 @@ impl Journal {
                 Kind::Update => e.from_sha.is_some() && e.to_sha.is_some(),
                 Kind::Remove => e.from_sha.is_some() && e.to_sha.is_none(),
             };
-            if validate_path_shape(&e.path).is_err()
+            if crate::manifest::validate_path(&e.path).is_err()
                 || is_reserved_name(name)
                 || !seen.insert(e.n)
                 // o mesmo arquivo duas vezes só serviria para multiplicar leituras (DoS)
