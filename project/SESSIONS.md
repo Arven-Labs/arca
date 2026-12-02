@@ -2,6 +2,14 @@
 
 Mais recente no topo.
 
+### 2026-12-02 — Sessão 168 (registro: o I-1 da Sessão 167 está resolvido no Warden; bump do rev no warden#417 aguardando merge)
+
+- **O que aconteceu** (a sessão trabalhou no Warden; o código está lá, o detalhe no `SESSIONS.md` dele): o achado I-1 (o Warden mostra `LoserItem.path` cru) foi tratado no [warden#409](https://github.com/Arven-Labs/warden/pull/409), **mesclado em `c0a6268e`**, com escape visível `<U+XXXX>` também em `SkippedLogin.path` e `KeptItem.folder` (o revisor achou este último); o `id` fica cru. Depois, o bump do `rev` do `arca-core` no Warden de `14d0a2e` para `6e9b50f` (a `main` com o #312), confirmado por você (§4): [warden#417](https://github.com/Arven-Labs/warden/pull/417), **aguardando merge, CI verde em `b084e63e`** (Rust, Mobile, APK, Frontend, E2E; 3227 testes; o log mostra a compilação do `arca-core` em `6e9b50f`).
+- **Registro**: `PENDING.md` P-42b (I-1 resolvido) e `AMEACAS.md` T26b atualizados neste PR.
+- **Não verificado**: build do desktop (`tauri build`) e do app com o rev novo (só no PC); o comportamento do `merge` entre aparelhos de revs diferentes (dispensado em 2026-12-01); a medição do P-42b no Warden, que o bump traz junto e segue não feita.
+- **Em aberto, suas**: mesclar o warden#417 (o Warden passa a ler o diário e as cópias legadas); o P186 do Warden; grupo 3 de caracteres; P184, P185; apagar as branches locais `mut-1` a `mut-6` (arca) e `mut-w1` a `mut-w7` (warden).
+- **CI**: este PR é só docs; o CI dele está conferido antes do merge.
+
 ### 2026-12-02 — Sessão 167 (P-42b: diário e cópias de conflito já em disco relidos com `validate_path_shape`; arca#312 aguardando merge)
 
 - **Pedido**: continuar em código; escolhido o PR separado do P-42b (decisão da Sessão 166). Sessão individual, plan mode aprovado, mutações feitas por mim (sem worker), `security-auditor` antes de sair de rascunho.
