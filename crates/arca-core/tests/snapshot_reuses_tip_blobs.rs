@@ -169,6 +169,31 @@ async fn the_same_path_in_two_classes_reuses_its_own_blob() {
     );
 }
 
+/// O espelho do anterior: muda só o do Vault. Um índice que erra de classe cai num dos dois
+/// testes, conforme a entrada de qual classe vence a colisão.
+#[tokio::test]
+async fn the_same_path_in_two_classes_reuses_its_own_blob_when_only_the_vault_one_changes() {
+    let lab = Lab::new();
+    fs::write(lab.vault.join("same.json"), "do vault").unwrap();
+    fs::write(lab.config.join("same.json"), "da config").unwrap();
+    let first = lab.created(1).await;
+    assert_eq!(first.2, 2, "premissa: dois blobs, um por classe");
+
+    fs::write(lab.vault.join("same.json"), "do vault, mudado").unwrap();
+    let second = lab.created(2).await;
+
+    assert_eq!(second.2, 1, "só o do Vault é blob novo");
+    assert_eq!(
+        blob_of(&second.1, Class::Config, "same.json"),
+        blob_of(&first.1, Class::Config, "same.json"),
+        "o da Config reaproveita o próprio blob, não o do Vault"
+    );
+    assert_ne!(
+        blob_of(&second.1, Class::Vault, "same.json"),
+        blob_of(&first.1, Class::Vault, "same.json")
+    );
+}
+
 #[tokio::test]
 async fn a_tip_entry_with_another_size_is_not_reused() {
     let lab = Lab::new();
