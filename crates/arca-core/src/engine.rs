@@ -8984,6 +8984,24 @@ mod tests {
                 (Config, Secret),
                 "the folders of classes Config and Secret overlap; use separate folders",
             ),
+            (
+                "config enabled in the middle, the overlap is between vault and secret",
+                vec![(Vault, "/r/v"), (Config, "/r/c"), (Secret, "/r/v/s")],
+                (Vault, Secret),
+                "the folders of classes Vault and Secret overlap; use separate folders",
+            ),
+            (
+                "two overlaps: the first pair in class order is cited",
+                vec![(Vault, "/r/v"), (Config, "/r/v/c"), (Secret, "/r/v/c/s")],
+                (Vault, Config),
+                "the folders of classes Vault and Config overlap; use separate folders",
+            ),
+            (
+                "config disabled, vault and secret overlap",
+                vec![(Vault, "/r/x"), (Secret, "/r/x/y")],
+                (Vault, Secret),
+                "the folders of classes Vault and Secret overlap; use separate folders",
+            ),
         ];
         let mut failures = Vec::new();
         for (name, folders, (first, second), text) in cases {
@@ -9096,18 +9114,20 @@ mod tests {
         let (vault, _) = old_vault(&rig).await;
         let before = stored(&rig).await;
         let (roots, outer) = overlapping_missing(&rig);
+        let state = state_path(&rig);
+        let engine = guarded(&rig, "pc", &state);
 
         assert_refused_vault_and_secret(
-            rig.engine("pc")
-                .begin_epoch(&new_key(), &roots, 5)
-                .await
-                .map(|_| ()),
+            engine.begin_epoch(&new_key(), &roots, 5).await.map(|_| ()),
         );
 
         assert_eq!(stored(&rig).await, before);
         assert!(!outer.exists(), "a pasta sobreposta foi criada");
-        assert!(rig
-            .engine("pc")
+        assert!(
+            !crate::state::lock_path(&state).exists(),
+            "a trava do estado foi tomada antes da recusa"
+        );
+        assert!(engine
             .begin_epoch(&new_key(), &vault_only(&vault), 5)
             .await
             .is_ok());
@@ -9118,22 +9138,52 @@ mod tests {
         let rig = Rig::new();
         let (_, head) = old_vault(&rig).await;
         let (roots, outer) = overlapping_missing(&rig);
+        let state = state_path(&rig);
+        let engine = guarded(&rig, "pc", &state);
 
-        assert_refused_vault_and_secret(
-            rig.engine("pc")
-                .apply(None, &head, &roots)
-                .await
-                .map(|_| ()),
-        );
+        assert_refused_vault_and_secret(engine.apply(None, &head, &roots).await.map(|_| ()));
 
         assert!(!outer.exists(), "a pasta sobreposta foi criada");
+        assert!(
+            !crate::state::lock_path(&state).exists(),
+            "a trava do estado foi tomada antes da recusa"
+        );
         let target = rig.dir("alvo");
-        let applied = rig
-            .engine("pc")
+        let applied = engine
             .apply(None, &head, &vault_only(&target))
             .await
             .unwrap();
         assert_eq!(applied.created, 2);
+    }
+
+    /// Com um diário pendente numa das pastas, as pastas sobrepostas ainda dão
+    /// `OverlappingRoots`, não `Interrupted`: a checagem vem antes de `ensure_not_interrupted`.
+    #[tokio::test]
+    async fn apply_refuses_overlapping_folders_before_it_looks_for_an_interrupted_apply() {
+        let h = hist().await;
+        interrupt_apply(&h.target);
+        let inner = h.target.join("secret");
+        let roots = roots_in(&[
+            (Class::Secret, inner.as_path()),
+            (Class::Vault, h.target.as_path()),
+        ]);
+        // o diário pendente existe de fato: sem a sobreposição, a recusa seria `Interrupted`
+        assert_eq!(
+            h.rig
+                .engine("pc")
+                .apply(Some(&h.v1), &h.v2, &vault_only(&h.target))
+                .await
+                .map(|_| ()),
+            Err(EngineError::Interrupted)
+        );
+
+        assert_refused_vault_and_secret(
+            h.rig
+                .engine("pc")
+                .apply(Some(&h.v1), &h.v2, &roots)
+                .await
+                .map(|_| ()),
+        );
     }
 
     #[tokio::test]
