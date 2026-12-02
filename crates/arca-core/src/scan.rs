@@ -1,9 +1,11 @@
 //! Varredura da pasta de uma classe: lista os arquivos que entram no snapshot, sem ler o
 //! conteúdo. Nunca segue symlink. O que não pode entrar vai para `skipped`, com motivo fixo,
-//! em vez de derrubar o backup inteiro.
+//! em vez de derrubar o backup inteiro. Pasta com mais de `MAX_DEPTH` componentes no caminho
+//! relativo não é aberta e vai para `skipped` ("too deep").
 
 use crate::apply::is_reserved_name;
 use crate::error::Error;
+use crate::losers::MAX_DEPTH;
 use crate::manifest::{validate_path, Class};
 use std::fs;
 use std::io;
@@ -63,9 +65,10 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
             reason,
         });
     };
-    // Pilha em vez de recursão: a profundidade vem do disco.
-    let mut stack = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, prefix)) = stack.pop() {
+    // Pilha em vez de recursão: a profundidade vem do disco. Cada pasta carrega a sua (a raiz é
+    // 0; uma pasta com `n` componentes no caminho relativo é `n`).
+    let mut stack = vec![(root.to_path_buf(), String::new(), 0usize)];
+    while let Some((dir, prefix, depth)) = stack.pop() {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -80,7 +83,13 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
             if kind.is_symlink() {
                 skip(&mut scan, rel, "symlink");
             } else if kind.is_dir() {
-                stack.push((entry.path(), rel));
+                if depth + 1 > MAX_DEPTH {
+                    // nem é aberta: uma árvore funda demais não entra no snapshot e não pode
+                    // derrubar o scan (mesmo teto de `losers` e `kept`)
+                    skip(&mut scan, rel, "too deep");
+                } else {
+                    stack.push((entry.path(), rel, depth + 1));
+                }
             } else if kind.is_file() {
                 let len = entry.metadata()?.len();
                 if is_reserved_name(name) {
