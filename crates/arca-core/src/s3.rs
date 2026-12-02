@@ -77,6 +77,10 @@ impl std::fmt::Debug for S3Store {
 /// Ids que uma listagem inteira pode somar antes de o cliente desistir (o mesmo do hub).
 pub const MAX_LIST_IDS: usize = 1_000_000;
 
+/// A partir de quantos por cento de `max_list_ids` o `count_near_cap` avisa (`>=`). Valor de
+/// partida, palpite não medido: ninguém mediu quanto de folga o uso real precisa até o teto.
+const NEAR_CAP_PERCENT: usize = 80;
+
 /// Prazo de uma requisição inteira (um blob grande numa linha lenta) e da conexão.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -164,12 +168,44 @@ impl S3Store {
     }
 
     /// Conta o que o bucket devolve para `kind` (a mesma contagem que o teto do `list`, sem
-    /// acumular ids) e diz se já passou do limiar de aviso. ESQUELETO: ainda não lista nada.
-    pub async fn count_near_cap(&self, _kind: ObjectKind) -> Result<ListCount, StoreError> {
+    /// acumular ids) e diz se já passou do limiar de aviso (`NEAR_CAP_PERCENT` do teto).
+    /// Acima do teto devolve o mesmo erro do `list`, sem mascará-lo.
+    pub async fn count_near_cap(&self, kind: ObjectKind) -> Result<ListCount, StoreError> {
+        let total = self.walk(kind, |_| {}).await?;
         Ok(ListCount {
-            total: 0,
-            near_cap: false,
+            total,
+            near_cap: total.saturating_mul(100)
+                >= self.max_list_ids.saturating_mul(NEAR_CAP_PERCENT),
         })
+    }
+
+    /// Percorre a listagem do tipo, chama `on_id` para cada nome que é um id do tipo e devolve
+    /// quantos objetos o bucket devolveu no total. Falha acima de `max_list_ids` (compartilhado
+    /// por `list` e `count_near_cap`).
+    async fn walk(
+        &self,
+        kind: ObjectKind,
+        mut on_id: impl FnMut(ObjectId),
+    ) -> Result<usize, StoreError> {
+        let prefix = Path::from(kind.as_str());
+        let mut stream = self.store.list(Some(&prefix));
+        let mut seen = 0usize;
+        while let Some(item) = stream.next().await {
+            let meta = item.map_err(|e| map_error(&e))?;
+            // o teto conta tudo o que o bucket devolve, não só o que vira id: um bucket
+            // compartilhado com milhões de arquivos de outro uso não pode prender o cliente
+            seen += 1;
+            if seen > self.max_list_ids {
+                return Err(unavailable(io::ErrorKind::InvalidData));
+            }
+            // o nome vem do bucket (entrada não confiável): só `<tipo>/<64 hex minúsculos>`
+            if let Ok(id) = meta.location.as_ref().parse::<ObjectId>() {
+                if id.kind == kind {
+                    on_id(id);
+                }
+            }
+        }
+        Ok(seen)
     }
 }
 
@@ -247,25 +283,8 @@ impl BlobStore for S3Store {
     }
 
     async fn list(&self, kind: ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
-        let prefix = Path::from(kind.as_str());
-        let mut stream = self.store.list(Some(&prefix));
         let mut ids = Vec::new();
-        let mut seen = 0usize;
-        while let Some(item) = stream.next().await {
-            let meta = item.map_err(|e| map_error(&e))?;
-            // o teto conta tudo o que o bucket devolve, não só o que vira id: um bucket
-            // compartilhado com milhões de arquivos de outro uso não pode prender o cliente
-            seen += 1;
-            if seen > self.max_list_ids {
-                return Err(unavailable(io::ErrorKind::InvalidData));
-            }
-            // o nome vem do bucket (entrada não confiável): só `<tipo>/<64 hex minúsculos>`
-            if let Ok(id) = meta.location.as_ref().parse::<ObjectId>() {
-                if id.kind == kind {
-                    ids.push(id);
-                }
-            }
-        }
+        self.walk(kind, |id| ids.push(id)).await?;
         Ok(ids)
     }
 
