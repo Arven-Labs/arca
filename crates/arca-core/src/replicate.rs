@@ -35,7 +35,8 @@ pub struct ReplicateReport {
     /// gravados, e não retêm os demais manifests. O `replicate` cru não filtra e deixa isto vazio.
     pub forged: Vec<ObjectId>,
     /// `true` se os manifests foram retidos porque algum blob foi pulado (corrompido ou não
-    /// entregue; sem a chave não dá para saber qual manifest o cita). **`Ok` com isto ligado
+    /// entregue; sem a chave não dá para saber qual manifest o cita) ou porque a rodada parou no
+    /// teto de bytes (`byte_limit_reached`). **`Ok` com isto ligado
     /// não é sucesso**: a rodada ficou incompleta e o consumidor não deve marcar "replicado".
     pub manifests_withheld: bool,
     /// `true` se a rodada parou de copiar porque o próximo objeto passaria do teto de bytes da
@@ -76,8 +77,12 @@ pub(crate) async fn replicate<A: BlobStore, B: BlobStore>(
 }
 
 /// Teto de bytes de objetos que `Engine::pull` copia numa rodada (1 GiB). **Valor de palpite,
-/// não medido**: não vem de medição de Vault real.
+/// não medido**: não vem de medição de Vault real. Ao estourar, a rodada para de copiar e retém
+/// os manifests (`ReplicateReport::byte_limit_reached`); a seguinte continua do que falta.
 pub(crate) const MAX_PULL_BYTES: u64 = 1024 * 1024 * 1024;
+
+// Um objeto maior que o teto da rodada nunca caberia, e o `pull` não sairia do lugar.
+const _: () = assert!(MAX_PULL_BYTES >= crate::server::MAX_BLOB_OBJECT_BYTES);
 
 /// O que `Engine::pull` decide de um manifest de `from` (os bytes já são um envelope de manifest
 /// com o hash certo).
@@ -105,14 +110,21 @@ pub(crate) async fn replicate_filtered<A: BlobStore, B: BlobStore>(
 }
 
 /// Como `replicate_filtered`, com o teto de bytes copiados na rodada explícito (os testes usam
-/// um teto pequeno).
+/// um teto pequeno). Os bytes contados são os dos objetos gravados no destino (blobs e
+/// manifests); o que o destino já tinha, o que foi pulado e o que o `classify` recusou não
+/// contam. O objeto que não cabe no que sobrou do teto não é gravado e **encerra** a rodada
+/// (um objeto menor, mais adiante na lista, não é copiado no lugar dele): se foi um blob,
+/// nenhum manifest é gravado, pelo mesmo caminho de um blob pulado; se foi um manifest, os que
+/// faltam ficam para a próxima rodada. O objeto que não coube já foi lido da origem: a próxima
+/// rodada o lê de novo.
 pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
     from: &A,
     to: &B,
     known: impl Fn(&ObjectId) -> bool,
     classify: impl Fn(&[u8]) -> Verdict,
-    _max_bytes: u64,
+    max_bytes: u64,
 ) -> Result<ReplicateReport, StoreError> {
+    let mut copied_bytes: u64 = 0;
     let mut report = ReplicateReport::default();
     // Os manifests são listados ANTES de copiar os blobs: um manifest que a origem publicar
     // durante a rodada fica para a próxima, em vez de chegar sem os blobs que a lista de
@@ -123,9 +135,11 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
         (ObjectKind::Blob, from.list(ObjectKind::Blob).await?),
         (ObjectKind::Manifest, manifests),
     ] {
+        // blob pulado, ou rodada encerrada pelo teto de bytes antes de todos os blobs
         let blob_gap = !(report.corrupt.is_empty()
             && report.missing.is_empty()
-            && report.unreadable.is_empty());
+            && report.unreadable.is_empty())
+            || report.byte_limit_reached;
         let have: HashSet<ObjectId> = to.list(kind).await?.into_iter().collect();
         if kind == ObjectKind::Manifest && blob_gap {
             report.manifests_withheld = true;
@@ -167,7 +181,18 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
                             }
                         }
                     }
+                    let len = bytes.len() as u64;
+                    if copied_bytes.saturating_add(len) > max_bytes {
+                        report.byte_limit_reached = true;
+                        // um blob que não coube vira `blob_gap` na volta dos manifests; um
+                        // manifest que não coube deixa os seguintes para a próxima rodada
+                        if kind == ObjectKind::Manifest {
+                            report.manifests_withheld = true;
+                        }
+                        break;
+                    }
                     to.put(&id, &bytes).await?;
+                    copied_bytes += len;
                     report.copied += 1;
                 }
                 // listado e não entregue: um blob assim pode ser citado por algum manifest

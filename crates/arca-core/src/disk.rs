@@ -3,9 +3,10 @@
 //! e arquivos `0o600`.
 
 use crate::object::{ObjectId, ObjectKind};
+use crate::server::{MAX_BLOB_OBJECT_BYTES, MAX_MANIFEST_OBJECT_BYTES};
 use crate::store::{BlobStore, Capabilities, StoreError};
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Cópia local dos objetos, sempre presente (ADR 0007).
@@ -50,10 +51,14 @@ impl BlobStore for DiskStore {
         blocking(move || write_atomic(&path, &bytes)).await
     }
 
+    /// Acima do teto do tipo (`MAX_BLOB_OBJECT_BYTES`, `MAX_MANIFEST_OBJECT_BYTES`, os mesmos do
+    /// hub e do S3) devolve `Unavailable(InvalidData)`, nunca `None`: o objeto existe, só não é
+    /// lido inteiro para a memória.
     async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
         let path = self.path_of(id);
+        let cap = max_object_bytes(id.kind);
         blocking(move || match fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => match fs::read(&path) {
+            Ok(meta) if meta.is_file() => match read_capped(&path, meta.len(), cap) {
                 Ok(bytes) => Ok(Some(bytes)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e),
@@ -112,6 +117,30 @@ impl BlobStore for DiskStore {
             consistent_list: true,
         }
     }
+}
+
+fn max_object_bytes(kind: ObjectKind) -> u64 {
+    match kind {
+        ObjectKind::Blob => MAX_BLOB_OBJECT_BYTES,
+        ObjectKind::Manifest => MAX_MANIFEST_OBJECT_BYTES,
+    }
+}
+
+/// Lê o arquivo inteiro, mas no máximo `cap` bytes: acima disso é `InvalidData`. O tamanho já
+/// visto (`len`) recusa sem abrir; a leitura para em `cap + 1`, então um arquivo que cresce
+/// depois da conferência também é recusado, sem ler o resto.
+fn read_capped(path: &Path, len: u64, cap: u64) -> io::Result<Vec<u8>> {
+    if len > cap {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let file = fs::File::open(path)?;
+    // `len <= cap`, que cabe na memória: reserva o tamanho certo e evita crescer por dobra
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
 }
 
 /// Só o tipo do erro de E/S: a mensagem do sistema traz o caminho.
@@ -186,7 +215,6 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::{MAX_BLOB_OBJECT_BYTES, MAX_MANIFEST_OBJECT_BYTES};
     use crate::testutil::TempDir;
     use std::io::ErrorKind;
 
