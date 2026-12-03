@@ -186,6 +186,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::{MAX_BLOB_OBJECT_BYTES, MAX_MANIFEST_OBJECT_BYTES};
     use crate::testutil::TempDir;
     use std::io::ErrorKind;
 
@@ -377,6 +378,62 @@ mod tests {
         std::fs::create_dir(s.root().join(id.to_string())).unwrap();
         assert_eq!(s.has(&id).await, Ok(false));
         assert_eq!(s.get(&id).await, Ok(None));
+    }
+
+    /// Cria o arquivo do objeto com `len` bytes sem gravá-los (esparso): só o tamanho importa.
+    fn sparse_object(s: &DiskStore, id: &ObjectId, len: u64) {
+        let file = std::fs::File::create(s.root().join(id.to_string())).unwrap();
+        file.set_len(len).unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_refuses_a_file_over_the_cap_of_its_kind_as_an_error_and_reads_one_at_the_cap() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let refused = Err(StoreError::Unavailable(ErrorKind::InvalidData));
+        // (tipo, tamanho do arquivo, esperado). O blob de `MAX_MANIFEST_OBJECT_BYTES + 1` fica
+        // entre os dois tetos: só passa se cada tipo tem o seu, e o manifest do mesmo tamanho não.
+        let cases = [
+            (
+                ObjectKind::Manifest,
+                MAX_MANIFEST_OBJECT_BYTES,
+                Ok(Some(MAX_MANIFEST_OBJECT_BYTES)),
+            ),
+            (
+                ObjectKind::Manifest,
+                MAX_MANIFEST_OBJECT_BYTES + 1,
+                refused.clone(),
+            ),
+            (
+                ObjectKind::Blob,
+                MAX_MANIFEST_OBJECT_BYTES + 1,
+                Ok(Some(MAX_MANIFEST_OBJECT_BYTES + 1)),
+            ),
+            (
+                ObjectKind::Blob,
+                MAX_BLOB_OBJECT_BYTES,
+                Ok(Some(MAX_BLOB_OBJECT_BYTES)),
+            ),
+            (ObjectKind::Blob, MAX_BLOB_OBJECT_BYTES + 1, refused),
+        ];
+        let mut wrong = Vec::new();
+        for (kind, size, expected) in cases {
+            // um id por caso: o arquivo de um não é herdado pelo seguinte
+            let id = ObjectId::of(kind, format!("{kind:?} {size}").as_bytes());
+            sparse_object(&s, &id, size);
+            // o objeto existe: a recusa não pode ser confundida com ausência
+            if s.has(&id).await != Ok(true) {
+                wrong.push(format!("{kind:?} {size}: o arquivo não existe para `has`"));
+            }
+            // só o tamanho é comparado: o `Debug` de 256 MiB de zeros não cabe numa falha
+            let got = s.get(&id).await.map(|o| o.map(|bytes| bytes.len() as u64));
+            if got != expected {
+                wrong.push(format!(
+                    "{kind:?} {size}: veio {got:?}, esperado {expected:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     // ---------- delete ----------

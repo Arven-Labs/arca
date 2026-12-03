@@ -38,6 +38,12 @@ pub struct ReplicateReport {
     /// entregue; sem a chave não dá para saber qual manifest o cita). **`Ok` com isto ligado
     /// não é sucesso**: a rodada ficou incompleta e o consumidor não deve marcar "replicado".
     pub manifests_withheld: bool,
+    /// `true` se a rodada parou de copiar porque o próximo objeto passaria do teto de bytes da
+    /// rodada (`MAX_PULL_BYTES` no `Engine::pull`): o que faltou fica para a próxima rodada, que
+    /// continua de onde esta parou, e `manifests_withheld` também fica ligado (nenhum manifest é
+    /// gravado sem os blobs que ele cita). **`Ok` com isto ligado não é sucesso**, como em
+    /// `manifests_withheld`.
+    pub byte_limit_reached: bool,
     /// Manifests de **outra época** (maior ou menor) que o dispositivo não abre, classificados
     /// pelo cabeçalho em claro nesta rodada: **nunca gravados** (ADR 0018, item 2) e, mesmo com
     /// blobs retidos, ainda classificados. O cabeçalho não é autenticado: é dica, não fato.
@@ -65,8 +71,13 @@ pub(crate) async fn replicate<A: BlobStore, B: BlobStore>(
     from: &A,
     to: &B,
 ) -> Result<ReplicateReport, StoreError> {
-    replicate_filtered(from, to, |_| false, |_| Verdict::Accept).await
+    // o push não tem teto de bytes por rodada: a origem é o disco local, já limitado por objeto
+    replicate_budgeted(from, to, |_| false, |_| Verdict::Accept, u64::MAX).await
 }
+
+/// Teto de bytes de objetos que `Engine::pull` copia numa rodada (1 GiB). **Valor de palpite,
+/// não medido**: não vem de medição de Vault real.
+pub(crate) const MAX_PULL_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// O que `Engine::pull` decide de um manifest de `from` (os bytes já são um envelope de manifest
 /// com o hash certo).
@@ -89,6 +100,18 @@ pub(crate) async fn replicate_filtered<A: BlobStore, B: BlobStore>(
     to: &B,
     known: impl Fn(&ObjectId) -> bool,
     classify: impl Fn(&[u8]) -> Verdict,
+) -> Result<ReplicateReport, StoreError> {
+    replicate_budgeted(from, to, known, classify, MAX_PULL_BYTES).await
+}
+
+/// Como `replicate_filtered`, com o teto de bytes copiados na rodada explícito (os testes usam
+/// um teto pequeno).
+pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
+    from: &A,
+    to: &B,
+    known: impl Fn(&ObjectId) -> bool,
+    classify: impl Fn(&[u8]) -> Verdict,
+    _max_bytes: u64,
 ) -> Result<ReplicateReport, StoreError> {
     let mut report = ReplicateReport::default();
     // Os manifests são listados ANTES de copiar os blobs: um manifest que a origem publicar
@@ -217,6 +240,7 @@ mod tests {
     use crate::disk::DiskStore;
     use crate::engine::{Engine, EngineError, MergeOutcome, Roots, Snapshot};
     use crate::envelope::{Alg, Header, NONCE_LEN};
+    use crate::server::MAX_BLOB_OBJECT_BYTES;
     use crate::store::Capabilities;
     use crate::testutil::TempDir;
     use crate::FORMAT_VERSION;
@@ -356,6 +380,7 @@ mod tests {
                 malformed: vec![],
                 forged: vec![],
                 manifests_withheld: false,
+                byte_limit_reached: false,
                 foreign_epochs: vec![]
             }
         );
@@ -374,6 +399,7 @@ mod tests {
                 malformed: vec![],
                 forged: vec![],
                 manifests_withheld: false,
+                byte_limit_reached: false,
                 foreign_epochs: vec![]
             }
         );
@@ -715,6 +741,161 @@ mod tests {
         assert_eq!(report.corrupt, vec![bad.0]);
         assert_eq!(*gets.lock().unwrap(), 2); // um por objeto distinto
         assert_eq!(to.puts.lock().unwrap().len(), 1);
+    }
+
+    // ---------- teto de bytes por rodada ----------
+
+    /// Bytes do objeto como são gravados: é o que o teto de bytes da rodada conta.
+    fn len_of(object: &(ObjectId, Vec<u8>)) -> u64 {
+        object.1.len() as u64
+    }
+
+    async fn budgeted(from: &Backend, to: &Backend, max_bytes: u64) -> ReplicateReport {
+        replicate_budgeted(from, to, |_| false, |_| Verdict::Accept, max_bytes)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_byte_limit_stops_at_the_first_blob_that_does_not_fit_and_withholds_every_manifest()
+    {
+        let tmp = TempDir::new();
+        // três blobs do mesmo tamanho (`s`) e um manifest menor (`m`): os tamanhos diferem de
+        // propósito, para um teto que confunde um com o outro não passar por coincidência
+        let blobs: Vec<_> = (0..3u8)
+            .map(|i| object(ObjectKind::Blob, &[i; 100]))
+            .collect();
+        let manifest = object(ObjectKind::Manifest, b"m");
+        let (s, m) = (len_of(&blobs[0]), len_of(&manifest));
+        assert!(blobs.iter().all(|b| len_of(b) == s) && m < s);
+
+        // (teto, copiados, `byte_limit_reached`, `manifests_withheld`, blobs e manifests no destino)
+        let cases = [
+            (3 * s + m, (4, false, false, 3, 1)), // cabe tudo, no byte exato
+            (3 * s + m - 1, (3, true, true, 3, 0)), // falta 1 byte para o manifest
+            (3 * s, (3, true, true, 3, 0)),       // os blobs cabem; o manifest não
+            (3 * s - 1, (2, true, true, 2, 0)),   // falta 1 byte para o 3º blob
+            (2 * s, (2, true, true, 2, 0)),
+            (s - 1, (0, true, true, 0, 0)), // nem o 1º blob cabe
+            (0, (0, true, true, 0, 0)),
+        ];
+        let mut wrong = Vec::new();
+        for (n, (limit, expected)) in cases.into_iter().enumerate() {
+            let from = disk(&tmp, &format!("origem-{n}"));
+            let to = disk(&tmp, &format!("destino-{n}"));
+            put_all(&from, &blobs).await;
+            from.put(&manifest.0, &manifest.1).await.unwrap();
+
+            let report = budgeted(&from, &to, limit).await;
+            let got = (
+                report.copied,
+                report.byte_limit_reached,
+                report.manifests_withheld,
+                count(&to, ObjectKind::Blob).await,
+                count(&to, ObjectKind::Manifest).await,
+            );
+            if got != expected {
+                wrong.push(format!("teto {limit}: veio {got:?}, esperado {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_second_round_continues_where_the_byte_limit_stopped_and_a_third_copies_nothing() {
+        let tmp = TempDir::new();
+        let (from, to) = (disk(&tmp, "origem"), disk(&tmp, "destino"));
+        let blobs: Vec<_> = (0..4u8)
+            .map(|i| object(ObjectKind::Blob, &[i; 100]))
+            .collect();
+        let manifest = object(ObjectKind::Manifest, b"m");
+        put_all(&from, &blobs).await;
+        from.put(&manifest.0, &manifest.1).await.unwrap();
+        let s = len_of(&blobs[0]);
+
+        // 2,5 blobs: o teto não é múltiplo do tamanho de um blob
+        let first = budgeted(&from, &to, 2 * s + s / 2).await;
+        assert_eq!(
+            (
+                first.copied,
+                first.byte_limit_reached,
+                first.manifests_withheld
+            ),
+            (2, true, true)
+        );
+        assert_eq!(count(&to, ObjectKind::Blob).await, 2);
+        assert_eq!(to.has(&manifest.0).await, Ok(false));
+
+        let second = budgeted(&from, &to, u64::MAX).await;
+        assert_eq!(
+            (
+                second.copied,
+                second.already,
+                second.byte_limit_reached,
+                second.manifests_withheld
+            ),
+            (3, 2, false, false)
+        );
+        for (id, _) in blobs.iter().chain([&manifest]) {
+            assert_eq!(to.has(id).await, Ok(true), "{id}");
+        }
+
+        let third = budgeted(&from, &to, u64::MAX).await;
+        assert_eq!(
+            (third.copied, third.already, third.byte_limit_reached),
+            (0, 5, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn what_the_destination_already_has_does_not_use_the_byte_limit() {
+        let tmp = TempDir::new();
+        let (from, to) = (disk(&tmp, "origem"), disk(&tmp, "destino"));
+        let blobs: Vec<_> = (0..4u8)
+            .map(|i| object(ObjectKind::Blob, &[i; 100]))
+            .collect();
+        let manifest = object(ObjectKind::Manifest, b"m");
+        put_all(&from, &blobs).await;
+        from.put(&manifest.0, &manifest.1).await.unwrap();
+        put_all(&to, &blobs[..2]).await;
+        let s = len_of(&blobs[0]);
+
+        // o teto é exatamente o que falta copiar: 2 blobs e o manifest
+        let report = budgeted(&from, &to, 2 * s + len_of(&manifest)).await;
+        assert_eq!(
+            (
+                report.copied,
+                report.already,
+                report.byte_limit_reached,
+                report.manifests_withheld
+            ),
+            (3, 2, false, false)
+        );
+        assert_eq!(to.has(&manifest.0).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn a_blob_over_the_disk_cap_is_unreadable_not_corrupt_and_withholds_the_manifests() {
+        let tmp = TempDir::new();
+        let from = disk(&tmp, "origem");
+        let good = object(ObjectKind::Blob, b"bom");
+        let manifest = object(ObjectKind::Manifest, b"m");
+        put_all(&from, &[good.clone(), manifest.clone()]).await;
+        // o arquivo existe e é um byte maior que o teto do blob; o conteúdo (zeros, esparso)
+        // não importa: o disco não pode nem lê-lo
+        let huge = ObjectId::of(ObjectKind::Blob, b"gigante");
+        let file = fs::File::create(tmp.path().join("origem").join(huge.to_string())).unwrap();
+        file.set_len(MAX_BLOB_OBJECT_BYTES + 1).unwrap();
+        assert_eq!(from.has(&huge).await, Ok(true));
+        let to = disk(&tmp, "destino");
+
+        let report = replicate(&from, &to).await.unwrap();
+        assert_eq!(report.unreadable, vec![huge]);
+        assert!(report.corrupt.is_empty() && report.missing.is_empty());
+        assert!(report.manifests_withheld);
+        assert_eq!(report.copied, 1);
+        assert_eq!(to.has(&good.0).await, Ok(true));
+        assert_eq!(to.has(&manifest.0).await, Ok(false));
     }
 
     // ---------- replica_status ----------
