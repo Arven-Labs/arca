@@ -12,9 +12,21 @@
 //! único teste: o diretório atual é do processo, e testes em paralelo o trocariam no meio do
 //! cenário. Cada caso afirma a **premissa** (o arquivo da ponta existe, com 1 byte, lido pelo
 //! caminho relativo) antes de aceitar o resultado do `snapshot`.
+//!
+//! Resultado medido no CI (Linux, raiz da classe com 35 bytes): o aborto **existe**. Com o caminho
+//! absoluto da pasta mais funda em 4095 bytes o `snapshot` funciona; com 4096 ou mais ele devolve
+//! `EngineError::Io(InvalidFilename)` (é o `ErrorKind` que o Rust dá ao `ENAMETOOLONG`; o erro do
+//! `Engine` guarda só o `kind`, então o número do errno não aparece aqui). O que decide é o
+//! comprimento do caminho **absoluto**, que soma o prefixo da pasta do usuário ao caminho
+//! relativo que o manifest valida (até 4096): o mesmo caminho relativo passa numa raiz curta e
+//! aborta numa raiz longa. O teste fixa esse comportamento; ele não o aprova.
+//!
+//! Só Linux: o limite do caminho é outro no macOS e no Windows.
+#![cfg(target_os = "linux")]
 
 use arca_core::disk::DiskStore;
 use arca_core::engine::{Engine, EngineError, Roots, Snapshot};
+use arca_core::manifest::validate_path;
 use arca_core::{EpochKeys, VaultKey};
 use std::fs;
 use std::io;
@@ -159,22 +171,45 @@ struct Row {
     deepest_dir_len: usize,
     /// O arquivo da ponta existe, é arquivo e tem 1 byte, lido pelo caminho relativo.
     leaf_found: bool,
+    /// O manifest aceitaria o caminho relativo (`validate_path`, o mesmo que o scan usa).
+    manifest_accepts_path: bool,
     outcome: Outcome,
 }
 
 impl Row {
     fn describe(&self) -> String {
         format!(
-            "{:<14} rel_len={} root_len={} deepest_dir_len={} leaf_found={} -> {:?}",
+            "{:<12} rel_len={} root_len={} deepest_dir_len={} leaf_found={} manifest_accepts={} \
+             -> {:?}",
             self.name,
             self.rel_len,
             self.root_len,
             self.deepest_dir_len,
             self.leaf_found,
+            self.manifest_accepts_path,
             self.outcome
         )
     }
+
+    /// O que o `snapshot` deve devolver: funciona enquanto a pasta mais funda cabe em 4095 bytes
+    /// de caminho absoluto, e aborta com `InvalidFilename` a partir de 4096.
+    fn expected(&self) -> Outcome {
+        if self.deepest_dir_len <= MAX_ABSOLUTE_DIR_BYTES {
+            Outcome::Created {
+                files: 1,
+                leaf_in_manifest: true,
+                new_blobs: 1,
+                skipped: 0,
+            }
+        } else {
+            Outcome::Failed(EngineError::Io(io::ErrorKind::InvalidFilename))
+        }
+    }
 }
+
+/// Maior caminho absoluto de pasta que o scan consegue abrir, medido no CI: 4095 passou e 4096
+/// falhou (`dir_at_4095` e `dir_at_4096`).
+const MAX_ABSOLUTE_DIR_BYTES: usize = 4095;
 
 struct Case {
     name: &'static str,
@@ -219,6 +254,7 @@ async fn run(case: &Case) -> Row {
         root_len,
         deepest_dir_len: root_len + 1 + dirs_len,
         leaf_found,
+        manifest_accepts_path: validate_path(&rel).is_ok(),
         outcome,
     }
 }
@@ -257,5 +293,39 @@ async fn a_deep_folder_is_snapshotted_or_aborts_as_measured() {
     }
 
     let table: Vec<String> = rows.iter().map(Row::describe).collect();
-    panic!("MEDICAO, nao mesclar:\n{table:#?}");
+
+    // premissa: a árvore montou, o arquivo da ponta existe e o manifest aceitaria o caminho
+    let not_premise: Vec<String> = rows
+        .iter()
+        .filter(|r| !r.leaf_found || !r.manifest_accepts_path || r.rel_len > 4096)
+        .map(Row::describe)
+        .collect();
+    assert!(
+        not_premise.is_empty(),
+        "a premissa não vale (árvore não montou ou o manifest recusa o caminho): {not_premise:#?}"
+    );
+
+    // os casos de borda têm mesmo a pasta mais funda no comprimento que o nome diz, e os
+    // dois lados do limite estão representados
+    let pins = [("dir_at_4095", 4095), ("dir_at_4096", 4096)];
+    let misplaced: Vec<String> = pins
+        .iter()
+        .filter(|(name, len)| {
+            !rows
+                .iter()
+                .any(|r| r.name == *name && r.deepest_dir_len == *len)
+        })
+        .map(|(name, len)| format!("{name} não ficou com a pasta mais funda em {len}"))
+        .collect();
+    assert!(misplaced.is_empty(), "{misplaced:#?}\n{table:#?}");
+
+    let wrong: Vec<String> = rows
+        .iter()
+        .filter(|r| r.outcome != r.expected())
+        .map(|r| format!("{} (esperado {:?})", r.describe(), r.expected()))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "resultado diferente do medido: {wrong:#?}"
+    );
 }
