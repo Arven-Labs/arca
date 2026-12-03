@@ -775,7 +775,11 @@ mod tests {
         object.1.len() as u64
     }
 
-    async fn budgeted(from: &Backend, to: &Backend, max_bytes: u64) -> ReplicateReport {
+    async fn budgeted<A: BlobStore, B: BlobStore>(
+        from: &A,
+        to: &B,
+        max_bytes: u64,
+    ) -> ReplicateReport {
         replicate_budgeted(from, to, |_| false, |_| Verdict::Accept, max_bytes)
             .await
             .unwrap()
@@ -872,31 +876,61 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn what_the_destination_already_has_does_not_use_the_byte_limit() {
-        let tmp = TempDir::new();
-        let (from, to) = (disk(&tmp, "origem"), disk(&tmp, "destino"));
-        let blobs: Vec<_> = (0..4u8)
-            .map(|i| object(ObjectKind::Blob, &[i; 100]))
-            .collect();
-        let manifest = object(ObjectKind::Manifest, b"m");
-        put_all(&from, &blobs).await;
-        from.put(&manifest.0, &manifest.1).await.unwrap();
-        put_all(&to, &blobs[..2]).await;
-        let s = len_of(&blobs[0]);
+    /// Origem cuja `list` devolve uma ordem fixa: a do disco (`read_dir`) não é especificada.
+    struct Ordered {
+        inner: Backend,
+        order: Vec<ObjectId>,
+    }
 
-        // o teto é exatamente o que falta copiar: 2 blobs e o manifest
-        let report = budgeted(&from, &to, 2 * s + len_of(&manifest)).await;
-        assert_eq!(
-            (
-                report.copied,
-                report.already,
-                report.byte_limit_reached,
-                report.manifests_withheld
-            ),
-            (3, 2, false, false)
-        );
-        assert_eq!(to.has(&manifest.0).await, Ok(true));
+    impl BlobStore for Ordered {
+        async fn put(&self, id: &ObjectId, bytes: &[u8]) -> Result<(), StoreError> {
+            self.inner.put(id, bytes).await
+        }
+        async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
+            self.inner.get(id).await
+        }
+        async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
+            self.inner.has(id).await
+        }
+        async fn list(&self, kind: ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
+            Ok(self
+                .order
+                .iter()
+                .copied()
+                .filter(|id| id.kind == kind)
+                .collect())
+        }
+        async fn delete(&self, id: &ObjectId) -> Result<(), StoreError> {
+            self.inner.delete(id).await
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_smaller_blob_listed_after_one_that_does_not_fit_is_not_copied_in_its_place() {
+        let tmp = TempDir::new();
+        let inner = disk(&tmp, "origem");
+        let big = object(ObjectKind::Blob, &[1u8; 200]);
+        let small = object(ObjectKind::Blob, &[2u8; 10]);
+        put_all(&inner, &[big.clone(), small.clone()]).await;
+        let from = Ordered {
+            inner,
+            order: vec![big.0, small.0], // o grande vem primeiro
+        };
+        // com espaço para os dois, os dois são copiados: o efeito existe
+        let roomy = disk(&tmp, "destino-folgado");
+        assert_eq!(budgeted(&from, &roomy, u64::MAX).await.copied, 2);
+
+        // o teto cabe o pequeno e não cabe o grande
+        let limit = len_of(&small) + 1;
+        assert!(limit < len_of(&big));
+        let to = disk(&tmp, "destino");
+        let report = budgeted(&from, &to, limit).await;
+        assert_eq!((report.copied, report.byte_limit_reached), (0, true));
+        assert_eq!(to.has(&small.0).await, Ok(false));
+        assert_eq!(to.has(&big.0).await, Ok(false));
     }
 
     #[tokio::test]
@@ -1463,6 +1497,169 @@ mod tests {
         assert_eq!(b.local.has(&base).await, Ok(false));
         assert_eq!(b.local.has(&newer.0).await, Ok(false));
         assert_eq!(b.engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+    }
+
+    // ---------- teto de bytes por rodada, pelo `Engine::pull` ----------
+
+    /// O tamanho do objeto, como está no armazenamento.
+    async fn stored_len(store: &Backend, id: &ObjectId) -> u64 {
+        store.get(id).await.unwrap().unwrap().len() as u64
+    }
+
+    #[tokio::test]
+    async fn pull_stops_at_the_engines_byte_limit_keeps_the_manifests_and_a_round_with_room_finishes(
+    ) {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, mut b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let base = publish_base(&a, &remote).await;
+        assert_eq!(b.engine.pull_max_bytes, MAX_PULL_BYTES);
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        let blob_len = stored_len(&remote, &blob).await;
+
+        b.engine = b.engine.with_pull_limit(blob_len - 1); // nem o único blob cabe
+        let first = b.engine.pull(&remote).await.unwrap();
+        assert_eq!(
+            (
+                first.copied,
+                first.byte_limit_reached,
+                first.manifests_withheld
+            ),
+            (0, true, true)
+        );
+        assert_eq!(b.local.has(&blob).await, Ok(false));
+        assert_eq!(b.local.has(&base).await, Ok(false));
+
+        b.engine = b.engine.with_pull_limit(MAX_PULL_BYTES);
+        let second = b.engine.pull(&remote).await.unwrap();
+        assert_eq!(
+            (
+                second.copied,
+                second.byte_limit_reached,
+                second.manifests_withheld
+            ),
+            (2, false, false)
+        );
+        assert_eq!(b.local.has(&base).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn a_byte_limit_on_the_blobs_does_not_hide_a_newer_epoch() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, mut b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        // dois blobs do mesmo tamanho: o teto cabe um e não cabe o outro
+        write(&a.vault, "x.md", b"1");
+        write(&a.vault, "y.md", b"2");
+        let base = a.snapshot(1).await;
+        replicate(&a.local, &remote).await.unwrap();
+        let newer = header_of_epoch(2, b"rotacao");
+        remote.put(&newer.0, &newer.1).await.unwrap();
+        let blobs = remote.list(ObjectKind::Blob).await.unwrap();
+        assert_eq!(blobs.len(), 2);
+        let blob_len = stored_len(&remote, &blobs[0]).await;
+        assert_eq!(stored_len(&remote, &blobs[1]).await, blob_len);
+        let from = Ordered {
+            inner: remote.clone(),
+            order: vec![blobs[0], blobs[1], newer.0, base],
+        };
+
+        b.engine = b.engine.with_pull_limit(blob_len);
+        let report = b.engine.pull(&from).await.unwrap();
+        assert_eq!(
+            (
+                report.copied,
+                report.byte_limit_reached,
+                report.manifests_withheld
+            ),
+            (1, true, true)
+        );
+        // o orçamento da escrita acabou, e a época nova aparece mesmo assim
+        assert_eq!(report.foreign_epochs, vec![at(2, &newer)]);
+        assert_eq!(b.local.has(&newer.0).await, Ok(false));
+        assert_eq!(b.local.has(&base).await, Ok(false));
+        assert_eq!(b.engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+    }
+
+    #[tokio::test]
+    async fn a_manifest_over_the_byte_limit_delays_a_newer_epoch_listed_after_it_by_one_round() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, mut b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let base = publish_base(&a, &remote).await;
+        let newer = header_of_epoch(2, b"rotacao");
+        remote.put(&newer.0, &newer.1).await.unwrap();
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        let room = stored_len(&remote, &blob).await + stored_len(&remote, &base).await;
+        let from = Ordered {
+            inner: remote.clone(),
+            order: vec![blob, base, newer.0], // a época nova vem depois do manifest que estoura
+        };
+
+        b.engine = b.engine.with_pull_limit(room - 1); // o blob cabe; o manifest, por 1 byte, não
+        let first = b.engine.pull(&from).await.unwrap();
+        assert_eq!(
+            (
+                first.copied,
+                first.byte_limit_reached,
+                first.manifests_withheld
+            ),
+            (1, true, true)
+        );
+        assert_eq!(b.local.has(&blob).await, Ok(true));
+        assert_eq!(b.local.has(&base).await, Ok(false));
+        // o limite conhecido: a rodada parou antes de ler a época nova, que só aparece na seguinte
+        assert!(first.foreign_epochs.is_empty());
+
+        b.engine = b.engine.with_pull_limit(MAX_PULL_BYTES);
+        let second = b.engine.pull(&from).await.unwrap();
+        assert_eq!(
+            (
+                second.copied,
+                second.already,
+                second.byte_limit_reached,
+                second.manifests_withheld
+            ),
+            (1, 1, false, false)
+        );
+        assert_eq!(second.foreign_epochs, vec![at(2, &newer)]);
+        assert_eq!(b.local.has(&base).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn the_classification_reads_stop_at_the_byte_limit_and_the_next_round_continues() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, mut b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let base = publish_base(&a, &remote).await;
+        // o blob corrompido retém os manifests: nada é gravado, só classificado
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        corrupt_on_disk(&tmp, "remoto", &blob);
+        let (n2, n3) = (
+            header_of_epoch(2, b"rotacao-a"),
+            header_of_epoch(3, b"rotacao-b"),
+        );
+        put_all(&remote, &[n2.clone(), n3.clone()]).await;
+        let from = Ordered {
+            inner: remote.clone(),
+            order: vec![blob, n2.0, n3.0, base],
+        };
+
+        // cabe a leitura de um manifest de época nova (têm o mesmo tamanho), não a de dois
+        b.engine = b.engine.with_pull_limit(len_of(&n2));
+        assert_eq!(len_of(&n2), len_of(&n3));
+        let first = b.engine.pull(&from).await.unwrap();
+        assert_eq!(first.corrupt, vec![blob]);
+        assert!(first.manifests_withheld && first.byte_limit_reached);
+        assert_eq!(first.foreign_epochs, vec![at(2, &n2)]);
+
+        let second = b.engine.pull(&from).await.unwrap();
+        assert!(second.byte_limit_reached);
+        assert_eq!(second.foreign_epochs, vec![at(3, &n3)]);
+        assert_eq!(
+            b.engine.foreign_epochs().await,
+            Ok(vec![at(2, &n2), at(3, &n3)])
+        );
     }
 
     #[tokio::test]

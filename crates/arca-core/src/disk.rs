@@ -464,6 +464,56 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn get_does_not_follow_a_symlink_in_the_place_of_the_object() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let (id, bytes) = obj(ObjectKind::Blob, b"conteudo do alvo");
+        // o alvo é um arquivo de verdade fora do armazenamento; o link toma o lugar do objeto
+        let target = tmp.path().join("alvo");
+        std::fs::write(&target, &bytes).unwrap();
+        let link = s.root().join(id.to_string());
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // por esse caminho o conteúdo existe e é legível: só o `get` o recusa seguir
+        assert_eq!(std::fs::read(&link).unwrap(), bytes);
+
+        assert_eq!(s.get(&id).await, Ok(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn get_of_a_fifo_in_the_place_of_the_object_is_none_and_never_blocks() {
+        use rustix::fs::{mknodat, FileType, Mode, CWD};
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let id = ObjectId::of(ObjectKind::Blob, b"fifo");
+        let path = s.root().join(id.to_string());
+        mknodat(
+            CWD,
+            path.clone(),
+            FileType::Fifo,
+            Mode::RUSR | Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        assert!(!std::fs::metadata(&path).unwrap().is_file());
+
+        // o `get` roda em outra thread, com prazo: um `open` sem `O_NONBLOCK` num FIFO sem
+        // escritor ficaria preso para sempre e travaria o CI
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let _ = tx.send(runtime.block_on(s.get(&id)));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("o get ficou preso no FIFO");
+        assert_eq!(got, Ok(None));
+    }
+
     // ---------- delete ----------
 
     #[tokio::test]

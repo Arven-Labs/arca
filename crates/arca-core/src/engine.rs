@@ -24,7 +24,7 @@ use crate::manifest::{
 };
 use crate::merge::{common_ancestor, merge_files, reachable, Conflict, Side};
 use crate::object::{ObjectId, ObjectKind};
-use crate::replicate::{replicate, replicate_filtered, ReplicateReport, Verdict};
+use crate::replicate::{replicate, replicate_filtered, ReplicateReport, Verdict, MAX_PULL_BYTES};
 use crate::scan::{scan_class_with, Candidate, ScanFilter, Skipped, MAX_FILE_BYTES};
 use crate::seen::{Seen, MAX_SEEN};
 use crate::state::{descends, satisfied, DeviceState};
@@ -453,6 +453,9 @@ pub struct Engine<S> {
     foreign_memory: Mutex<ForeignAcks>,
     /// Cache negativo do `pull`: manifests de outra época já classificados (só memória, com teto).
     foreign_seen: Mutex<Seen>,
+    /// Teto de bytes de uma rodada de `pull` (`MAX_PULL_BYTES`); só os testes o baixam.
+    #[allow(dead_code)]
+    pub(crate) pull_max_bytes: u64,
 }
 
 impl<S: BlobStore> Engine<S> {
@@ -473,7 +476,15 @@ impl<S: BlobStore> Engine<S> {
             scan_filters: Vec::new(),
             foreign_memory: Mutex::new(ForeignAcks::default()),
             foreign_seen: Mutex::new(Seen::new(MAX_SEEN)),
+            pull_max_bytes: MAX_PULL_BYTES,
         })
+    }
+
+    /// Baixa o teto de bytes de uma rodada de `pull` (os testes não podem alocar 1 GiB).
+    #[cfg(test)]
+    pub(crate) fn with_pull_limit(mut self, max_bytes: u64) -> Engine<S> {
+        self.pull_max_bytes = max_bytes;
+        self
     }
 
     /// Liga a proteção contra rollback: `snapshot`, `merge` e `apply` passam a consultar e a
@@ -1381,6 +1392,7 @@ impl<S: BlobStore> Engine<S> {
             scan_filters: self.scan_filters.clone(),
             foreign_memory: Mutex::new(ForeignAcks::default()),
             foreign_seen: Mutex::new(Seen::new(MAX_SEEN)),
+            pull_max_bytes: self.pull_max_bytes,
         };
         // uma trava só: pedi-la de novo (pelo `snapshot` do `next`) daria `Busy` contra mim mesmo
         let _state_lock = self.lock_state().await?;
@@ -2817,6 +2829,36 @@ mod tests {
             })
         );
         assert_eq!(rig.count(ObjectKind::Manifest).await, 3);
+    }
+
+    #[tokio::test]
+    async fn a_manifest_file_over_the_cap_is_rejected_with_its_id_and_does_not_abort_heads() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        write(&vault, "a.md", b"1");
+        let eng = rig.engine("pc");
+        let (real, ..) = created(eng.snapshot(&vault_only(&vault), 1).await.unwrap());
+        // um arquivo esparso um byte acima do teto de manifest, no lugar de um objeto
+        let huge = ObjectId::of(ObjectKind::Manifest, b"gigante");
+        let file = fs::File::create(rig.store_dir().join(huge.to_string())).unwrap();
+        file.set_len(crate::server::MAX_MANIFEST_OBJECT_BYTES + 1)
+            .unwrap();
+
+        let heads = eng
+            .heads()
+            .await
+            .expect("o arquivo gigante não aborta heads");
+        assert_eq!(
+            heads.tips.iter().map(|tip| tip.id).collect::<Vec<_>>(),
+            [real]
+        );
+        assert_eq!(
+            heads.rejected,
+            [Rejected {
+                id: huge,
+                error: EngineError::Store(StoreError::Unavailable(io::ErrorKind::InvalidData))
+            }]
+        );
     }
 
     #[tokio::test]
