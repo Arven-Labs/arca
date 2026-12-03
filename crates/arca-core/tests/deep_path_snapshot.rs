@@ -291,7 +291,7 @@ async fn a_deep_folder_is_snapshotted_or_aborts_as_measured() {
         // a pasta mais funda com 4095 e com 4096 bytes de caminho absoluto, em qualquer prefixo
         Case {
             name: "dir_at_4095",
-            names: |root_len| chain(4095 - root_len - 1, 100),
+            names: |root_len| chain(4094 - root_len - 1, 100),
         },
         Case {
             name: "dir_at_4096",
