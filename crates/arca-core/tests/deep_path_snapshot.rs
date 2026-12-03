@@ -1,10 +1,14 @@
 //! Investigação do P-45 (3): uma pasta com caminho fundo (o manifest aceita até 4096 bytes de
 //! caminho, `MAX_PATH_BYTES`) faz o `snapshot` abortar com `ENAMETOOLONG`?
 //!
+//! DEFEITO CONHECIDO, P-45 (3) em `project/PENDING.md`. Ao corrigir o scan, `expected()` passa a
+//! devolver sempre `Created`; os `pins` e a premissa continuam valendo. Não use `#[ignore]`.
+//!
 //! A hipótese vinha de leitura de código. A varredura (`scan.rs`) desce com `fs::read_dir(&dir)`
-//! sobre o caminho **absoluto** de cada pasta, e o kernel recusa um caminho de 4096 bytes ou mais
-//! (`PATH_MAX`, contando o NUL). Já a leitura do arquivo (`read_beneath`, em `engine.rs`) desce por
-//! `openat` de um componente por vez e não depende do comprimento total.
+//! sobre o caminho **absoluto** de cada pasta. O limite medido (4095 passa, 4096 falha) COINCIDE
+//! com o `PATH_MAX` do Linux (4096, contando o NUL), mas o código do kernel não foi lido: é
+//! coincidência medida, não fato afirmado. Já a leitura do arquivo (`read_beneath`, em
+//! `engine.rs`) desce por `openat` de um componente por vez a partir da raiz da classe.
 //!
 //! O teste monta, para cada caso, uma árvore de pastas aninhadas com um arquivo na ponta e roda o
 //! `snapshot` do `Engine` de verdade. A árvore é criada com `chdir` e nomes relativos, porque um
@@ -128,8 +132,9 @@ fn leaf_len(vault: &Path, rel: &str) -> Option<u64> {
     }
 }
 
-/// Desfaz `build` de baixo para cima (o `remove_dir_all` do `Drop` não chega no fundo), e volta
-/// o diretório atual para a raiz.
+/// Desfaz `build` de baixo para cima e volta o diretório atual para a raiz. Hipótese, não
+/// medida: o `remove_dir_all` do `Drop` não daria conta da árvore funda. Se esta limpeza falhar,
+/// `run` devolve `vault_empty_after_cleanup = false` e o teste acusa.
 fn remove(vault: &Path, names: &[String]) {
     let _ = std::env::set_current_dir(vault);
     let mut depth = 0;
@@ -173,6 +178,8 @@ struct Row {
     leaf_found: bool,
     /// O manifest aceitaria o caminho relativo (`validate_path`, o mesmo que o scan usa).
     manifest_accepts_path: bool,
+    /// Depois da limpeza a pasta da classe ficou vazia (a limpeza não falhou em silêncio).
+    vault_empty_after_cleanup: bool,
     outcome: Outcome,
 }
 
@@ -180,13 +187,14 @@ impl Row {
     fn describe(&self) -> String {
         format!(
             "{:<12} rel_len={} root_len={} deepest_dir_len={} leaf_found={} manifest_accepts={} \
-             -> {:?}",
+             vault_empty_after_cleanup={} -> {:?}",
             self.name,
             self.rel_len,
             self.root_len,
             self.deepest_dir_len,
             self.leaf_found,
             self.manifest_accepts_path,
+            self.vault_empty_after_cleanup,
             self.outcome
         )
     }
@@ -247,6 +255,8 @@ async fn run(case: &Case) -> Row {
         Outcome::NotBuildable(format!("{:?}", built.err().map(|e| e.kind())))
     };
     remove(&lab.vault, &names);
+    let vault_empty_after_cleanup =
+        fs::read_dir(&lab.vault).is_ok_and(|mut entries| entries.next().is_none());
 
     Row {
         name: case.name,
@@ -255,6 +265,7 @@ async fn run(case: &Case) -> Row {
         deepest_dir_len: root_len + 1 + dirs_len,
         leaf_found,
         manifest_accepts_path: validate_path(&rel).is_ok(),
+        vault_empty_after_cleanup,
         outcome,
     }
 }
@@ -326,6 +337,18 @@ async fn a_deep_folder_is_snapshotted_or_aborts_as_measured() {
         .collect();
     assert!(
         wrong.is_empty(),
-        "resultado diferente do medido: {wrong:#?}"
+        "DEFEITO CONHECIDO, P-45 (3) em project/PENDING.md. Ao corrigir o scan, `expected()` \
+         passa a devolver sempre `Created`; os `pins` e a premissa continuam valendo. Não use \
+         #[ignore]. Resultado diferente do medido: {wrong:#?}"
+    );
+
+    let not_cleaned: Vec<String> = rows
+        .iter()
+        .filter(|r| !r.vault_empty_after_cleanup)
+        .map(Row::describe)
+        .collect();
+    assert!(
+        not_cleaned.is_empty(),
+        "a limpeza da árvore funda falhou (sobrou algo em `temp_dir()`): {not_cleaned:#?}"
     );
 }
