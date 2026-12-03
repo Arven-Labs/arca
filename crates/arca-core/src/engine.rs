@@ -24,7 +24,7 @@ use crate::manifest::{
 };
 use crate::merge::{common_ancestor, merge_files, reachable, Conflict, Side};
 use crate::object::{ObjectId, ObjectKind};
-use crate::replicate::{replicate, replicate_filtered, ReplicateReport, Verdict, MAX_PULL_BYTES};
+use crate::replicate::{replicate, replicate_budgeted, ReplicateReport, Verdict, MAX_PULL_BYTES};
 use crate::scan::{scan_class_with, Candidate, ScanFilter, Skipped, MAX_FILE_BYTES};
 use crate::seen::{Seen, MAX_SEEN};
 use crate::state::{descends, satisfied, DeviceState};
@@ -454,7 +454,6 @@ pub struct Engine<S> {
     /// Cache negativo do `pull`: manifests de outra época já classificados (só memória, com teto).
     foreign_seen: Mutex<Seen>,
     /// Teto de bytes de uma rodada de `pull` (`MAX_PULL_BYTES`); só os testes o baixam.
-    #[allow(dead_code)]
     pub(crate) pull_max_bytes: u64,
 }
 
@@ -562,6 +561,12 @@ impl<S: BlobStore> Engine<S> {
                     rejected.push(Rejected { id, error });
                 }
                 Ok(Read::OtherEpoch(epoch)) => others.push((id, epoch)),
+                // acima do teto de leitura do armazenamento (`DiskStore::get`; `InvalidData` só
+                // vem desse teto no armazenamento local do `Engine`): é `rejected` com o id,
+                // como o corrompido, e não aborta a leitura dos demais manifests
+                Err(
+                    error @ EngineError::Store(StoreError::Unavailable(io::ErrorKind::InvalidData)),
+                ) => rejected.push(Rejected { id, error }),
                 Err(e @ EngineError::Store(StoreError::Unavailable(_))) => return Err(e),
                 // sem época conhecida (corrompido, ausente, cabeçalho inválido)
                 Err(error) => rejected.push(Rejected { id, error }),
@@ -702,6 +707,8 @@ impl<S: BlobStore> Engine<S> {
         };
         match self.classify_manifest(&id).await {
             Ok(Read::Opened(manifest)) => loaded.readable.push((id, manifest)),
+            // acima do teto de leitura: como corrompido, o grafo fica como estava (ver `scan_manifests`)
+            Err(EngineError::Store(StoreError::Unavailable(io::ErrorKind::InvalidData))) => {}
             Err(e @ EngineError::Store(StoreError::Unavailable(_))) => return Err(e),
             _ => {}
         }
@@ -785,11 +792,17 @@ impl<S: BlobStore> Engine<S> {
     /// `apply` com `NeedsNewKey` até `acknowledge_foreign` (em arquivo com `with_state`, senão só
     /// na memória deste `Engine`). Toma a trava do estado: ocupado é `Busy`. É o único caminho
     /// público para trazer objetos de fora; o inverso é `push`.
+    ///
+    /// Uma rodada grava no máximo `MAX_PULL_BYTES` (1 GiB, valor de palpite) de objetos e lê
+    /// no máximo o mesmo tanto de manifests só para classificar épocas (ver
+    /// `ReplicateReport::byte_limit_reached`). **`Ok` com `byte_limit_reached` ou
+    /// `manifests_withheld` ligado é rodada incompleta**: nenhum manifest foi gravado sem os
+    /// blobs que ele cita, e repetir o `pull` continua de onde a rodada parou.
     pub async fn pull<R: BlobStore>(&self, remote: &R) -> Result<ReplicateReport, EngineError> {
         // a trava do estado cobre a leitura, a rodada e a gravação da pendência (ADR 0018)
         let _state_lock = self.lock_state().await?;
         let mine = self.keys.epoch();
-        let report = replicate_filtered(
+        let report = replicate_budgeted(
             remote,
             &self.store,
             |id| self.foreign_seen.lock().unwrap().contains(id),
@@ -804,6 +817,7 @@ impl<S: BlobStore> Engine<S> {
                 Ok((header, _)) => Verdict::Foreign(header.key_epoch),
                 Err(_) => Verdict::Forged,
             },
+            self.pull_max_bytes,
         )
         .await?;
         self.note_foreign(mine, &report.foreign_epochs).await?;

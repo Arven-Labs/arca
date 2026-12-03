@@ -53,21 +53,12 @@ impl BlobStore for DiskStore {
 
     /// Acima do teto do tipo (`MAX_BLOB_OBJECT_BYTES`, `MAX_MANIFEST_OBJECT_BYTES`, os mesmos do
     /// hub e do S3) devolve `Unavailable(InvalidData)`, nunca `None`: o objeto existe, só não é
-    /// lido inteiro para a memória.
+    /// lido inteiro para a memória. Link, FIFO, dispositivo e pasta no lugar do objeto são
+    /// `None` e nunca são abertos para leitura (ver `open_object`).
     async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
         let path = self.path_of(id);
         let cap = max_object_bytes(id.kind);
-        blocking(move || match fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => match read_capped(&path, meta.len(), cap) {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e),
-            },
-            Ok(_) => Ok(None),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        })
-        .await
+        blocking(move || read_capped(&path, cap)).await
     }
 
     async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
@@ -126,21 +117,59 @@ fn max_object_bytes(kind: ObjectKind) -> u64 {
     }
 }
 
-/// Lê o arquivo inteiro, mas no máximo `cap` bytes: acima disso é `InvalidData`. O tamanho já
-/// visto (`len`) recusa sem abrir; a leitura para em `cap + 1`, então um arquivo que cresce
-/// depois da conferência também é recusado, sem ler o resto.
-fn read_capped(path: &Path, len: u64, cap: u64) -> io::Result<Vec<u8>> {
+/// Abre o arquivo do objeto para leitura **sem seguir link** (`O_NOFOLLOW`) e sem esperar um
+/// escritor (`O_NONBLOCK`: um FIFO no lugar do objeto não prende o `open`). Ausente ou link
+/// (`ELOOP`): `None`. O tipo é conferido por quem chama, no descritor aberto.
+#[cfg(unix)]
+fn open_object(path: &Path) -> io::Result<Option<fs::File>> {
+    use rustix::fs::{open, Mode, OFlags};
+    use rustix::io::Errno;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match open(path, flags, Mode::empty()) {
+        Ok(fd) => Ok(Some(fs::File::from(fd))),
+        Err(e) if e == Errno::LOOP || e == Errno::NOENT => Ok(None),
+        Err(e) => Err(io::Error::from(e)),
+    }
+}
+
+/// Fora do Unix: confere o tipo pelo nome e abre (sem a garantia contra a troca por link).
+#[cfg(not(unix))]
+fn open_object(path: &Path) -> io::Result<Option<fs::File>> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => match fs::File::open(path) {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        },
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Lê o arquivo inteiro, mas no máximo `cap` bytes: acima disso é `InvalidData`. O tipo e o
+/// tamanho vêm do descritor já aberto (`file.metadata()`), não do nome, então trocar o arquivo
+/// depois da conferência não muda o que é lido; a leitura para em `cap + 1`, então um arquivo
+/// que cresce depois da conferência também é recusado, sem ler o resto.
+fn read_capped(path: &Path, cap: u64) -> io::Result<Option<Vec<u8>>> {
+    let Some(file) = open_object(path)? else {
+        return Ok(None);
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let len = meta.len();
     if len > cap {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let file = fs::File::open(path)?;
     // `len <= cap`, que cabe na memória: reserva o tamanho certo e evita crescer por dobra
     let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
     file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > cap {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 /// Só o tipo do erro de E/S: a mensagem do sistema traz o caminho.
