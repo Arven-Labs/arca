@@ -24,7 +24,9 @@ use crate::manifest::{
 };
 use crate::merge::{common_ancestor, merge_files, reachable, Conflict, Side};
 use crate::object::{ObjectId, ObjectKind};
-use crate::replicate::{replicate, replicate_budgeted, ReplicateReport, Verdict, MAX_PULL_BYTES};
+use crate::replicate::{
+    replicate, replicate_budgeted, Budget, ReplicateReport, Verdict, MAX_PULL_BYTES,
+};
 use crate::scan::{scan_class_with, Candidate, ScanFilter, Skipped, MAX_FILE_BYTES};
 use crate::seen::{Seen, MAX_SEEN};
 use crate::state::{descends, satisfied, DeviceState};
@@ -453,6 +455,11 @@ pub struct Engine<S> {
     foreign_memory: Mutex<ForeignAcks>,
     /// Cache negativo do `pull`: manifests de outra época já classificados (só memória, com teto).
     foreign_seen: Mutex<Seen>,
+    /// Manifests lidos pelo `pull` só para classificar que não são de outra época (veredito
+    /// `Accept`, `Forged` ou malformado): só memória, com teto, para a rodada seguinte não os ler
+    /// de novo (ver `replicate::Budget`). O veredito depende dos bytes e das chaves, que um
+    /// `Engine` não troca: o `begin_epoch` cria um `Engine` novo, com isto vazio.
+    judged_seen: Mutex<Seen>,
     /// Teto de bytes de uma rodada de `pull` (`MAX_PULL_BYTES`); só os testes o baixam.
     pub(crate) pull_max_bytes: u64,
 }
@@ -475,6 +482,7 @@ impl<S: BlobStore> Engine<S> {
             scan_filters: Vec::new(),
             foreign_memory: Mutex::new(ForeignAcks::default()),
             foreign_seen: Mutex::new(Seen::new(MAX_SEEN)),
+            judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
             pull_max_bytes: MAX_PULL_BYTES,
         })
     }
@@ -527,7 +535,9 @@ impl<S: BlobStore> Engine<S> {
     /// (lida do cabeçalho, em claro) conta (P-24): as anteriores vão para `superseded`, sem
     /// serem abertas. Se a maior época é mais nova que a das chaves, `NeedsNewKey`. Um manifest
     /// ilegível da época que conta vai para `rejected` e nunca vira ponta; backend fora do ar
-    /// aborta (não é "ilegível").
+    /// aborta (não é "ilegível"). Um manifest acima do teto de leitura do armazenamento
+    /// (`MAX_MANIFEST_OBJECT_BYTES`, `Unavailable(InvalidData)`) é `rejected` com o id e não
+    /// aborta; qualquer outro `Unavailable` ainda aborta.
     pub async fn heads(&self) -> Result<Heads, EngineError> {
         let Loaded {
             readable,
@@ -561,9 +571,13 @@ impl<S: BlobStore> Engine<S> {
                     rejected.push(Rejected { id, error });
                 }
                 Ok(Read::OtherEpoch(epoch)) => others.push((id, epoch)),
-                // acima do teto de leitura do armazenamento (`DiskStore::get`; `InvalidData` só
-                // vem desse teto no armazenamento local do `Engine`): é `rejected` com o id,
-                // como o corrompido, e não aborta a leitura dos demais manifests
+                // `Unavailable(InvalidData)` do armazenamento: o teto de leitura de um objeto
+                // (`DiskStore::get`, e também `HubStore::get` e `S3Store::get`, que devolvem o
+                // mesmo erro). Qualquer `InvalidData` do store é tratado como manifest ilegível:
+                // `rejected` com o id, como o corrompido, sem abortar a leitura dos demais. O
+                // Warden usa `Engine<DiskStore>` no ciclo de sync e `Engine<HubStore>` no
+                // `verify` (`warden-sync/src/arca_sync.rs`, `arca_verify_with`): lá o manifest
+                // grande demais do hub também cai aqui, e o `verify` o lista em `rejected`
                 Err(
                     error @ EngineError::Store(StoreError::Unavailable(io::ErrorKind::InvalidData)),
                 ) => rejected.push(Rejected { id, error }),
@@ -793,11 +807,14 @@ impl<S: BlobStore> Engine<S> {
     /// na memória deste `Engine`). Toma a trava do estado: ocupado é `Busy`. É o único caminho
     /// público para trazer objetos de fora; o inverso é `push`.
     ///
-    /// Uma rodada grava no máximo `MAX_PULL_BYTES` (1 GiB, valor de palpite) de objetos e lê
-    /// no máximo o mesmo tanto de manifests só para classificar épocas (ver
-    /// `ReplicateReport::byte_limit_reached`). **`Ok` com `byte_limit_reached` ou
-    /// `manifests_withheld` ligado é rodada incompleta**: nenhum manifest foi gravado sem os
-    /// blobs que ele cita, e repetir o `pull` continua de onde a rodada parou.
+    /// Uma rodada grava no máximo `MAX_PULL_BYTES` (1 GiB, valor de palpite) de objetos e, com
+    /// os manifests retidos, lê manifests só para classificar épocas até o mesmo orçamento:
+    /// este passa dele por no máximo um manifest (até `MAX_MANIFEST_OBJECT_BYTES`). Ver
+    /// `ReplicateReport::byte_limit_reached` para o que o teto não cobre. **`Ok` com
+    /// `byte_limit_reached` ou `manifests_withheld` ligado é rodada incompleta**: nenhum
+    /// manifest foi gravado sem os blobs que ele cita. Repetir o `pull` neste mesmo `Engine`
+    /// continua de onde a rodada parou (a gravação é idempotente, e a classificação lembra o que
+    /// já julgou, em memória e com teto); um `Engine` novo recomeça a classificação do zero.
     pub async fn pull<R: BlobStore>(&self, remote: &R) -> Result<ReplicateReport, EngineError> {
         // a trava do estado cobre a leitura, a rodada e a gravação da pendência (ADR 0018)
         let _state_lock = self.lock_state().await?;
@@ -817,7 +834,10 @@ impl<S: BlobStore> Engine<S> {
                 Ok((header, _)) => Verdict::Foreign(header.key_epoch),
                 Err(_) => Verdict::Forged,
             },
-            self.pull_max_bytes,
+            &Budget {
+                max_bytes: self.pull_max_bytes,
+                judged: &self.judged_seen,
+            },
         )
         .await?;
         self.note_foreign(mine, &report.foreign_epochs).await?;
@@ -1406,6 +1426,7 @@ impl<S: BlobStore> Engine<S> {
             scan_filters: self.scan_filters.clone(),
             foreign_memory: Mutex::new(ForeignAcks::default()),
             foreign_seen: Mutex::new(Seen::new(MAX_SEEN)),
+            judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
             pull_max_bytes: self.pull_max_bytes,
         };
         // uma trava só: pedi-la de novo (pelo `snapshot` do `next`) daria `Busy` contra mim mesmo

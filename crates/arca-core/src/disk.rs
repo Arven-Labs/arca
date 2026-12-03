@@ -53,17 +53,20 @@ impl BlobStore for DiskStore {
 
     /// Acima do teto do tipo (`MAX_BLOB_OBJECT_BYTES`, `MAX_MANIFEST_OBJECT_BYTES`, os mesmos do
     /// hub e do S3) devolve `Unavailable(InvalidData)`, nunca `None`: o objeto existe, só não é
-    /// lido inteiro para a memória. Link, FIFO, dispositivo e pasta no lugar do objeto são
-    /// `None` e nunca são abertos para leitura (ver `open_object`).
+    /// lido inteiro para a memória. Link, FIFO, soquete, dispositivo e pasta no lugar do objeto
+    /// são `None`; só o link não chega a ser aberto (`O_NOFOLLOW`): os outros são abertos com
+    /// `O_NONBLOCK` e descartados pelo tipo em `file.metadata()` (ver `open_object`).
     async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
         let path = self.path_of(id);
         let cap = max_object_bytes(id.kind);
         blocking(move || read_capped(&path, cap)).await
     }
 
+    /// Só arquivo regular, **sem seguir link** (`symlink_metadata`): o mesmo critério do `get`,
+    /// para `has == true` implicar que o `get` não devolve `None` por ser link.
     async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
         let path = self.path_of(id);
-        blocking(move || match fs::metadata(&path) {
+        blocking(move || match fs::symlink_metadata(&path) {
             Ok(meta) => Ok(meta.is_file()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
@@ -117,17 +120,20 @@ fn max_object_bytes(kind: ObjectKind) -> u64 {
     }
 }
 
-/// Abre o arquivo do objeto para leitura **sem seguir link** (`O_NOFOLLOW`) e sem esperar um
-/// escritor (`O_NONBLOCK`: um FIFO no lugar do objeto não prende o `open`). Ausente ou link
-/// (`ELOOP`): `None`. O tipo é conferido por quem chama, no descritor aberto.
+/// Abre o arquivo do objeto para leitura **sem seguir link** (`O_NOFOLLOW`), sem esperar um
+/// escritor (`O_NONBLOCK`: um FIFO no lugar do objeto não prende o `open`) e sem adotar um
+/// terminal de controle (`O_NOCTTY`: um dispositivo de terminal no lugar do objeto). Ausente,
+/// link (`ELOOP`) ou soquete Unix (`ENXIO`, que o `open` não abre): `None`. FIFO, dispositivo e
+/// pasta são abertos; o tipo é conferido por quem chama, no descritor aberto.
 #[cfg(unix)]
 fn open_object(path: &Path) -> io::Result<Option<fs::File>> {
     use rustix::fs::{open, Mode, OFlags};
     use rustix::io::Errno;
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
     match open(path, flags, Mode::empty()) {
         Ok(fd) => Ok(Some(fs::File::from(fd))),
-        Err(e) if e == Errno::LOOP || e == Errno::NOENT => Ok(None),
+        Err(e) if e == Errno::LOOP || e == Errno::NOENT || e == Errno::NXIO => Ok(None),
         Err(e) => Err(io::Error::from(e)),
     }
 }
