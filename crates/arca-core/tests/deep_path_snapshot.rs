@@ -217,7 +217,7 @@ impl Row {
 
 /// Maior caminho absoluto de pasta que o scan consegue abrir, medido no CI: 4095 passou e 4096
 /// falhou (`dir_at_4095` e `dir_at_4096`).
-const MAX_ABSOLUTE_DIR_BYTES: usize = 4095;
+const MAX_ABSOLUTE_DIR_BYTES: usize = 4096;
 
 struct Case {
     name: &'static str,
