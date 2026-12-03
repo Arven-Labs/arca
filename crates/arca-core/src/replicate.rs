@@ -1636,7 +1636,9 @@ mod tests {
         );
         assert_eq!(b.local.has(&blob).await, Ok(true));
         assert_eq!(b.local.has(&base).await, Ok(false));
-        // o limite conhecido: a rodada parou antes de ler a época nova, que só aparece na seguinte
+        // o limite conhecido, FIXADO DE PROPÓSITO: a rodada parou antes de ler a época nova, que
+        // só aparece na seguinte. Melhorar isso (classificar o resto da lista mesmo depois do
+        // manifest que estourou) muda esta asserção: o teste tem de ser reescrito junto.
         assert!(first.foreign_epochs.is_empty());
 
         b.engine = b.engine.with_pull_limit(MAX_PULL_BYTES);
@@ -1652,6 +1654,43 @@ mod tests {
         );
         assert_eq!(second.foreign_epochs, vec![at(2, &newer)]);
         assert_eq!(b.local.has(&base).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn manifests_of_the_own_epoch_listed_first_do_not_hide_a_newer_epoch_from_later_rounds() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, mut b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let base = publish_base(&a, &remote).await;
+        // o blob corrompido continua ruim em toda rodada: os manifests ficam retidos sempre
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        corrupt_on_disk(&tmp, "remoto", &blob);
+        let (n2, n3) = (
+            header_of_epoch(2, b"rotacao-a"),
+            header_of_epoch(3, b"rotacao-b"),
+        );
+        put_all(&remote, &[n2.clone(), n3.clone()]).await;
+        let from = Ordered {
+            inner: remote.clone(),
+            // o manifest da própria época vem antes das épocas novas e gasta todo o orçamento
+            order: vec![blob, base, n2.0, n3.0],
+        };
+
+        b.engine = b.engine.with_pull_limit(stored_len(&remote, &base).await);
+        let first = b.engine.pull(&from).await.unwrap();
+        assert!(first.manifests_withheld && first.byte_limit_reached);
+        assert_eq!(b.engine.foreign_epochs().await, Ok(vec![]));
+
+        // a rodada 2 não pode repetir a 1: o manifest próprio já foi julgado
+        b.engine.pull(&from).await.unwrap();
+        let after_second = b.engine.foreign_epochs().await.unwrap();
+        assert!(after_second.contains(&at(2, &n2)), "{after_second:?}");
+
+        b.engine.pull(&from).await.unwrap();
+        assert_eq!(
+            b.engine.foreign_epochs().await,
+            Ok(vec![at(2, &n2), at(3, &n3)])
+        );
     }
 
     #[tokio::test]

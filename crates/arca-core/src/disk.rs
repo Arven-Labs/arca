@@ -511,6 +511,41 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn has_is_false_for_a_symlink_in_the_place_of_the_object_like_get_is_none() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let (id, bytes) = obj(ObjectKind::Blob, b"conteudo do alvo");
+        let target = tmp.path().join("alvo");
+        std::fs::write(&target, &bytes).unwrap();
+        let link = s.root().join(id.to_string());
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // por esse caminho o conteúdo existe: quem segue o link acharia o objeto
+        assert!(std::fs::metadata(&link).unwrap().is_file());
+
+        // `has == true` tem de implicar `get == Some`: o `merge` aceita o blob pelo `has`
+        assert_eq!(s.has(&id).await, Ok(false));
+        assert_eq!(s.get(&id).await, Ok(None));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn get_of_a_unix_socket_in_the_place_of_the_object_is_none() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let id = ObjectId::of(ObjectKind::Blob, b"socket");
+        // `bind` num nome curto (o caminho do objeto passa do limite de `sun_path` em alguns
+        // temporários) e `rename` para o lugar do objeto
+        let short = tmp.path().join("s");
+        let _listener = std::os::unix::net::UnixListener::bind(&short).unwrap();
+        let path = s.root().join(id.to_string());
+        std::fs::rename(&short, &path).unwrap();
+        assert!(!std::fs::symlink_metadata(&path).unwrap().is_file());
+
+        assert_eq!(s.get(&id).await, Ok(None));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn get_of_a_fifo_in_the_place_of_the_object_is_none_and_never_blocks() {
         use rustix::fs::{mknodat, FileType, Mode, CWD};

@@ -2876,6 +2876,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn another_unavailable_get_of_a_manifest_still_aborts_heads() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        let lag = LaggedList::new(&rig.store);
+        let eng = Engine::new(lag.clone(), keys(1), "pc").unwrap();
+        write(&vault, "a.md", b"1");
+        let (id, ..) = created(eng.snapshot(&vault_only(&vault), 1).await.unwrap());
+        assert_eq!(eng.heads().await.map(|h| h.tips.len()), Ok(1));
+
+        // só o `InvalidData` do teto vira `rejected`: qualquer outro `Unavailable` ainda aborta
+        lag.fail_get(&id);
+        assert_eq!(
+            eng.heads().await,
+            Err(EngineError::Store(StoreError::Unavailable(
+                io::ErrorKind::Other
+            )))
+        );
+    }
+
+    #[tokio::test]
     async fn an_unreadable_manifest_makes_snapshot_refuse_and_is_reported() {
         let rig = Rig::new();
         let vault = rig.dir("vault");
