@@ -255,7 +255,7 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
                         if kind == ObjectKind::Manifest {
                             report.manifests_withheld = true;
                         }
-                        break;
+                        continue;
                     }
                     to.put(&id, &bytes).await?;
                     copied_bytes += len;
