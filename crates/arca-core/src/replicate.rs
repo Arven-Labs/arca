@@ -258,7 +258,7 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
                         break;
                     }
                     to.put(&id, &bytes).await?;
-                    copied_bytes += len;
+                    copied_bytes = copied_bytes.max(len);
                     report.copied += 1;
                 }
                 // listado e não entregue: um blob assim pode ser citado por algum manifest
