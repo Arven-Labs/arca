@@ -828,7 +828,10 @@ impl<S: BlobStore> Engine<S> {
     /// continua a gravação de onde a rodada parou (ela é idempotente). A classificação **não tem
     /// garantia de progresso**: começa num ponto aleatório da lista, então cada rodada tem alguma
     /// chance de chegar à época nova (o Warden cria um `Engine` por ciclo, que não lembra nada
-    /// do ciclo anterior); só o mesmo `Engine` lembra o que já leu, em memória e com teto.
+    /// do ciclo anterior); só o mesmo `Engine` lembra o que já leu, em memória e com teto. Com
+    /// `k` manifests cabendo no orçamento (`k >= 1`) e `n` na lista, a chance por rodada de um
+    /// `Engine` novo é cerca de `k / n`, e um backend hostil que controla a ordem e o tamanho da
+    /// lista pode torná-la arbitrariamente pequena.
     pub async fn pull<R: BlobStore>(&self, remote: &R) -> Result<ReplicateReport, EngineError> {
         // a trava do estado cobre a leitura, a rodada e a gravação da pendência (ADR 0018)
         let _state_lock = self.lock_state().await?;
@@ -2664,6 +2667,12 @@ mod tests {
     }
 
     // ---------- new / heads ----------
+
+    #[test]
+    fn a_new_engine_starts_the_pull_classification_at_a_random_point() {
+        let rig = Rig::new();
+        assert_eq!(rig.engine("pc").pull_start, StartAt::Random);
+    }
 
     #[test]
     fn new_applies_the_manifest_device_rules() {

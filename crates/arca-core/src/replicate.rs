@@ -48,13 +48,16 @@ pub struct ReplicateReport {
     /// em um de dois pontos: o próximo objeto a gravar não cabia no que sobrou do teto
     /// (`manifests_withheld` liga, como descrito lá), ou a leitura de manifests só para
     /// classificar épocas (com os manifests retidos) chegou ao orçamento e sobraram manifests por
-    /// ler: a época nova entre eles só aparece em `foreign_epochs` numa rodada seguinte. A
-    /// gravação recomeça, na rodada seguinte, do que o destino ainda não tem (idempotente). A
-    /// classificação **não tem garantia de progresso**: ela começa num ponto aleatório da lista
-    /// e dá a volta (`classify_foreign`), então cada rodada, mesmo com um `Engine` novo, tem
-    /// alguma chance de chegar à época nova, e o `Engine` que dura ainda lembra o que já leu
-    /// (`foreign_seen` e `Budget::judged`, com teto cada um). **`Ok` com isto ligado não é
-    /// sucesso**, como em `manifests_withheld`.
+    /// ler: a época nova entre eles pode não aparecer em `foreign_epochs` nesta rodada, e uma
+    /// rodada seguinte **pode** trazê-la, sem garantia. A gravação recomeça, na rodada seguinte,
+    /// do que o destino ainda não tem (idempotente). A classificação **não tem garantia de
+    /// progresso**: ela começa num ponto aleatório da lista e dá a volta (`classify_foreign`).
+    /// Ordem de grandeza: com `k` manifests cabendo no orçamento e `n` na lista, a chance de
+    /// um `Engine` novo alcançar a época nova numa rodada é cerca de `k / n` (`k >= 1` sempre:
+    /// o primeiro é lido antes da conferência do orçamento). Um backend hostil que controla a
+    /// ordem e o tamanho da lista pode deixá-la arbitrariamente pequena. O `Engine` que dura
+    /// avança: o que já foi julgado sai da lista (`foreign_seen` e `Budget::judged`, com teto
+    /// cada um). **`Ok` com isto ligado não é sucesso**, como em `manifests_withheld`.
     ///
     /// O teto limita o que é **gravado** e, em separado (um orçamento de leitura do mesmo
     /// tamanho), o que é **lido para classificar**; este passa do orçamento por no máximo um
@@ -130,7 +133,7 @@ pub(crate) struct Budget<'a> {
 pub(crate) enum StartAt {
     /// Do primeiro da lista.
     Zero,
-    /// Do `n`-ésimo (módulo o tamanho da lista): os testes.
+    /// Do `n`-ésimo (módulo o tamanho da lista): só os testes constroem isto.
     #[cfg_attr(not(test), allow(dead_code))]
     Fixed(usize),
     /// De um ponto aleatório (produção; a falha da fonte de aleatório vira `Zero`).
@@ -295,8 +298,12 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
 /// no começo da lista, uma leitura sempre do começo gastaria o orçamento neles em toda rodada e
 /// nunca chegaria à época nova. Começando num ponto aleatório, cada rodada tem alguma chance de
 /// chegar a ela. **Não é garantia**: o progresso entre rodadas, e entre `Engine`s novos, é
-/// probabilístico. Num `Engine` que dura, o `judged` e o `known` tiram da lista o que já foi lido,
-/// mas só até os tetos deles (`MAX_SEEN` cada um).
+/// probabilístico. Ordem de grandeza: com `k` manifests cabendo no orçamento (`k >= 1` sempre: o
+/// primeiro é lido antes da conferência) e `n` na lista, a chance por rodada de um `Engine` novo
+/// alcançar a época nova é cerca de `k / n`; um backend hostil que controla a ordem e o tamanho
+/// da lista pode torná-la arbitrariamente pequena. Num `Engine` que dura, o `judged` e o `known`
+/// tiram da lista o que já foi lido, então a leitura avança, mas só até os tetos deles
+/// (`MAX_SEEN` cada um).
 ///
 /// O `known` do `Engine::pull` só recebe uma época estrangeira se `epoch <= mine`, ou se já foi
 /// reconhecida, ou se coube nas 256 pendências; fora disso ela é lida de novo, e gasta orçamento,
@@ -1837,12 +1844,19 @@ mod tests {
             order: [blobs.clone(), own.clone(), vec![newer.0]].concat(),
         };
 
-        // (início, a época nova aparece?): um início que cai antes dela não prova a rotação
+        // (início, a época nova aparece?): um início que cai antes dela não prova a rotação.
+        // A lista de manifests por classificar tem `len` itens (os próprios e a época nova).
+        // Em `Fixed(own.len())` a leitura começa na época nova e dá a volta: o que prova a volta
+        // (`.chain(&pending[..offset])`) é a condição `!report.byte_limit_reached` abaixo, porque
+        // sem ela a rodada acabaria depois da época nova, sem nada por ler.
+        let len = own.len() + 1;
         let cases = [
             (StartAt::Zero, false),
             (StartAt::Zero, false), // outro `Engine` novo: nada muda
             (StartAt::Fixed(1), false),
             (StartAt::Fixed(own.len()), true), // o índice da época nova na lista de manifests
+            // 7 em 4: o `% len` o leva a 3; sem ele, `pending[7..]` entraria em pânico
+            (StartAt::Fixed(own.len() + len), true),
         ];
         let mut wrong = Vec::new();
         for (start, appears) in cases {
@@ -1860,6 +1874,30 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+
+        // o filtro vem ANTES do deslocamento: o mesmo `Engine` (o cache de julgados fica) em
+        // duas rodadas. A 1ª começa em 0, lê o primeiro próprio e o julga. Na 2ª a lista é
+        // `[own1, own2, newer]` (3 itens), e `Fixed(2)` mira a época nova. Se o deslocamento
+        // fosse sobre os 4 ids da listagem, `Fixed(2)` cairia em `own2` e a época não apareceria
+        let mut engine = Engine::new(b.local.clone(), keys(), "b")
+            .unwrap()
+            .with_pull_limit(limit)
+            .with_pull_start(StartAt::Fixed(0));
+        let first = engine.pull(&from).await.unwrap();
+        assert!(first.foreign_epochs.is_empty() && first.byte_limit_reached);
+        engine = engine.with_pull_start(StartAt::Fixed(2));
+        let second = engine.pull(&from).await.unwrap();
+        assert_eq!(second.foreign_epochs, vec![at(2, &newer)]);
+    }
+
+    #[test]
+    fn the_random_start_stays_inside_the_list_and_does_vary() {
+        assert_eq!(start_offset(StartAt::Random, 0), 0);
+        assert_eq!(start_offset(StartAt::Random, 1), 0);
+        // 200 sorteios em 4 posições: a chance de um falso vermelho (todos iguais) é 4^-199
+        let seen: HashSet<usize> = (0..200).map(|_| start_offset(StartAt::Random, 4)).collect();
+        assert!(seen.iter().all(|n| *n < 4), "{seen:?}");
+        assert!(seen.len() > 1, "{seen:?}");
     }
 
     #[tokio::test]
