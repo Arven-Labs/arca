@@ -852,7 +852,7 @@ impl<S: BlobStore> Engine<S> {
                 Err(_) => Verdict::Forged,
             },
             &Budget {
-                max_bytes: self.pull_max_bytes,
+                max_bytes: MAX_PULL_BYTES,
                 judged: &self.judged_seen,
                 start: self.pull_start,
             },
