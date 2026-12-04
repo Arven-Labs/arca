@@ -135,7 +135,7 @@ fn open_object(path: &Path) -> io::Result<Option<fs::File>> {
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
     match open(path, flags, Mode::empty()) {
         Ok(fd) => Ok(Some(fs::File::from(fd))),
-        Err(e) if e == Errno::LOOP || e == Errno::NOENT || e == Errno::NXIO => Ok(None),
+        Err(e) if e == Errno::LOOP || e == Errno::NOENT => Ok(None),
         Err(e) => Err(io::Error::from(e)),
     }
 }
