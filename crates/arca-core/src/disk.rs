@@ -66,7 +66,7 @@ impl BlobStore for DiskStore {
     /// para `has == true` implicar que o `get` não devolve `None` por ser link.
     async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
         let path = self.path_of(id);
-        blocking(move || match fs::symlink_metadata(&path) {
+        blocking(move || match fs::metadata(&path) {
             Ok(meta) => Ok(meta.is_file()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
