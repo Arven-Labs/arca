@@ -322,10 +322,8 @@ async fn classify_foreign<A: BlobStore>(
     let pending: Vec<ObjectId> = ids
         .into_iter()
         .filter(|id| {
-            seen.insert(*id)
-                && !have.contains(id)
-                && !known(id)
-                && !budget.judged.lock().unwrap().contains(id)
+            let _ = have;
+            seen.insert(*id) && !known(id) && !budget.judged.lock().unwrap().contains(id)
         })
         .collect();
     let offset = start_offset(budget.start, pending.len());
