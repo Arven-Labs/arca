@@ -342,7 +342,6 @@ async fn classify_foreign<A: BlobStore>(
         if is_envelope_of(ObjectKind::Manifest, &bytes) {
             if let Verdict::Foreign(epoch) = classify(&bytes) {
                 report.foreign_epochs.push(ForeignEpoch { epoch, id });
-                continue;
             }
         }
         budget.judged.lock().unwrap().insert(id);
