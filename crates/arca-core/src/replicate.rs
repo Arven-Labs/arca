@@ -248,7 +248,7 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
                         }
                     }
                     let len = bytes.len() as u64;
-                    if copied_bytes.saturating_add(len) > max_bytes {
+                    if copied_bytes.saturating_add(len) >= max_bytes {
                         report.byte_limit_reached = true;
                         // um blob que não coube vira `blob_gap` na volta dos manifests; um
                         // manifest que não coube deixa os seguintes para a próxima rodada
