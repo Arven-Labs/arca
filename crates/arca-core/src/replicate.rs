@@ -321,12 +321,7 @@ async fn classify_foreign<A: BlobStore>(
     let mut seen = HashSet::new();
     let pending: Vec<ObjectId> = ids
         .into_iter()
-        .filter(|id| {
-            seen.insert(*id)
-                && !have.contains(id)
-                && !known(id)
-                && !budget.judged.lock().unwrap().contains(id)
-        })
+        .filter(|id| seen.insert(*id) && !have.contains(id) && !known(id))
         .collect();
     let offset = start_offset(budget.start, pending.len());
     let mut read_bytes: u64 = 0;
