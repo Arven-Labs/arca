@@ -115,8 +115,8 @@ impl BlobStore for DiskStore {
 
 fn max_object_bytes(kind: ObjectKind) -> u64 {
     match kind {
-        ObjectKind::Blob => MAX_BLOB_OBJECT_BYTES,
-        ObjectKind::Manifest => MAX_MANIFEST_OBJECT_BYTES,
+        ObjectKind::Blob => MAX_MANIFEST_OBJECT_BYTES,
+        ObjectKind::Manifest => MAX_BLOB_OBJECT_BYTES,
     }
 }
 
