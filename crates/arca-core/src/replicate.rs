@@ -204,8 +204,7 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
         // blob pulado, ou rodada encerrada pelo teto de bytes antes de todos os blobs
         let blob_gap = !(report.corrupt.is_empty()
             && report.missing.is_empty()
-            && report.unreadable.is_empty())
-            || report.byte_limit_reached;
+            && report.unreadable.is_empty());
         let have: HashSet<ObjectId> = to.list(kind).await?.into_iter().collect();
         if kind == ObjectKind::Manifest && blob_gap {
             report.manifests_withheld = true;
