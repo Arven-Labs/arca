@@ -48,12 +48,13 @@ pub struct ReplicateReport {
     /// em um de dois pontos: o próximo objeto a gravar não cabia no que sobrou do teto
     /// (`manifests_withheld` liga, como descrito lá), ou a leitura de manifests só para
     /// classificar épocas (com os manifests retidos) chegou ao orçamento e sobraram manifests por
-    /// ler: a época nova entre eles só aparece em `foreign_epochs` numa rodada seguinte. O que
-    /// faltou fica para a próxima rodada: a gravação recomeça do que o destino ainda não tem
-    /// (idempotente), e a classificação só avança porque o `Engine::pull` guarda, em memória, o
-    /// que já julgou (`foreign_seen` e `Budget::judged`) e não o lê de novo; um `Engine` novo
-    /// começa sem essa memória. **`Ok` com isto ligado não é sucesso**, como em
-    /// `manifests_withheld`.
+    /// ler: a época nova entre eles só aparece em `foreign_epochs` numa rodada seguinte. A
+    /// gravação recomeça, na rodada seguinte, do que o destino ainda não tem (idempotente). A
+    /// classificação **não tem garantia de progresso**: ela começa num ponto aleatório da lista
+    /// e dá a volta (`classify_foreign`), então cada rodada, mesmo com um `Engine` novo, tem
+    /// alguma chance de chegar à época nova, e o `Engine` que dura ainda lembra o que já leu
+    /// (`foreign_seen` e `Budget::judged`, com teto cada um). **`Ok` com isto ligado não é
+    /// sucesso**, como em `manifests_withheld`.
     ///
     /// O teto limita o que é **gravado** e, em separado (um orçamento de leitura do mesmo
     /// tamanho), o que é **lido para classificar**; este passa do orçamento por no máximo um
@@ -61,11 +62,12 @@ pub struct ReplicateReport {
     /// Limites conhecidos, que ele **não** cobre: o objeto que não coube (já foi lido, e a
     /// rodada seguinte o lê de novo) e os objetos lidos e descartados na fase de gravação
     /// (`corrupt`, `malformed`, `forged`, `foreign_epochs`), que são baixados sem contar e,
-    /// exceto os de outra época (cache negativo do `Engine`), de novo a cada rodada. Na leitura
-    /// para classificar, um objeto que falha na leitura ou no hash também não conta. A memória do
-    /// que já foi julgado tem teto (`MAX_SEEN` ids por cache; passou dele, esquece o mais
-    /// antigo): com mais manifests próprios ainda não gravados do que isso, antes da época nova
-    /// na lista, a classificação pode voltar a ler os primeiros e não avançar.
+    /// exceto os de outra época já cacheados, de novo a cada rodada. Uma época estrangeira só
+    /// entra no cache negativo (`known`) se `epoch <= mine`, ou se já foi reconhecida, ou se
+    /// coube nas 256 pendências: fora disso é lida de novo, e gasta orçamento, a cada rodada.
+    /// Na leitura para classificar, um objeto que falha na leitura ou no hash também não conta.
+    /// A memória do que já foi julgado tem teto (`MAX_SEEN` ids por cache; passou dele, esquece
+    /// o mais antigo).
     pub byte_limit_reached: bool,
     /// Manifests de **outra época** (maior ou menor) que o dispositivo não abre, classificados
     /// pelo cabeçalho em claro nesta rodada: **nunca gravados** (ADR 0018, item 2) e, mesmo com
@@ -94,8 +96,10 @@ pub(crate) async fn replicate<A: BlobStore, B: BlobStore>(
     from: &A,
     to: &B,
 ) -> Result<ReplicateReport, StoreError> {
-    // o push não tem teto de bytes por rodada: a origem é o disco local, já limitado por objeto
-    // (e sem `classify`, nada fica retido para classificar)
+    // o push não tem teto de bytes por rodada: a origem é o disco local, já limitado por objeto.
+    // Um blob local corrompido ainda retém os manifests, e `classify_foreign` roda: sem
+    // `classify` nada é estrangeiro e sem teto nem cache nada muda, só lê os manifests à toa
+    // (o `Seen::new(0)` não guarda nada)
     let judged = Mutex::new(Seen::new(0));
     let budget = Budget {
         max_bytes: u64::MAX,
@@ -117,20 +121,19 @@ pub(crate) struct Budget<'a> {
     /// para classificar o consulta: a fase de gravação continua baixando de novo um forjado, como
     /// antes.
     pub(crate) judged: &'a Mutex<Seen>,
-    /// Por onde a leitura para classificar começa na lista.
-    #[allow(dead_code)]
+    /// Por onde a leitura para classificar começa na lista (ver `classify_foreign`).
     pub(crate) start: StartAt,
 }
 
 /// Onde, na lista de manifests por classificar, a leitura começa (e dá a volta até ali).
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StartAt {
     /// Do primeiro da lista.
     Zero,
     /// Do `n`-ésimo (módulo o tamanho da lista): os testes.
+    #[cfg_attr(not(test), allow(dead_code))]
     Fixed(usize),
-    /// De um ponto aleatório (produção).
+    /// De um ponto aleatório (produção; a falha da fonte de aleatório vira `Zero`).
     Random,
 }
 
@@ -281,11 +284,24 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
 /// `byte_limit_reached` e para: a época nova entre os que ficaram sem ler só aparece numa rodada
 /// seguinte.
 ///
-/// O que a rodada leu não é lido de novo: a época estrangeira vai para `known` (o cache
-/// negativo que o `Engine::pull` alimenta com `foreign_epochs`) e todo o resto (da própria época, aceito ou forjado, ou
-/// malformado) vai para `budget.judged`. Sem isso, com um blob ruim persistente, cada rodada
-/// releria os mesmos manifests próprios do começo da lista, gastaria o orçamento neles e nunca
-/// chegaria à época nova. Objeto que falha na leitura ou no hash não entra e não gasta orçamento.
+/// A lista a ler é a de `ids` sem repetidos, sem o que o destino tem, sem o que o chamador já
+/// classificou como de outra época (`known`) e sem o que já foi julgado (`budget.judged`), **nesta
+/// ordem de pulos, e todos antes do orçamento**: um já julgado nunca liga `byte_limit_reached`.
+/// A leitura começa num ponto dessa lista dado por `budget.start` (aleatório em produção) e dá a
+/// volta até ele, cada id no máximo uma vez.
+///
+/// Por que a janela gira: o `judged` só vive no `Engine` que o criou, e o Warden cria um `Engine`
+/// por ciclo. Com um blob ruim persistente e manifests próprios que somam mais que o orçamento
+/// no começo da lista, uma leitura sempre do começo gastaria o orçamento neles em toda rodada e
+/// nunca chegaria à época nova. Começando num ponto aleatório, cada rodada tem alguma chance de
+/// chegar a ela. **Não é garantia**: o progresso entre rodadas, e entre `Engine`s novos, é
+/// probabilístico. Num `Engine` que dura, o `judged` e o `known` tiram da lista o que já foi lido,
+/// mas só até os tetos deles (`MAX_SEEN` cada um).
+///
+/// O `known` do `Engine::pull` só recebe uma época estrangeira se `epoch <= mine`, ou se já foi
+/// reconhecida, ou se coube nas 256 pendências; fora disso ela é lida de novo, e gasta orçamento,
+/// a cada rodada. Malformado e próprio (aceito ou forjado) vão para `budget.judged`. Objeto que
+/// falha na leitura ou no hash não entra em nenhum e não gasta orçamento.
 async fn classify_foreign<A: BlobStore>(
     from: &A,
     ids: Vec<ObjectId>,
@@ -296,15 +312,18 @@ async fn classify_foreign<A: BlobStore>(
     report: &mut ReplicateReport,
 ) {
     let mut seen = HashSet::new();
+    let pending: Vec<ObjectId> = ids
+        .into_iter()
+        .filter(|id| {
+            seen.insert(*id)
+                && !have.contains(id)
+                && !known(id)
+                && !budget.judged.lock().unwrap().contains(id)
+        })
+        .collect();
+    let offset = start_offset(budget.start, pending.len());
     let mut read_bytes: u64 = 0;
-    for id in ids {
-        if !seen.insert(id)
-            || have.contains(&id)
-            || known(&id)
-            || budget.judged.lock().unwrap().contains(&id)
-        {
-            continue;
-        }
+    for id in pending[offset..].iter().chain(&pending[..offset]).copied() {
         if read_bytes >= budget.max_bytes {
             report.byte_limit_reached = true;
             break;
@@ -320,6 +339,26 @@ async fn classify_foreign<A: BlobStore>(
             }
         }
         budget.judged.lock().unwrap().insert(id);
+    }
+}
+
+/// O índice, em `0..len`, por onde a leitura de `classify_foreign` começa. Falha da fonte de
+/// aleatório: 0 (o `pull` não aborta por isso; só perde a rotação nesta rodada).
+fn start_offset(start: StartAt, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    match start {
+        StartAt::Zero => 0,
+        StartAt::Fixed(n) => n % len,
+        StartAt::Random => {
+            let mut bytes = [0u8; 8];
+            match getrandom::fill(&mut bytes) {
+                // o desvio do `%` é desprezível aqui: só escolhe por onde começar
+                Ok(()) => (u64::from_le_bytes(bytes) % len as u64) as usize,
+                Err(_) => 0,
+            }
+        }
     }
 }
 

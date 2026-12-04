@@ -584,7 +584,9 @@ impl<S: BlobStore> Engine<S> {
                 // `Unavailable(InvalidData)` do armazenamento: o teto de leitura de um objeto
                 // (`DiskStore::get`, e também `HubStore::get` e `S3Store::get`, que devolvem o
                 // mesmo erro). Qualquer `InvalidData` do store é tratado como manifest ilegível:
-                // `rejected` com o id, como o corrompido, sem abortar a leitura dos demais. O
+                // `rejected` com o id, como o corrompido, sem abortar a leitura dos demais. Isso
+                // inclui o HTTP 400 do hub ("o hub recusou o objeto", `check_status` em `hub.rs`),
+                // que também vira `InvalidData`, e não só o teto de leitura. O
                 // Warden usa `Engine<DiskStore>` no ciclo de sync e `Engine<HubStore>` no
                 // `verify` (`warden-sync/src/arca_sync.rs`, `arca_verify_with`): lá o manifest
                 // grande demais do hub também cai aqui, e o `verify` o lista em `rejected`
@@ -823,8 +825,10 @@ impl<S: BlobStore> Engine<S> {
     /// `ReplicateReport::byte_limit_reached` para o que o teto não cobre. **`Ok` com
     /// `byte_limit_reached` ou `manifests_withheld` ligado é rodada incompleta**: nenhum
     /// manifest foi gravado sem os blobs que ele cita. Repetir o `pull` neste mesmo `Engine`
-    /// continua de onde a rodada parou (a gravação é idempotente, e a classificação lembra o que
-    /// já julgou, em memória e com teto); um `Engine` novo recomeça a classificação do zero.
+    /// continua a gravação de onde a rodada parou (ela é idempotente). A classificação **não tem
+    /// garantia de progresso**: começa num ponto aleatório da lista, então cada rodada tem alguma
+    /// chance de chegar à época nova (o Warden cria um `Engine` por ciclo, que não lembra nada
+    /// do ciclo anterior); só o mesmo `Engine` lembra o que já leu, em memória e com teto.
     pub async fn pull<R: BlobStore>(&self, remote: &R) -> Result<ReplicateReport, EngineError> {
         // a trava do estado cobre a leitura, a rodada e a gravação da pendência (ADR 0018)
         let _state_lock = self.lock_state().await?;
@@ -1455,7 +1459,7 @@ impl<S: BlobStore> Engine<S> {
         // chamada: na primeira tentativa o `self.load()` ainda o pega, se a anotação ocorrer antes
         // dele; na retomada só o `next.load()` roda e a rotação passa nesta chamada (fail-open por
         // esta chamada; o próximo `pull` só o traz de volta se o remoto ainda o mostrar, porque o
-        // `foreign_seen` do `next` nasce vazio).
+        // `foreign_seen` do `next` nasce vazio; o `judged_seen` também).
         let inherited = self.foreign_memory.lock().unwrap().clone();
         *next.foreign_memory.lock().unwrap() = inherited;
         ensure_not_interrupted(roots)?;

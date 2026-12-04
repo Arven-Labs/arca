@@ -124,7 +124,9 @@ fn max_object_bytes(kind: ObjectKind) -> u64 {
 /// escritor (`O_NONBLOCK`: um FIFO no lugar do objeto não prende o `open`) e sem adotar um
 /// terminal de controle (`O_NOCTTY`: um dispositivo de terminal no lugar do objeto). Ausente,
 /// link (`ELOOP`) ou soquete Unix (`ENXIO`, que o `open` não abre): `None`. FIFO, dispositivo e
-/// pasta são abertos; o tipo é conferido por quem chama, no descritor aberto.
+/// pasta são abertos; o tipo é conferido por quem chama, no descritor aberto. **Verificado só no
+/// Linux** (o CI): em macOS e BSD o `open` de um soquete pode dar outro erro (`EOPNOTSUPP`) e o
+/// de um link, `EMLINK` no lugar de `ELOOP`; não foi conferido e cairia em `Err`, não em `None`.
 #[cfg(unix)]
 fn open_object(path: &Path) -> io::Result<Option<fs::File>> {
     use rustix::fs::{open, Mode, OFlags};
@@ -529,7 +531,9 @@ mod tests {
         // por esse caminho o conteúdo existe: quem segue o link acharia o objeto
         assert!(std::fs::metadata(&link).unwrap().is_file());
 
-        // `has == true` tem de implicar `get == Some`: o `merge` aceita o blob pelo `has`
+        // um link não é objeto nem para o `has` nem para o `get` (o `merge` aceita o blob pelo
+        // `has`). `has == true` ainda não garante `get == Some`: acima do teto o `get` dá
+        // `Err(InvalidData)`, e o arquivo pode sumir entre as duas chamadas
         assert_eq!(s.has(&id).await, Ok(false));
         assert_eq!(s.get(&id).await, Ok(None));
     }
