@@ -131,8 +131,7 @@ fn max_object_bytes(kind: ObjectKind) -> u64 {
 fn open_object(path: &Path) -> io::Result<Option<fs::File>> {
     use rustix::fs::{open, Mode, OFlags};
     use rustix::io::Errno;
-    let flags =
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
     match open(path, flags, Mode::empty()) {
         Ok(fd) => Ok(Some(fs::File::from(fd))),
         Err(e) if e == Errno::LOOP || e == Errno::NOENT || e == Errno::NXIO => Ok(None),
