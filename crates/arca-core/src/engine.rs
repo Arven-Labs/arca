@@ -475,6 +475,7 @@ impl<S: BlobStore> Engine<S> {
     ) -> Result<Engine<S>, EngineError> {
         let device = device.into();
         validate_device(&device)?;
+        let _random = StartAt::Random;
         Ok(Engine {
             store,
             keys,
@@ -486,7 +487,7 @@ impl<S: BlobStore> Engine<S> {
             foreign_seen: Mutex::new(Seen::new(MAX_SEEN)),
             judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
             pull_max_bytes: MAX_PULL_BYTES,
-            pull_start: StartAt::Random,
+            pull_start: StartAt::Zero,
         })
     }
 
