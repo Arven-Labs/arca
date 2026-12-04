@@ -331,7 +331,7 @@ async fn classify_foreign<A: BlobStore>(
     let offset = start_offset(budget.start, pending.len());
     let mut read_bytes: u64 = 0;
     for id in pending[offset..].iter().chain(&pending[..offset]).copied() {
-        if read_bytes >= budget.max_bytes {
+        if read_bytes > budget.max_bytes {
             report.byte_limit_reached = true;
             break;
         }
