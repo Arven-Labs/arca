@@ -168,7 +168,7 @@ fn read_capped(path: &Path, cap: u64) -> io::Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     let len = meta.len();
-    if len > cap {
+    if len >= cap {
         return Err(io::ErrorKind::InvalidData.into());
     }
     // `len <= cap`, que cabe na memória: reserva o tamanho certo e evita crescer por dobra
