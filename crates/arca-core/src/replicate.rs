@@ -100,6 +100,7 @@ pub(crate) async fn replicate<A: BlobStore, B: BlobStore>(
     let budget = Budget {
         max_bytes: u64::MAX,
         judged: &judged,
+        start: StartAt::Zero,
     };
     replicate_budgeted(from, to, |_| false, |_| Verdict::Accept, &budget).await
 }
@@ -116,6 +117,21 @@ pub(crate) struct Budget<'a> {
     /// para classificar o consulta: a fase de gravação continua baixando de novo um forjado, como
     /// antes.
     pub(crate) judged: &'a Mutex<Seen>,
+    /// Por onde a leitura para classificar começa na lista.
+    #[allow(dead_code)]
+    pub(crate) start: StartAt,
+}
+
+/// Onde, na lista de manifests por classificar, a leitura começa (e dá a volta até ali).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartAt {
+    /// Do primeiro da lista.
+    Zero,
+    /// Do `n`-ésimo (módulo o tamanho da lista): os testes.
+    Fixed(usize),
+    /// De um ponto aleatório (produção).
+    Random,
 }
 
 /// Teto de bytes de uma rodada de `Engine::pull` (1 GiB). **Valor de palpite, não medido**: não
@@ -855,6 +871,7 @@ mod tests {
         let budget = Budget {
             max_bytes,
             judged: &judged,
+            start: StartAt::Zero,
         };
         replicate_budgeted(from, to, |_| false, |_| Verdict::Accept, &budget)
             .await
@@ -1097,7 +1114,10 @@ mod tests {
             let (vault, config) = (base.join("vault"), base.join("config"));
             fs::create_dir_all(&vault).unwrap();
             fs::create_dir_all(&config).unwrap();
-            let mut engine = Engine::new(local.clone(), keys(), name).unwrap();
+            // a classificação começa sempre do primeiro da lista: os testes não dependem do acaso
+            let mut engine = Engine::new(local.clone(), keys(), name)
+                .unwrap()
+                .with_pull_start(StartAt::Zero);
             if with_state {
                 engine = engine.with_state(tmp.path().join(format!("{name}-estado.json")));
             }
@@ -1724,21 +1744,166 @@ mod tests {
             order: vec![blob, base, n2.0, n3.0],
         };
 
-        b.engine = b.engine.with_pull_limit(stored_len(&remote, &base).await);
+        let limit = stored_len(&remote, &base).await;
+        assert!(limit > len_of(&n2) && len_of(&n2) == len_of(&n3));
+        b.engine = b.engine.with_pull_limit(limit);
         let first = b.engine.pull(&from).await.unwrap();
         assert!(first.manifests_withheld && first.byte_limit_reached);
         assert_eq!(b.engine.foreign_epochs().await, Ok(vec![]));
 
-        // a rodada 2 não pode repetir a 1: o manifest próprio já foi julgado
-        b.engine.pull(&from).await.unwrap();
-        let after_second = b.engine.foreign_epochs().await.unwrap();
-        assert!(after_second.contains(&at(2, &n2)), "{after_second:?}");
-
-        b.engine.pull(&from).await.unwrap();
+        // a rodada 2 não pode repetir a 1: o manifest próprio já foi julgado, as duas épocas
+        // novas cabem no orçamento e não sobra nada por ler
+        let second = b.engine.pull(&from).await.unwrap();
+        assert_eq!(
+            (
+                second.foreign_epochs.clone(),
+                second.manifests_withheld,
+                second.byte_limit_reached
+            ),
+            (vec![at(2, &n2), at(3, &n3)], true, false)
+        );
         assert_eq!(
             b.engine.foreign_epochs().await,
             Ok(vec![at(2, &n2), at(3, &n3)])
         );
+    }
+
+    /// O Warden cria um `Engine` novo por ciclo: o cache do que já foi julgado nasce vazio e
+    /// não ajuda. Com um blob ruim persistente e manifests próprios que somam mais que o
+    /// orçamento listados antes da época nova, só o ponto de partida da leitura a alcança.
+    #[tokio::test]
+    async fn a_new_engine_each_round_reaches_a_newer_epoch_only_when_the_start_is_past_its_own_manifests(
+    ) {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        // três manifests próprios (três snapshots) e os blobs deles
+        let mut own = Vec::new();
+        for (now, content) in [(1, b"1"), (2, b"2"), (3, b"3")] {
+            write(&a.vault, "x.md", content);
+            own.push(a.snapshot(now).await);
+        }
+        replicate(&a.local, &remote).await.unwrap();
+        let blobs = remote.list(ObjectKind::Blob).await.unwrap();
+        corrupt_on_disk(&tmp, "remoto", &blobs[0]); // ruim em toda rodada: manifests retidos
+        let newer = header_of_epoch(2, b"rotacao");
+        remote.put(&newer.0, &newer.1).await.unwrap();
+        let limit = 100;
+        for id in &own {
+            assert!(stored_len(&remote, id).await >= limit);
+        }
+        assert!(len_of(&newer) < limit);
+        let from = Ordered {
+            inner: remote.clone(),
+            order: [blobs.clone(), own.clone(), vec![newer.0]].concat(),
+        };
+
+        // (início, a época nova aparece?): um início que cai antes dela não prova a rotação
+        let cases = [
+            (StartAt::Zero, false),
+            (StartAt::Zero, false), // outro `Engine` novo: nada muda
+            (StartAt::Fixed(1), false),
+            (StartAt::Fixed(own.len()), true), // o índice da época nova na lista de manifests
+        ];
+        let mut wrong = Vec::new();
+        for (start, appears) in cases {
+            let engine = Engine::new(b.local.clone(), keys(), "b")
+                .unwrap()
+                .with_pull_limit(limit)
+                .with_pull_start(start);
+            let report = engine.pull(&from).await.unwrap();
+            let found = engine.foreign_epochs().await.unwrap();
+            if report.foreign_epochs.contains(&at(2, &newer)) != appears
+                || found.contains(&at(2, &newer)) != appears
+                || !report.byte_limit_reached
+            {
+                wrong.push(format!("{start:?}: {report:?} {found:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[tokio::test]
+    async fn past_the_pending_cap_with_the_manifests_retained_the_rest_is_classified_later() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        publish_base(&a, &remote).await;
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        corrupt_on_disk(&tmp, "remoto", &blob);
+        let planted: Vec<_> = (0..300u32)
+            .map(|n| header_of_epoch(2, format!("forjado {n}").as_bytes()))
+            .collect();
+        put_all(&remote, &planted).await;
+
+        let report = b.engine.pull(&remote).await.unwrap();
+        assert!(report.manifests_withheld);
+        let first = b.engine.foreign_epochs().await.unwrap();
+        assert_eq!(first.len(), 256);
+
+        // os 44 que não coube nas pendências não podem ter ido para os "já julgados"
+        b.engine.acknowledge_foreign(&first).await.unwrap();
+        b.engine.pull(&remote).await.unwrap();
+        let rest = b.engine.foreign_epochs().await.unwrap();
+        assert_eq!(rest.len(), 44);
+        assert!(rest.iter().all(|f| !first.contains(f)));
+    }
+
+    #[tokio::test]
+    async fn a_judged_manifest_does_not_turn_on_the_flag_when_the_budget_is_already_spent() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, mut b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let judged = publish_base(&a, &remote).await;
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        corrupt_on_disk(&tmp, "remoto", &blob);
+        let newer = header_of_epoch(2, b"rotacao");
+        remote.put(&newer.0, &newer.1).await.unwrap();
+        let limit = len_of(&newer); // cada um dos dois manifests, sozinho, esgota o orçamento
+        assert!(stored_len(&remote, &judged).await >= limit);
+        b.engine = b.engine.with_pull_limit(limit);
+
+        // rodada 1: lê o próprio (julga) e esgota o orçamento antes da época nova
+        let first_order = Ordered {
+            inner: remote.clone(),
+            order: vec![blob, judged, newer.0],
+        };
+        let first = b.engine.pull(&first_order).await.unwrap();
+        assert!(first.byte_limit_reached && first.foreign_epochs.is_empty());
+
+        // rodada 2: a época nova esgota o orçamento e só sobra o já julgado, que é pulado antes
+        // da conferência do orçamento: nada ficou por ler, então o flag não liga
+        let second_order = Ordered {
+            inner: remote.clone(),
+            order: vec![blob, newer.0, judged],
+        };
+        let second = b.engine.pull(&second_order).await.unwrap();
+        assert_eq!(second.foreign_epochs, vec![at(2, &newer)]);
+        assert!(second.manifests_withheld && !second.byte_limit_reached);
+    }
+
+    #[tokio::test]
+    async fn a_forged_manifest_judged_while_withheld_is_still_reported_once_the_blob_is_fixed() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let base = publish_base(&a, &remote).await;
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        let good = remote.get(&blob).await.unwrap().unwrap();
+        corrupt_on_disk(&tmp, "remoto", &blob);
+        let forged = forged_manifest();
+        remote.put(&forged.0, &forged.1).await.unwrap();
+
+        // com o blob ruim, o forjado é lido só para classificar (e julgado): nada é reportado
+        let first = b.engine.pull(&remote).await.unwrap();
+        assert!(first.manifests_withheld && first.forged.is_empty());
+
+        // blob consertado: a fase de gravação não consulta o que foi julgado e acusa o forjado
+        remote.put(&blob, &good).await.unwrap();
+        let second = b.engine.pull(&remote).await.unwrap();
+        assert!(!second.manifests_withheld);
+        assert_eq!(second.forged, vec![forged.0]);
+        assert_eq!(b.local.has(&base).await, Ok(true));
     }
 
     #[tokio::test]

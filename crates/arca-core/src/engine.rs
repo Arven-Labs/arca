@@ -25,7 +25,7 @@ use crate::manifest::{
 use crate::merge::{common_ancestor, merge_files, reachable, Conflict, Side};
 use crate::object::{ObjectId, ObjectKind};
 use crate::replicate::{
-    replicate, replicate_budgeted, Budget, ReplicateReport, Verdict, MAX_PULL_BYTES,
+    replicate, replicate_budgeted, Budget, ReplicateReport, StartAt, Verdict, MAX_PULL_BYTES,
 };
 use crate::scan::{scan_class_with, Candidate, ScanFilter, Skipped, MAX_FILE_BYTES};
 use crate::seen::{Seen, MAX_SEEN};
@@ -462,6 +462,8 @@ pub struct Engine<S> {
     judged_seen: Mutex<Seen>,
     /// Teto de bytes de uma rodada de `pull` (`MAX_PULL_BYTES`); só os testes o baixam.
     pub(crate) pull_max_bytes: u64,
+    /// Por onde a classificação do `pull` começa na lista (aleatório; só os testes o fixam).
+    pull_start: StartAt,
 }
 
 impl<S: BlobStore> Engine<S> {
@@ -484,7 +486,15 @@ impl<S: BlobStore> Engine<S> {
             foreign_seen: Mutex::new(Seen::new(MAX_SEEN)),
             judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
             pull_max_bytes: MAX_PULL_BYTES,
+            pull_start: StartAt::Random,
         })
+    }
+
+    /// Fixa por onde a classificação do `pull` começa (os testes não podem depender do acaso).
+    #[cfg(test)]
+    pub(crate) fn with_pull_start(mut self, start: StartAt) -> Engine<S> {
+        self.pull_start = start;
+        self
     }
 
     /// Baixa o teto de bytes de uma rodada de `pull` (os testes não podem alocar 1 GiB).
@@ -837,6 +847,7 @@ impl<S: BlobStore> Engine<S> {
             &Budget {
                 max_bytes: self.pull_max_bytes,
                 judged: &self.judged_seen,
+                start: self.pull_start,
             },
         )
         .await?;
@@ -1428,6 +1439,7 @@ impl<S: BlobStore> Engine<S> {
             foreign_seen: Mutex::new(Seen::new(MAX_SEEN)),
             judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
             pull_max_bytes: self.pull_max_bytes,
+            pull_start: self.pull_start,
         };
         // uma trava só: pedi-la de novo (pelo `snapshot` do `next`) daria `Busy` contra mim mesmo
         let _state_lock = self.lock_state().await?;
