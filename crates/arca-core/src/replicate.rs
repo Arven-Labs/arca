@@ -357,7 +357,7 @@ fn start_offset(start: StartAt, len: usize) -> usize {
     }
     match start {
         StartAt::Zero => 0,
-        StartAt::Fixed(n) => n % len,
+        StartAt::Fixed(n) => n,
         StartAt::Random => {
             let mut bytes = [0u8; 8];
             match getrandom::fill(&mut bytes) {
