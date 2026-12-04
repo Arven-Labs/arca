@@ -345,7 +345,7 @@ async fn classify_foreign<A: BlobStore>(
                 continue;
             }
         }
-        budget.judged.lock().unwrap().insert(id);
+        let _ = (&budget.judged, id);
     }
 }
 
