@@ -1890,6 +1890,71 @@ mod tests {
         assert_eq!(second.foreign_epochs, vec![at(2, &newer)]);
     }
 
+    /// O destino que já tem o manifest próprio não gasta o orçamento de leitura relendo-o:
+    /// o filtro `have` tira o próprio da lista antes do orçamento. O controle é um destino que
+    /// não o tem: com o mesmo teto, ele gasta o orçamento no próprio e não chega à época nova.
+    #[tokio::test]
+    async fn a_manifest_the_destination_already_has_does_not_spend_the_read_budget() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, b, c) = (
+            Device::new(&tmp, "a", false),
+            Device::new(&tmp, "b", false),
+            Device::new(&tmp, "c", false),
+        );
+        let base = publish_base(&a, &remote).await;
+        // o blob corrompido continua ruim em toda rodada: os manifests ficam retidos sempre
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        corrupt_on_disk(&tmp, "remoto", &blob);
+        let newer = header_of_epoch(2, b"rotacao");
+        remote.put(&newer.0, &newer.1).await.unwrap();
+        // `b` já tem o manifest próprio (sem o blob, que a origem não consegue entregar)
+        let base_bytes = remote
+            .get(&base)
+            .await
+            .unwrap()
+            .expect("manifest na origem");
+        b.local.put(&base, &base_bytes).await.unwrap();
+        assert_eq!(b.local.has(&base).await, Ok(true));
+        assert_eq!(c.local.has(&base).await, Ok(false));
+        let from = Ordered {
+            inner: remote.clone(),
+            // o manifest da própria época vem antes da época nova e, lido, esgota o orçamento
+            order: vec![blob, base, newer.0],
+        };
+        let limit = stored_len(&remote, &base).await;
+        assert!(limit > 0 && base_bytes.len() as u64 == limit);
+
+        // controle: sem o manifest no destino, a leitura gasta o teto no próprio e para antes
+        // da época nova (a premissa que torna o teste de `b` capaz de falhar)
+        let control = c.engine.with_pull_limit(limit).pull(&from).await.unwrap();
+        assert_eq!(
+            (
+                control.foreign_epochs.clone(),
+                control.corrupt.clone(),
+                control.manifests_withheld,
+                control.byte_limit_reached
+            ),
+            (vec![], vec![blob], true, true),
+            "controle: {control:?}"
+        );
+
+        // com o manifest no destino, o próprio é pulado sem gastar orçamento: a época nova é
+        // lida e nada fica por ler
+        let report = b.engine.with_pull_limit(limit).pull(&from).await.unwrap();
+        assert_eq!(
+            (
+                report.foreign_epochs.clone(),
+                report.corrupt.clone(),
+                report.copied,
+                report.manifests_withheld,
+                report.byte_limit_reached
+            ),
+            (vec![at(2, &newer)], vec![blob], 0, true, false),
+            "{report:?}"
+        );
+    }
+
     #[test]
     fn the_random_start_stays_inside_the_list_and_does_vary() {
         assert_eq!(start_offset(StartAt::Random, 0), 0);
