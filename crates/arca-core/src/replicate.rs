@@ -9,8 +9,10 @@ use crate::backend::Backend;
 use crate::engine::ForeignEpoch;
 use crate::envelope::Header;
 use crate::object::{ObjectId, ObjectKind};
+use crate::seen::Seen;
 use crate::store::{verified_get, BlobStore, StoreError};
 use std::collections::HashSet;
+use std::sync::Mutex;
 
 /// O que uma chamada de `replicate` fez.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -34,10 +36,42 @@ pub struct ReplicateReport {
     /// abrem com a chave da época do dispositivo, ou seja, forjados ou de outro Vault): nunca
     /// gravados, e não retêm os demais manifests. O `replicate` cru não filtra e deixa isto vazio.
     pub forged: Vec<ObjectId>,
-    /// `true` se os manifests foram retidos porque algum blob foi pulado (corrompido ou não
-    /// entregue; sem a chave não dá para saber qual manifest o cita). **`Ok` com isto ligado
-    /// não é sucesso**: a rodada ficou incompleta e o consumidor não deve marcar "replicado".
+    /// `true` se algum manifest deixou de ser gravado por causa de blob ou de teto de bytes.
+    /// Blob pulado (corrompido ou não entregue; sem a chave não dá para saber qual manifest o
+    /// cita) ou blob que não coube no teto de bytes: **todos** os manifests ficam retidos.
+    /// Manifest que não coube no teto de bytes: ficam retidos só os que faltavam (os da lista
+    /// que vieram antes já foram gravados, e os blobs já estavam todos copiados). **`Ok` com isto
+    /// ligado não é sucesso**: a rodada ficou incompleta e o consumidor não deve marcar
+    /// "replicado".
     pub manifests_withheld: bool,
+    /// `true` se a rodada parou por causa do teto de bytes (`MAX_PULL_BYTES` no `Engine::pull`),
+    /// em um de dois pontos: o próximo objeto a gravar não cabia no que sobrou do teto
+    /// (`manifests_withheld` liga, como descrito lá), ou a leitura de manifests só para
+    /// classificar épocas (com os manifests retidos) chegou ao orçamento e sobraram manifests por
+    /// ler: a época nova entre eles pode não aparecer em `foreign_epochs` nesta rodada, e uma
+    /// rodada seguinte **pode** trazê-la, sem garantia. A gravação recomeça, na rodada seguinte,
+    /// do que o destino ainda não tem (idempotente). A classificação **não tem garantia de
+    /// progresso**: ela começa num ponto aleatório da lista e dá a volta (`classify_foreign`).
+    /// Ordem de grandeza: com `k` manifests cabendo no orçamento e `n` na lista, a chance de
+    /// um `Engine` novo alcançar a época nova numa rodada é cerca de `k / n` (`k >= 1` sempre:
+    /// o primeiro é lido antes da conferência do orçamento). Um backend hostil que controla a
+    /// ordem e o tamanho da lista pode deixá-la arbitrariamente pequena. O `Engine` que dura
+    /// avança: o que já foi julgado sai da lista (`foreign_seen` e `Budget::judged`, com teto
+    /// cada um). **`Ok` com isto ligado não é sucesso**, como em `manifests_withheld`.
+    ///
+    /// O teto limita o que é **gravado** e, em separado (um orçamento de leitura do mesmo
+    /// tamanho), o que é **lido para classificar**; este passa do orçamento por no máximo um
+    /// manifest (até `MAX_MANIFEST_OBJECT_BYTES`), porque ele é conferido antes de cada leitura.
+    /// Limites conhecidos, que ele **não** cobre: o objeto que não coube (já foi lido, e a
+    /// rodada seguinte o lê de novo) e os objetos lidos e descartados na fase de gravação
+    /// (`corrupt`, `malformed`, `forged`, `foreign_epochs`), que são baixados sem contar e,
+    /// exceto os de outra época já cacheados, de novo a cada rodada. Uma época estrangeira só
+    /// entra no cache negativo (`known`) se `epoch <= mine`, ou se já foi reconhecida, ou se
+    /// coube nas 256 pendências: fora disso é lida de novo, e gasta orçamento, a cada rodada.
+    /// Na leitura para classificar, um objeto que falha na leitura ou no hash também não conta.
+    /// A memória do que já foi julgado tem teto (`MAX_SEEN` ids por cache; passou dele, esquece
+    /// o mais antigo).
+    pub byte_limit_reached: bool,
     /// Manifests de **outra época** (maior ou menor) que o dispositivo não abre, classificados
     /// pelo cabeçalho em claro nesta rodada: **nunca gravados** (ADR 0018, item 2) e, mesmo com
     /// blobs retidos, ainda classificados. O cabeçalho não é autenticado: é dica, não fato.
@@ -65,8 +99,60 @@ pub(crate) async fn replicate<A: BlobStore, B: BlobStore>(
     from: &A,
     to: &B,
 ) -> Result<ReplicateReport, StoreError> {
-    replicate_filtered(from, to, |_| false, |_| Verdict::Accept).await
+    // o push não tem teto de bytes por rodada: a origem é o disco local, já limitado por objeto.
+    // Um blob local corrompido ainda retém os manifests, e `classify_foreign` roda: sem
+    // `classify` nada é estrangeiro e sem teto nem cache nada muda, só lê os manifests à toa
+    // (o `Seen::new(0)` não guarda nada)
+    let judged = Mutex::new(Seen::new(0));
+    let budget = Budget {
+        max_bytes: u64::MAX,
+        judged: &judged,
+        start: StartAt::Zero,
+    };
+    replicate_budgeted(from, to, |_| false, |_| Verdict::Accept, &budget).await
 }
+
+/// O teto de bytes de uma rodada de `replicate_budgeted` e a memória do que a leitura para
+/// classificar já julgou.
+pub(crate) struct Budget<'a> {
+    /// Teto de bytes gravados e, em separado, de bytes lidos para classificar.
+    pub(crate) max_bytes: u64,
+    /// Ids de manifests lidos para classificar que **não** são de outra época (da própria época,
+    /// aceitos ou forjados, ou malformados): o veredito depende só dos bytes (o id é o hash) e das
+    /// chaves do `Engine`, então não muda. Só memória, com teto (`MAX_SEEN`; passou dele, esquece o
+    /// mais antigo). Um `Engine` novo, como o do `begin_epoch`, nasce com ele vazio. Só a leitura
+    /// para classificar o consulta: a fase de gravação continua baixando de novo um forjado, como
+    /// antes.
+    pub(crate) judged: &'a Mutex<Seen>,
+    /// Por onde a leitura para classificar começa na lista (ver `classify_foreign`).
+    pub(crate) start: StartAt,
+}
+
+/// Onde, na lista de manifests por classificar, a leitura começa (e dá a volta até ali).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartAt {
+    /// Do primeiro da lista.
+    Zero,
+    /// Do `n`-ésimo (módulo o tamanho da lista): só os testes constroem isto.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Fixed(usize),
+    /// De um ponto aleatório (produção; a falha da fonte de aleatório vira `Zero`).
+    Random,
+}
+
+/// Teto de bytes de uma rodada de `Engine::pull` (1 GiB). **Valor de palpite, não medido**: não
+/// vem de medição de Vault real. Vale para os bytes **gravados** no destino e, com o mesmo
+/// tamanho e em separado, para os bytes de manifests **lidos só para classificar épocas** quando
+/// os manifests estão retidos. Ao estourar, a rodada para (`ReplicateReport::byte_limit_reached`)
+/// e a seguinte continua do que falta; o que o teto não cobre está nesse campo.
+pub(crate) const MAX_PULL_BYTES: u64 = 1024 * 1024 * 1024;
+
+// O primeiro objeto de uma rodada tem de caber, ou o `pull` nunca sai do lugar: vale para os dois
+// tetos de objeto, o do blob e o do manifest.
+const _: () = assert!(
+    MAX_PULL_BYTES >= crate::server::MAX_BLOB_OBJECT_BYTES
+        && MAX_PULL_BYTES >= crate::server::MAX_MANIFEST_OBJECT_BYTES
+);
 
 /// O que `Engine::pull` decide de um manifest de `from` (os bytes já são um envelope de manifest
 /// com o hash certo).
@@ -83,13 +169,28 @@ pub(crate) enum Verdict {
 
 /// Como `replicate`, mas só grava um manifest que `classify` aceitar. `known(id)` diz que o id
 /// já foi classificado antes como de outra época (cache negativo): nem é baixado de novo.
-/// `Engine::pull` usa isto com a chave do dispositivo (P-32, P-47b).
-pub(crate) async fn replicate_filtered<A: BlobStore, B: BlobStore>(
+/// `Engine::pull` usa isto com a chave do dispositivo (P-32, P-47b) e com o teto de bytes da
+/// rodada (`budget.max_bytes`, `MAX_PULL_BYTES`; os testes usam um teto pequeno).
+///
+/// O teto conta os bytes dos objetos **gravados** no destino (blobs e manifests): o que o
+/// destino já tinha, o que foi pulado e o que o `classify` recusou não contam. O objeto que não
+/// cabe no que sobrou do teto não é gravado e **encerra** a rodada (um objeto menor, mais
+/// adiante na lista, não é gravado no lugar dele): se foi um blob, nenhum manifest é gravado,
+/// pelo mesmo caminho de um blob pulado; se foi um manifest, os que faltam ficam para a próxima
+/// rodada. Com os manifests retidos, os que o destino não tem são lidos só para classificar
+/// épocas (`classify_foreign`), com um orçamento de leitura próprio, também de `max_bytes`, e
+/// o que já foi julgado não é lido de novo (`Budget::judged`). O objeto que não coube já foi
+/// lido da origem: a próxima rodada o lê de novo. Os outros limites conhecidos estão em
+/// `ReplicateReport::byte_limit_reached`.
+pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
     from: &A,
     to: &B,
     known: impl Fn(&ObjectId) -> bool,
     classify: impl Fn(&[u8]) -> Verdict,
+    budget: &Budget<'_>,
 ) -> Result<ReplicateReport, StoreError> {
+    let max_bytes = budget.max_bytes;
+    let mut copied_bytes: u64 = 0;
     let mut report = ReplicateReport::default();
     // Os manifests são listados ANTES de copiar os blobs: um manifest que a origem publicar
     // durante a rodada fica para a próxima, em vez de chegar sem os blobs que a lista de
@@ -100,14 +201,16 @@ pub(crate) async fn replicate_filtered<A: BlobStore, B: BlobStore>(
         (ObjectKind::Blob, from.list(ObjectKind::Blob).await?),
         (ObjectKind::Manifest, manifests),
     ] {
+        // blob pulado, ou rodada encerrada pelo teto de bytes antes de todos os blobs
         let blob_gap = !(report.corrupt.is_empty()
             && report.missing.is_empty()
-            && report.unreadable.is_empty());
+            && report.unreadable.is_empty())
+            || report.byte_limit_reached;
         let have: HashSet<ObjectId> = to.list(kind).await?.into_iter().collect();
         if kind == ObjectKind::Manifest && blob_gap {
             report.manifests_withheld = true;
             // nada é gravado, mas uma rotação não pode ficar escondida atrás de um blob ruim
-            classify_foreign(from, ids, &have, &known, &classify, &mut report).await;
+            classify_foreign(from, ids, &have, &known, &classify, budget, &mut report).await;
             break;
         }
         let mut seen = HashSet::new();
@@ -144,7 +247,18 @@ pub(crate) async fn replicate_filtered<A: BlobStore, B: BlobStore>(
                             }
                         }
                     }
+                    let len = bytes.len() as u64;
+                    if copied_bytes.saturating_add(len) > max_bytes {
+                        report.byte_limit_reached = true;
+                        // um blob que não coube vira `blob_gap` na volta dos manifests; um
+                        // manifest que não coube deixa os seguintes para a próxima rodada
+                        if kind == ObjectKind::Manifest {
+                            report.manifests_withheld = true;
+                        }
+                        break;
+                    }
                     to.put(&id, &bytes).await?;
+                    copied_bytes += len;
                     report.copied += 1;
                 }
                 // listado e não entregue: um blob assim pode ser citado por algum manifest
@@ -164,25 +278,92 @@ pub(crate) async fn replicate_filtered<A: BlobStore, B: BlobStore>(
 
 /// Com os manifests retidos (blob pulado), só lê os que o destino não tem e anota os de outra
 /// época. Falha de leitura de um manifest é ignorada: aqui nada é gravado nem acusado.
+///
+/// Lê no máximo `budget.max_bytes` de manifests (um orçamento só desta fase, que não desconta o
+/// que a fase de gravação já gastou: uma rotação não pode ficar escondida por o teto da gravação
+/// ter acabado). O orçamento é conferido **antes** de cada leitura, então o primeiro manifest
+/// sempre é lido e a rodada passa do orçamento em no máximo um manifest (até
+/// `MAX_MANIFEST_OBJECT_BYTES`). Ao chegar ao orçamento com manifests ainda por ler, liga
+/// `byte_limit_reached` e para: a época nova entre os que ficaram sem ler só aparece numa rodada
+/// seguinte.
+///
+/// A lista a ler é a de `ids` sem repetidos, sem o que o destino tem, sem o que o chamador já
+/// classificou como de outra época (`known`) e sem o que já foi julgado (`budget.judged`), **nesta
+/// ordem de pulos, e todos antes do orçamento**: um já julgado nunca liga `byte_limit_reached`.
+/// A leitura começa num ponto dessa lista dado por `budget.start` (aleatório em produção) e dá a
+/// volta até ele, cada id no máximo uma vez.
+///
+/// Por que a janela gira: o `judged` só vive no `Engine` que o criou, e o Warden cria um `Engine`
+/// por ciclo. Com um blob ruim persistente e manifests próprios que somam mais que o orçamento
+/// no começo da lista, uma leitura sempre do começo gastaria o orçamento neles em toda rodada e
+/// nunca chegaria à época nova. Começando num ponto aleatório, cada rodada tem alguma chance de
+/// chegar a ela. **Não é garantia**: o progresso entre rodadas, e entre `Engine`s novos, é
+/// probabilístico. Ordem de grandeza: com `k` manifests cabendo no orçamento (`k >= 1` sempre: o
+/// primeiro é lido antes da conferência) e `n` na lista, a chance por rodada de um `Engine` novo
+/// alcançar a época nova é cerca de `k / n`; um backend hostil que controla a ordem e o tamanho
+/// da lista pode torná-la arbitrariamente pequena. Num `Engine` que dura, o `judged` e o `known`
+/// tiram da lista o que já foi lido, então a leitura avança, mas só até os tetos deles
+/// (`MAX_SEEN` cada um).
+///
+/// O `known` do `Engine::pull` só recebe uma época estrangeira se `epoch <= mine`, ou se já foi
+/// reconhecida, ou se coube nas 256 pendências; fora disso ela é lida de novo, e gasta orçamento,
+/// a cada rodada. Malformado e próprio (aceito ou forjado) vão para `budget.judged`. Objeto que
+/// falha na leitura ou no hash não entra em nenhum e não gasta orçamento.
 async fn classify_foreign<A: BlobStore>(
     from: &A,
     ids: Vec<ObjectId>,
     have: &HashSet<ObjectId>,
     known: &impl Fn(&ObjectId) -> bool,
     classify: &impl Fn(&[u8]) -> Verdict,
+    budget: &Budget<'_>,
     report: &mut ReplicateReport,
 ) {
     let mut seen = HashSet::new();
-    for id in ids {
-        if !seen.insert(id) || have.contains(&id) || known(&id) {
-            continue;
+    let pending: Vec<ObjectId> = ids
+        .into_iter()
+        .filter(|id| {
+            seen.insert(*id)
+                && !have.contains(id)
+                && !known(id)
+                && !budget.judged.lock().unwrap().contains(id)
+        })
+        .collect();
+    let offset = start_offset(budget.start, pending.len());
+    let mut read_bytes: u64 = 0;
+    for id in pending[offset..].iter().chain(&pending[..offset]).copied() {
+        if read_bytes >= budget.max_bytes {
+            report.byte_limit_reached = true;
+            break;
         }
         let Ok(Some(bytes)) = verified_get(from, &id).await else {
             continue;
         };
+        read_bytes = read_bytes.saturating_add(bytes.len() as u64);
         if is_envelope_of(ObjectKind::Manifest, &bytes) {
             if let Verdict::Foreign(epoch) = classify(&bytes) {
                 report.foreign_epochs.push(ForeignEpoch { epoch, id });
+                continue;
+            }
+        }
+        budget.judged.lock().unwrap().insert(id);
+    }
+}
+
+/// O índice, em `0..len`, por onde a leitura de `classify_foreign` começa. Falha da fonte de
+/// aleatório: 0 (o `pull` não aborta por isso; só perde a rotação nesta rodada).
+fn start_offset(start: StartAt, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    match start {
+        StartAt::Zero => 0,
+        StartAt::Fixed(n) => n % len,
+        StartAt::Random => {
+            let mut bytes = [0u8; 8];
+            match getrandom::fill(&mut bytes) {
+                // o desvio do `%` é desprezível aqui: só escolhe por onde começar
+                Ok(()) => (u64::from_le_bytes(bytes) % len as u64) as usize,
+                Err(_) => 0,
             }
         }
     }
@@ -217,6 +398,7 @@ mod tests {
     use crate::disk::DiskStore;
     use crate::engine::{Engine, EngineError, MergeOutcome, Roots, Snapshot};
     use crate::envelope::{Alg, Header, NONCE_LEN};
+    use crate::server::MAX_BLOB_OBJECT_BYTES;
     use crate::store::Capabilities;
     use crate::testutil::TempDir;
     use crate::FORMAT_VERSION;
@@ -224,7 +406,7 @@ mod tests {
     use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     // ---------- ajudantes ----------
 
@@ -356,6 +538,7 @@ mod tests {
                 malformed: vec![],
                 forged: vec![],
                 manifests_withheld: false,
+                byte_limit_reached: false,
                 foreign_epochs: vec![]
             }
         );
@@ -374,6 +557,7 @@ mod tests {
                 malformed: vec![],
                 forged: vec![],
                 manifests_withheld: false,
+                byte_limit_reached: false,
                 foreign_epochs: vec![]
             }
         );
@@ -717,6 +901,201 @@ mod tests {
         assert_eq!(to.puts.lock().unwrap().len(), 1);
     }
 
+    // ---------- teto de bytes por rodada ----------
+
+    /// Bytes do objeto como são gravados: é o que o teto de bytes da rodada conta.
+    fn len_of(object: &(ObjectId, Vec<u8>)) -> u64 {
+        object.1.len() as u64
+    }
+
+    async fn budgeted<A: BlobStore, B: BlobStore>(
+        from: &A,
+        to: &B,
+        max_bytes: u64,
+    ) -> ReplicateReport {
+        let judged = Mutex::new(Seen::new(16));
+        let budget = Budget {
+            max_bytes,
+            judged: &judged,
+            start: StartAt::Zero,
+        };
+        replicate_budgeted(from, to, |_| false, |_| Verdict::Accept, &budget)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_byte_limit_stops_at_the_first_blob_that_does_not_fit_and_withholds_every_manifest()
+    {
+        let tmp = TempDir::new();
+        // três blobs do mesmo tamanho (`s`) e um manifest menor (`m`): os tamanhos diferem de
+        // propósito, para um teto que confunde um com o outro não passar por coincidência
+        let blobs: Vec<_> = (0..3u8)
+            .map(|i| object(ObjectKind::Blob, &[i; 100]))
+            .collect();
+        let manifest = object(ObjectKind::Manifest, b"m");
+        let (s, m) = (len_of(&blobs[0]), len_of(&manifest));
+        assert!(blobs.iter().all(|b| len_of(b) == s) && m < s);
+
+        // (teto, copiados, `byte_limit_reached`, `manifests_withheld`, blobs e manifests no destino)
+        let cases = [
+            (3 * s + m, (4, false, false, 3, 1)), // cabe tudo, no byte exato
+            (3 * s + m - 1, (3, true, true, 3, 0)), // falta 1 byte para o manifest
+            (3 * s, (3, true, true, 3, 0)),       // os blobs cabem; o manifest não
+            (3 * s - 1, (2, true, true, 2, 0)),   // falta 1 byte para o 3º blob
+            (2 * s, (2, true, true, 2, 0)),
+            (s - 1, (0, true, true, 0, 0)), // nem o 1º blob cabe
+            (0, (0, true, true, 0, 0)),
+        ];
+        let mut wrong = Vec::new();
+        for (n, (limit, expected)) in cases.into_iter().enumerate() {
+            let from = disk(&tmp, &format!("origem-{n}"));
+            let to = disk(&tmp, &format!("destino-{n}"));
+            put_all(&from, &blobs).await;
+            from.put(&manifest.0, &manifest.1).await.unwrap();
+
+            let report = budgeted(&from, &to, limit).await;
+            let got = (
+                report.copied,
+                report.byte_limit_reached,
+                report.manifests_withheld,
+                count(&to, ObjectKind::Blob).await,
+                count(&to, ObjectKind::Manifest).await,
+            );
+            if got != expected {
+                wrong.push(format!("teto {limit}: veio {got:?}, esperado {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_second_round_continues_where_the_byte_limit_stopped_and_a_third_copies_nothing() {
+        let tmp = TempDir::new();
+        let (from, to) = (disk(&tmp, "origem"), disk(&tmp, "destino"));
+        let blobs: Vec<_> = (0..4u8)
+            .map(|i| object(ObjectKind::Blob, &[i; 100]))
+            .collect();
+        let manifest = object(ObjectKind::Manifest, b"m");
+        put_all(&from, &blobs).await;
+        from.put(&manifest.0, &manifest.1).await.unwrap();
+        let s = len_of(&blobs[0]);
+
+        // 2,5 blobs: o teto não é múltiplo do tamanho de um blob
+        let first = budgeted(&from, &to, 2 * s + s / 2).await;
+        assert_eq!(
+            (
+                first.copied,
+                first.byte_limit_reached,
+                first.manifests_withheld
+            ),
+            (2, true, true)
+        );
+        assert_eq!(count(&to, ObjectKind::Blob).await, 2);
+        assert_eq!(to.has(&manifest.0).await, Ok(false));
+
+        let second = budgeted(&from, &to, u64::MAX).await;
+        assert_eq!(
+            (
+                second.copied,
+                second.already,
+                second.byte_limit_reached,
+                second.manifests_withheld
+            ),
+            (3, 2, false, false)
+        );
+        for (id, _) in blobs.iter().chain([&manifest]) {
+            assert_eq!(to.has(id).await, Ok(true), "{id}");
+        }
+
+        let third = budgeted(&from, &to, u64::MAX).await;
+        assert_eq!(
+            (third.copied, third.already, third.byte_limit_reached),
+            (0, 5, false)
+        );
+    }
+
+    /// Origem cuja `list` devolve uma ordem fixa: a do disco (`read_dir`) não é especificada.
+    struct Ordered {
+        inner: Backend,
+        order: Vec<ObjectId>,
+    }
+
+    impl BlobStore for Ordered {
+        async fn put(&self, id: &ObjectId, bytes: &[u8]) -> Result<(), StoreError> {
+            self.inner.put(id, bytes).await
+        }
+        async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
+            self.inner.get(id).await
+        }
+        async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
+            self.inner.has(id).await
+        }
+        async fn list(&self, kind: ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
+            Ok(self
+                .order
+                .iter()
+                .copied()
+                .filter(|id| id.kind == kind)
+                .collect())
+        }
+        async fn delete(&self, id: &ObjectId) -> Result<(), StoreError> {
+            self.inner.delete(id).await
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_smaller_blob_listed_after_one_that_does_not_fit_is_not_copied_in_its_place() {
+        let tmp = TempDir::new();
+        let inner = disk(&tmp, "origem");
+        let big = object(ObjectKind::Blob, &[1u8; 200]);
+        let small = object(ObjectKind::Blob, &[2u8; 10]);
+        put_all(&inner, &[big.clone(), small.clone()]).await;
+        let from = Ordered {
+            inner,
+            order: vec![big.0, small.0], // o grande vem primeiro
+        };
+        // com espaço para os dois, os dois são copiados: o efeito existe
+        let roomy = disk(&tmp, "destino-folgado");
+        assert_eq!(budgeted(&from, &roomy, u64::MAX).await.copied, 2);
+
+        // o teto cabe o pequeno e não cabe o grande
+        let limit = len_of(&small) + 1;
+        assert!(limit < len_of(&big));
+        let to = disk(&tmp, "destino");
+        let report = budgeted(&from, &to, limit).await;
+        assert_eq!((report.copied, report.byte_limit_reached), (0, true));
+        assert_eq!(to.has(&small.0).await, Ok(false));
+        assert_eq!(to.has(&big.0).await, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn a_blob_over_the_disk_cap_is_unreadable_not_corrupt_and_withholds_the_manifests() {
+        let tmp = TempDir::new();
+        let from = disk(&tmp, "origem");
+        let good = object(ObjectKind::Blob, b"bom");
+        let manifest = object(ObjectKind::Manifest, b"m");
+        put_all(&from, &[good.clone(), manifest.clone()]).await;
+        // o arquivo existe e é um byte maior que o teto do blob; o conteúdo (zeros, esparso)
+        // não importa: o disco não pode nem lê-lo
+        let huge = ObjectId::of(ObjectKind::Blob, b"gigante");
+        let file = fs::File::create(tmp.path().join("origem").join(huge.to_string())).unwrap();
+        file.set_len(MAX_BLOB_OBJECT_BYTES + 1).unwrap();
+        assert_eq!(from.has(&huge).await, Ok(true));
+        let to = disk(&tmp, "destino");
+
+        let report = replicate(&from, &to).await.unwrap();
+        assert_eq!(report.unreadable, vec![huge]);
+        assert!(report.corrupt.is_empty() && report.missing.is_empty());
+        assert!(report.manifests_withheld);
+        assert_eq!(report.copied, 1);
+        assert_eq!(to.has(&good.0).await, Ok(true));
+        assert_eq!(to.has(&manifest.0).await, Ok(false));
+    }
+
     // ---------- replica_status ----------
 
     #[tokio::test]
@@ -781,7 +1160,10 @@ mod tests {
             let (vault, config) = (base.join("vault"), base.join("config"));
             fs::create_dir_all(&vault).unwrap();
             fs::create_dir_all(&config).unwrap();
-            let mut engine = Engine::new(local.clone(), keys(), name).unwrap();
+            // a classificação começa sempre do primeiro da lista: os testes não dependem do acaso
+            let mut engine = Engine::new(local.clone(), keys(), name)
+                .unwrap()
+                .with_pull_start(StartAt::Zero);
             if with_state {
                 engine = engine.with_state(tmp.path().join(format!("{name}-estado.json")));
             }
@@ -1257,6 +1639,449 @@ mod tests {
         assert_eq!(b.local.has(&base).await, Ok(false));
         assert_eq!(b.local.has(&newer.0).await, Ok(false));
         assert_eq!(b.engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+    }
+
+    // ---------- teto de bytes por rodada, pelo `Engine::pull` ----------
+
+    /// O tamanho do objeto, como está no armazenamento.
+    async fn stored_len(store: &Backend, id: &ObjectId) -> u64 {
+        store.get(id).await.unwrap().unwrap().len() as u64
+    }
+
+    #[tokio::test]
+    async fn pull_stops_at_the_engines_byte_limit_keeps_the_manifests_and_a_round_with_room_finishes(
+    ) {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, mut b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let base = publish_base(&a, &remote).await;
+        assert_eq!(b.engine.pull_max_bytes, MAX_PULL_BYTES);
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        let blob_len = stored_len(&remote, &blob).await;
+
+        b.engine = b.engine.with_pull_limit(blob_len - 1); // nem o único blob cabe
+        let first = b.engine.pull(&remote).await.unwrap();
+        assert_eq!(
+            (
+                first.copied,
+                first.byte_limit_reached,
+                first.manifests_withheld
+            ),
+            (0, true, true)
+        );
+        assert_eq!(b.local.has(&blob).await, Ok(false));
+        assert_eq!(b.local.has(&base).await, Ok(false));
+
+        b.engine = b.engine.with_pull_limit(MAX_PULL_BYTES);
+        let second = b.engine.pull(&remote).await.unwrap();
+        assert_eq!(
+            (
+                second.copied,
+                second.byte_limit_reached,
+                second.manifests_withheld
+            ),
+            (2, false, false)
+        );
+        assert_eq!(b.local.has(&base).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn a_byte_limit_on_the_blobs_does_not_hide_a_newer_epoch() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, mut b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        // dois blobs do mesmo tamanho: o teto cabe um e não cabe o outro
+        write(&a.vault, "x.md", b"1");
+        write(&a.vault, "y.md", b"2");
+        let base = a.snapshot(1).await;
+        replicate(&a.local, &remote).await.unwrap();
+        let newer = header_of_epoch(2, b"rotacao");
+        remote.put(&newer.0, &newer.1).await.unwrap();
+        let blobs = remote.list(ObjectKind::Blob).await.unwrap();
+        assert_eq!(blobs.len(), 2);
+        let blob_len = stored_len(&remote, &blobs[0]).await;
+        assert_eq!(stored_len(&remote, &blobs[1]).await, blob_len);
+        let from = Ordered {
+            inner: remote.clone(),
+            order: vec![blobs[0], blobs[1], newer.0, base],
+        };
+
+        b.engine = b.engine.with_pull_limit(blob_len);
+        let report = b.engine.pull(&from).await.unwrap();
+        assert_eq!(
+            (
+                report.copied,
+                report.byte_limit_reached,
+                report.manifests_withheld
+            ),
+            (1, true, true)
+        );
+        // o orçamento da escrita acabou, e a época nova aparece mesmo assim
+        assert_eq!(report.foreign_epochs, vec![at(2, &newer)]);
+        assert_eq!(b.local.has(&newer.0).await, Ok(false));
+        assert_eq!(b.local.has(&base).await, Ok(false));
+        assert_eq!(b.engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+    }
+
+    #[tokio::test]
+    async fn a_manifest_over_the_byte_limit_delays_a_newer_epoch_listed_after_it_by_one_round() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, mut b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let base = publish_base(&a, &remote).await;
+        let newer = header_of_epoch(2, b"rotacao");
+        remote.put(&newer.0, &newer.1).await.unwrap();
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        let room = stored_len(&remote, &blob).await + stored_len(&remote, &base).await;
+        let from = Ordered {
+            inner: remote.clone(),
+            order: vec![blob, base, newer.0], // a época nova vem depois do manifest que estoura
+        };
+
+        b.engine = b.engine.with_pull_limit(room - 1); // o blob cabe; o manifest, por 1 byte, não
+        let first = b.engine.pull(&from).await.unwrap();
+        assert_eq!(
+            (
+                first.copied,
+                first.byte_limit_reached,
+                first.manifests_withheld
+            ),
+            (1, true, true)
+        );
+        assert_eq!(b.local.has(&blob).await, Ok(true));
+        assert_eq!(b.local.has(&base).await, Ok(false));
+        // o limite conhecido, FIXADO DE PROPÓSITO: a rodada parou antes de ler a época nova, que
+        // só aparece na seguinte. Melhorar isso (classificar o resto da lista mesmo depois do
+        // manifest que estourou) muda esta asserção: o teste tem de ser reescrito junto.
+        assert!(first.foreign_epochs.is_empty());
+
+        b.engine = b.engine.with_pull_limit(MAX_PULL_BYTES);
+        let second = b.engine.pull(&from).await.unwrap();
+        assert_eq!(
+            (
+                second.copied,
+                second.already,
+                second.byte_limit_reached,
+                second.manifests_withheld
+            ),
+            (1, 1, false, false)
+        );
+        assert_eq!(second.foreign_epochs, vec![at(2, &newer)]);
+        assert_eq!(b.local.has(&base).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn manifests_of_the_own_epoch_listed_first_do_not_hide_a_newer_epoch_from_later_rounds() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, mut b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let base = publish_base(&a, &remote).await;
+        // o blob corrompido continua ruim em toda rodada: os manifests ficam retidos sempre
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        corrupt_on_disk(&tmp, "remoto", &blob);
+        let (n2, n3) = (
+            header_of_epoch(2, b"rotacao-a"),
+            header_of_epoch(3, b"rotacao-b"),
+        );
+        put_all(&remote, &[n2.clone(), n3.clone()]).await;
+        let from = Ordered {
+            inner: remote.clone(),
+            // o manifest da própria época vem antes das épocas novas e gasta todo o orçamento
+            order: vec![blob, base, n2.0, n3.0],
+        };
+
+        let limit = stored_len(&remote, &base).await;
+        assert!(limit > len_of(&n2) && len_of(&n2) == len_of(&n3));
+        b.engine = b.engine.with_pull_limit(limit);
+        let first = b.engine.pull(&from).await.unwrap();
+        assert!(first.manifests_withheld && first.byte_limit_reached);
+        assert_eq!(b.engine.foreign_epochs().await, Ok(vec![]));
+
+        // a rodada 2 não pode repetir a 1: o manifest próprio já foi julgado, as duas épocas
+        // novas cabem no orçamento e não sobra nada por ler
+        let second = b.engine.pull(&from).await.unwrap();
+        assert_eq!(
+            (
+                second.foreign_epochs.clone(),
+                second.manifests_withheld,
+                second.byte_limit_reached
+            ),
+            (vec![at(2, &n2), at(3, &n3)], true, false)
+        );
+        assert_eq!(
+            b.engine.foreign_epochs().await,
+            Ok(vec![at(2, &n2), at(3, &n3)])
+        );
+    }
+
+    /// O Warden cria um `Engine` novo por ciclo: o cache do que já foi julgado nasce vazio e
+    /// não ajuda. Com um blob ruim persistente e manifests próprios que somam mais que o
+    /// orçamento listados antes da época nova, só o ponto de partida da leitura a alcança.
+    #[tokio::test]
+    async fn a_new_engine_each_round_reaches_a_newer_epoch_only_when_the_start_is_past_its_own_manifests(
+    ) {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        // três manifests próprios (três snapshots) e os blobs deles
+        let mut own = Vec::new();
+        for (now, content) in [(1, b"1"), (2, b"2"), (3, b"3")] {
+            write(&a.vault, "x.md", content);
+            own.push(a.snapshot(now).await);
+        }
+        replicate(&a.local, &remote).await.unwrap();
+        let blobs = remote.list(ObjectKind::Blob).await.unwrap();
+        corrupt_on_disk(&tmp, "remoto", &blobs[0]); // ruim em toda rodada: manifests retidos
+        let newer = header_of_epoch(2, b"rotacao");
+        remote.put(&newer.0, &newer.1).await.unwrap();
+        let limit = 100;
+        for id in &own {
+            assert!(stored_len(&remote, id).await >= limit);
+        }
+        assert!(len_of(&newer) < limit);
+        let from = Ordered {
+            inner: remote.clone(),
+            order: [blobs.clone(), own.clone(), vec![newer.0]].concat(),
+        };
+
+        // (início, a época nova aparece?): um início que cai antes dela não prova a rotação.
+        // A lista de manifests por classificar tem `len` itens (os próprios e a época nova).
+        // Em `Fixed(own.len())` a leitura começa na época nova e dá a volta: o que prova a volta
+        // (`.chain(&pending[..offset])`) é a condição `!report.byte_limit_reached` abaixo, porque
+        // sem ela a rodada acabaria depois da época nova, sem nada por ler.
+        let len = own.len() + 1;
+        let cases = [
+            (StartAt::Zero, false),
+            (StartAt::Zero, false), // outro `Engine` novo: nada muda
+            (StartAt::Fixed(1), false),
+            (StartAt::Fixed(own.len()), true), // o índice da época nova na lista de manifests
+            // 7 em 4: o `% len` o leva a 3; sem ele, `pending[7..]` entraria em pânico
+            (StartAt::Fixed(own.len() + len), true),
+        ];
+        let mut wrong = Vec::new();
+        for (start, appears) in cases {
+            let engine = Engine::new(b.local.clone(), keys(), "b")
+                .unwrap()
+                .with_pull_limit(limit)
+                .with_pull_start(start);
+            let report = engine.pull(&from).await.unwrap();
+            let found = engine.foreign_epochs().await.unwrap();
+            if report.foreign_epochs.contains(&at(2, &newer)) != appears
+                || found.contains(&at(2, &newer)) != appears
+                || !report.byte_limit_reached
+            {
+                wrong.push(format!("{start:?}: {report:?} {found:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+
+        // o filtro vem ANTES do deslocamento: o mesmo `Engine` (o cache de julgados fica) em
+        // duas rodadas. A 1ª começa em 0, lê o primeiro próprio e o julga. Na 2ª a lista é
+        // `[own1, own2, newer]` (3 itens), e `Fixed(2)` mira a época nova. Se o deslocamento
+        // fosse sobre os 4 ids da listagem, `Fixed(2)` cairia em `own2` e a época não apareceria
+        let mut engine = Engine::new(b.local.clone(), keys(), "b")
+            .unwrap()
+            .with_pull_limit(limit)
+            .with_pull_start(StartAt::Fixed(0));
+        let first = engine.pull(&from).await.unwrap();
+        assert!(first.foreign_epochs.is_empty() && first.byte_limit_reached);
+        engine = engine.with_pull_start(StartAt::Fixed(2));
+        let second = engine.pull(&from).await.unwrap();
+        assert_eq!(second.foreign_epochs, vec![at(2, &newer)]);
+    }
+
+    /// O destino que já tem o manifest próprio não gasta o orçamento de leitura relendo-o:
+    /// o filtro `have` tira o próprio da lista antes do orçamento. O controle é um destino que
+    /// não o tem: com o mesmo teto, ele gasta o orçamento no próprio e não chega à época nova.
+    #[tokio::test]
+    async fn a_manifest_the_destination_already_has_does_not_spend_the_read_budget() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, b, c) = (
+            Device::new(&tmp, "a", false),
+            Device::new(&tmp, "b", false),
+            Device::new(&tmp, "c", false),
+        );
+        let base = publish_base(&a, &remote).await;
+        // o blob corrompido continua ruim em toda rodada: os manifests ficam retidos sempre
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        corrupt_on_disk(&tmp, "remoto", &blob);
+        let newer = header_of_epoch(2, b"rotacao");
+        remote.put(&newer.0, &newer.1).await.unwrap();
+        // `b` já tem o manifest próprio (sem o blob, que a origem não consegue entregar)
+        let base_bytes = remote
+            .get(&base)
+            .await
+            .unwrap()
+            .expect("manifest na origem");
+        b.local.put(&base, &base_bytes).await.unwrap();
+        assert_eq!(b.local.has(&base).await, Ok(true));
+        assert_eq!(c.local.has(&base).await, Ok(false));
+        let from = Ordered {
+            inner: remote.clone(),
+            // o manifest da própria época vem antes da época nova e, lido, esgota o orçamento
+            order: vec![blob, base, newer.0],
+        };
+        let limit = stored_len(&remote, &base).await;
+        assert!(limit > 0 && base_bytes.len() as u64 == limit);
+
+        // controle: sem o manifest no destino, a leitura gasta o teto no próprio e para antes
+        // da época nova (a premissa que torna o teste de `b` capaz de falhar)
+        let control = c.engine.with_pull_limit(limit).pull(&from).await.unwrap();
+        assert_eq!(
+            (
+                control.foreign_epochs.clone(),
+                control.corrupt.clone(),
+                control.manifests_withheld,
+                control.byte_limit_reached
+            ),
+            (vec![], vec![blob], true, true),
+            "controle: {control:?}"
+        );
+
+        // com o manifest no destino, o próprio é pulado sem gastar orçamento: a época nova é
+        // lida e nada fica por ler
+        let report = b.engine.with_pull_limit(limit).pull(&from).await.unwrap();
+        assert_eq!(
+            (
+                report.foreign_epochs.clone(),
+                report.corrupt.clone(),
+                report.copied,
+                report.manifests_withheld,
+                report.byte_limit_reached
+            ),
+            (vec![at(2, &newer)], vec![blob], 0, true, false),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn the_random_start_stays_inside_the_list_and_does_vary() {
+        assert_eq!(start_offset(StartAt::Random, 0), 0);
+        assert_eq!(start_offset(StartAt::Random, 1), 0);
+        // 200 sorteios em 4 posições: a chance de um falso vermelho (todos iguais) é 4^-199
+        let seen: HashSet<usize> = (0..200).map(|_| start_offset(StartAt::Random, 4)).collect();
+        assert!(seen.iter().all(|n| *n < 4), "{seen:?}");
+        assert!(seen.len() > 1, "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn past_the_pending_cap_with_the_manifests_retained_the_rest_is_classified_later() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        publish_base(&a, &remote).await;
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        corrupt_on_disk(&tmp, "remoto", &blob);
+        let planted: Vec<_> = (0..300u32)
+            .map(|n| header_of_epoch(2, format!("forjado {n}").as_bytes()))
+            .collect();
+        put_all(&remote, &planted).await;
+
+        let report = b.engine.pull(&remote).await.unwrap();
+        assert!(report.manifests_withheld);
+        let first = b.engine.foreign_epochs().await.unwrap();
+        assert_eq!(first.len(), 256);
+
+        // os 44 que não coube nas pendências não podem ter ido para os "já julgados"
+        b.engine.acknowledge_foreign(&first).await.unwrap();
+        b.engine.pull(&remote).await.unwrap();
+        let rest = b.engine.foreign_epochs().await.unwrap();
+        assert_eq!(rest.len(), 44);
+        assert!(rest.iter().all(|f| !first.contains(f)));
+    }
+
+    #[tokio::test]
+    async fn a_judged_manifest_does_not_turn_on_the_flag_when_the_budget_is_already_spent() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, mut b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let judged = publish_base(&a, &remote).await;
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        corrupt_on_disk(&tmp, "remoto", &blob);
+        let newer = header_of_epoch(2, b"rotacao");
+        remote.put(&newer.0, &newer.1).await.unwrap();
+        let limit = len_of(&newer); // cada um dos dois manifests, sozinho, esgota o orçamento
+        assert!(stored_len(&remote, &judged).await >= limit);
+        b.engine = b.engine.with_pull_limit(limit);
+
+        // rodada 1: lê o próprio (julga) e esgota o orçamento antes da época nova
+        let first_order = Ordered {
+            inner: remote.clone(),
+            order: vec![blob, judged, newer.0],
+        };
+        let first = b.engine.pull(&first_order).await.unwrap();
+        assert!(first.byte_limit_reached && first.foreign_epochs.is_empty());
+
+        // rodada 2: a época nova esgota o orçamento e só sobra o já julgado, que é pulado antes
+        // da conferência do orçamento: nada ficou por ler, então o flag não liga
+        let second_order = Ordered {
+            inner: remote.clone(),
+            order: vec![blob, newer.0, judged],
+        };
+        let second = b.engine.pull(&second_order).await.unwrap();
+        assert_eq!(second.foreign_epochs, vec![at(2, &newer)]);
+        assert!(second.manifests_withheld && !second.byte_limit_reached);
+    }
+
+    #[tokio::test]
+    async fn a_forged_manifest_judged_while_withheld_is_still_reported_once_the_blob_is_fixed() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let base = publish_base(&a, &remote).await;
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        let good = remote.get(&blob).await.unwrap().unwrap();
+        corrupt_on_disk(&tmp, "remoto", &blob);
+        let forged = forged_manifest();
+        remote.put(&forged.0, &forged.1).await.unwrap();
+
+        // com o blob ruim, o forjado é lido só para classificar (e julgado): nada é reportado
+        let first = b.engine.pull(&remote).await.unwrap();
+        assert!(first.manifests_withheld && first.forged.is_empty());
+
+        // blob consertado: a fase de gravação não consulta o que foi julgado e acusa o forjado
+        remote.put(&blob, &good).await.unwrap();
+        let second = b.engine.pull(&remote).await.unwrap();
+        assert!(!second.manifests_withheld);
+        assert_eq!(second.forged, vec![forged.0]);
+        assert_eq!(b.local.has(&base).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn the_classification_reads_stop_at_the_byte_limit_and_the_next_round_continues() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, mut b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let base = publish_base(&a, &remote).await;
+        // o blob corrompido retém os manifests: nada é gravado, só classificado
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        corrupt_on_disk(&tmp, "remoto", &blob);
+        let (n2, n3) = (
+            header_of_epoch(2, b"rotacao-a"),
+            header_of_epoch(3, b"rotacao-b"),
+        );
+        put_all(&remote, &[n2.clone(), n3.clone()]).await;
+        let from = Ordered {
+            inner: remote.clone(),
+            order: vec![blob, n2.0, n3.0, base],
+        };
+
+        // cabe a leitura de um manifest de época nova (têm o mesmo tamanho), não a de dois
+        b.engine = b.engine.with_pull_limit(len_of(&n2));
+        assert_eq!(len_of(&n2), len_of(&n3));
+        let first = b.engine.pull(&from).await.unwrap();
+        assert_eq!(first.corrupt, vec![blob]);
+        assert!(first.manifests_withheld && first.byte_limit_reached);
+        assert_eq!(first.foreign_epochs, vec![at(2, &n2)]);
+
+        let second = b.engine.pull(&from).await.unwrap();
+        assert!(second.byte_limit_reached);
+        assert_eq!(second.foreign_epochs, vec![at(3, &n3)]);
+        assert_eq!(
+            b.engine.foreign_epochs().await,
+            Ok(vec![at(2, &n2), at(3, &n3)])
+        );
     }
 
     #[tokio::test]

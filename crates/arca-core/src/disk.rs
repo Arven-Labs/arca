@@ -3,9 +3,10 @@
 //! e arquivos `0o600`.
 
 use crate::object::{ObjectId, ObjectKind};
+use crate::server::{MAX_BLOB_OBJECT_BYTES, MAX_MANIFEST_OBJECT_BYTES};
 use crate::store::{BlobStore, Capabilities, StoreError};
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Cópia local dos objetos, sempre presente (ADR 0007).
@@ -50,24 +51,22 @@ impl BlobStore for DiskStore {
         blocking(move || write_atomic(&path, &bytes)).await
     }
 
+    /// Acima do teto do tipo (`MAX_BLOB_OBJECT_BYTES`, `MAX_MANIFEST_OBJECT_BYTES`, os mesmos do
+    /// hub e do S3) devolve `Unavailable(InvalidData)`, nunca `None`: o objeto existe, só não é
+    /// lido inteiro para a memória. Link, FIFO, soquete, dispositivo e pasta no lugar do objeto
+    /// são `None`; só o link não chega a ser aberto (`O_NOFOLLOW`): os outros são abertos com
+    /// `O_NONBLOCK` e descartados pelo tipo em `file.metadata()` (ver `open_object`).
     async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
         let path = self.path_of(id);
-        blocking(move || match fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => match fs::read(&path) {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e),
-            },
-            Ok(_) => Ok(None),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        })
-        .await
+        let cap = max_object_bytes(id.kind);
+        blocking(move || read_capped(&path, cap)).await
     }
 
+    /// Só arquivo regular, **sem seguir link** (`symlink_metadata`): o mesmo critério do `get`,
+    /// para `has == true` implicar que o `get` não devolve `None` por ser link.
     async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
         let path = self.path_of(id);
-        blocking(move || match fs::metadata(&path) {
+        blocking(move || match fs::symlink_metadata(&path) {
             Ok(meta) => Ok(meta.is_file()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
@@ -112,6 +111,73 @@ impl BlobStore for DiskStore {
             consistent_list: true,
         }
     }
+}
+
+fn max_object_bytes(kind: ObjectKind) -> u64 {
+    match kind {
+        ObjectKind::Blob => MAX_BLOB_OBJECT_BYTES,
+        ObjectKind::Manifest => MAX_MANIFEST_OBJECT_BYTES,
+    }
+}
+
+/// Abre o arquivo do objeto para leitura **sem seguir link** (`O_NOFOLLOW`), sem esperar um
+/// escritor (`O_NONBLOCK`: um FIFO no lugar do objeto não prende o `open`) e sem adotar um
+/// terminal de controle (`O_NOCTTY`: um dispositivo de terminal no lugar do objeto). Ausente,
+/// link (`ELOOP`) ou soquete Unix (`ENXIO`, que o `open` não abre): `None`. FIFO, dispositivo e
+/// pasta são abertos; o tipo é conferido por quem chama, no descritor aberto. **Verificado só no
+/// Linux** (o CI): em macOS e BSD o `open` de um soquete pode dar outro erro (`EOPNOTSUPP`) e o
+/// de um link, `EMLINK` no lugar de `ELOOP`; não foi conferido e cairia em `Err`, não em `None`.
+#[cfg(unix)]
+fn open_object(path: &Path) -> io::Result<Option<fs::File>> {
+    use rustix::fs::{open, Mode, OFlags};
+    use rustix::io::Errno;
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    match open(path, flags, Mode::empty()) {
+        Ok(fd) => Ok(Some(fs::File::from(fd))),
+        Err(e) if e == Errno::LOOP || e == Errno::NOENT || e == Errno::NXIO => Ok(None),
+        Err(e) => Err(io::Error::from(e)),
+    }
+}
+
+/// Fora do Unix: confere o tipo pelo nome e abre (sem a garantia contra a troca por link).
+#[cfg(not(unix))]
+fn open_object(path: &Path) -> io::Result<Option<fs::File>> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => match fs::File::open(path) {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        },
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Lê o arquivo inteiro, mas no máximo `cap` bytes: acima disso é `InvalidData`. O tipo e o
+/// tamanho vêm do descritor já aberto (`file.metadata()`), não do nome, então trocar o arquivo
+/// depois da conferência não muda o que é lido; a leitura para em `cap + 1`, então um arquivo
+/// que cresce depois da conferência também é recusado, sem ler o resto.
+fn read_capped(path: &Path, cap: u64) -> io::Result<Option<Vec<u8>>> {
+    let Some(file) = open_object(path)? else {
+        return Ok(None);
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let len = meta.len();
+    if len > cap {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // `len <= cap`, que cabe na memória: reserva o tamanho certo e evita crescer por dobra
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some(bytes))
 }
 
 /// Só o tipo do erro de E/S: a mensagem do sistema traz o caminho.
@@ -377,6 +443,149 @@ mod tests {
         std::fs::create_dir(s.root().join(id.to_string())).unwrap();
         assert_eq!(s.has(&id).await, Ok(false));
         assert_eq!(s.get(&id).await, Ok(None));
+    }
+
+    /// Cria o arquivo do objeto com `len` bytes sem gravá-los (esparso): só o tamanho importa.
+    fn sparse_object(s: &DiskStore, id: &ObjectId, len: u64) {
+        let file = std::fs::File::create(s.root().join(id.to_string())).unwrap();
+        file.set_len(len).unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_refuses_a_file_over_the_cap_of_its_kind_as_an_error_and_reads_one_at_the_cap() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let refused = Err(StoreError::Unavailable(ErrorKind::InvalidData));
+        // (tipo, tamanho do arquivo, esperado). O blob de `MAX_MANIFEST_OBJECT_BYTES + 1` fica
+        // entre os dois tetos: só passa se cada tipo tem o seu, e o manifest do mesmo tamanho não.
+        let cases = [
+            (
+                ObjectKind::Manifest,
+                MAX_MANIFEST_OBJECT_BYTES,
+                Ok(Some(MAX_MANIFEST_OBJECT_BYTES)),
+            ),
+            (
+                ObjectKind::Manifest,
+                MAX_MANIFEST_OBJECT_BYTES + 1,
+                refused.clone(),
+            ),
+            (
+                ObjectKind::Blob,
+                MAX_MANIFEST_OBJECT_BYTES + 1,
+                Ok(Some(MAX_MANIFEST_OBJECT_BYTES + 1)),
+            ),
+            (
+                ObjectKind::Blob,
+                MAX_BLOB_OBJECT_BYTES,
+                Ok(Some(MAX_BLOB_OBJECT_BYTES)),
+            ),
+            (ObjectKind::Blob, MAX_BLOB_OBJECT_BYTES + 1, refused),
+        ];
+        let mut wrong = Vec::new();
+        for (kind, size, expected) in cases {
+            // um id por caso: o arquivo de um não é herdado pelo seguinte
+            let id = ObjectId::of(kind, format!("{kind:?} {size}").as_bytes());
+            sparse_object(&s, &id, size);
+            // o objeto existe: a recusa não pode ser confundida com ausência
+            if s.has(&id).await != Ok(true) {
+                wrong.push(format!("{kind:?} {size}: o arquivo não existe para `has`"));
+            }
+            // só o tamanho é comparado: o `Debug` de 256 MiB de zeros não cabe numa falha
+            let got = s.get(&id).await.map(|o| o.map(|bytes| bytes.len() as u64));
+            if got != expected {
+                wrong.push(format!(
+                    "{kind:?} {size}: veio {got:?}, esperado {expected:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn get_does_not_follow_a_symlink_in_the_place_of_the_object() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let (id, bytes) = obj(ObjectKind::Blob, b"conteudo do alvo");
+        // o alvo é um arquivo de verdade fora do armazenamento; o link toma o lugar do objeto
+        let target = tmp.path().join("alvo");
+        std::fs::write(&target, &bytes).unwrap();
+        let link = s.root().join(id.to_string());
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // por esse caminho o conteúdo existe e é legível: só o `get` o recusa seguir
+        assert_eq!(std::fs::read(&link).unwrap(), bytes);
+
+        assert_eq!(s.get(&id).await, Ok(None));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn has_is_false_for_a_symlink_in_the_place_of_the_object_like_get_is_none() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let (id, bytes) = obj(ObjectKind::Blob, b"conteudo do alvo");
+        let target = tmp.path().join("alvo");
+        std::fs::write(&target, &bytes).unwrap();
+        let link = s.root().join(id.to_string());
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // por esse caminho o conteúdo existe: quem segue o link acharia o objeto
+        assert!(std::fs::metadata(&link).unwrap().is_file());
+
+        // um link não é objeto nem para o `has` nem para o `get` (o `merge` aceita o blob pelo
+        // `has`). `has == true` ainda não garante `get == Some`: acima do teto o `get` dá
+        // `Err(InvalidData)`, e o arquivo pode sumir entre as duas chamadas
+        assert_eq!(s.has(&id).await, Ok(false));
+        assert_eq!(s.get(&id).await, Ok(None));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn get_of_a_unix_socket_in_the_place_of_the_object_is_none() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let id = ObjectId::of(ObjectKind::Blob, b"socket");
+        // `bind` num nome curto (o caminho do objeto passa do limite de `sun_path` em alguns
+        // temporários) e `rename` para o lugar do objeto
+        let short = tmp.path().join("s");
+        let _listener = std::os::unix::net::UnixListener::bind(&short).unwrap();
+        let path = s.root().join(id.to_string());
+        std::fs::rename(&short, &path).unwrap();
+        assert!(!std::fs::symlink_metadata(&path).unwrap().is_file());
+
+        assert_eq!(s.get(&id).await, Ok(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn get_of_a_fifo_in_the_place_of_the_object_is_none_and_never_blocks() {
+        use rustix::fs::{mknodat, FileType, Mode, CWD};
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let id = ObjectId::of(ObjectKind::Blob, b"fifo");
+        let path = s.root().join(id.to_string());
+        mknodat(
+            CWD,
+            path.clone(),
+            FileType::Fifo,
+            Mode::RUSR | Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        assert!(!std::fs::metadata(&path).unwrap().is_file());
+
+        // o `get` roda em outra thread, com prazo: um `open` sem `O_NONBLOCK` num FIFO sem
+        // escritor ficaria preso para sempre e travaria o CI
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let _ = tx.send(runtime.block_on(s.get(&id)));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("o get ficou preso no FIFO");
+        assert_eq!(got, Ok(None));
     }
 
     // ---------- delete ----------

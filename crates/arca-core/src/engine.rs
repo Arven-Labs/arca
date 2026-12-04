@@ -24,7 +24,9 @@ use crate::manifest::{
 };
 use crate::merge::{common_ancestor, merge_files, reachable, Conflict, Side};
 use crate::object::{ObjectId, ObjectKind};
-use crate::replicate::{replicate, replicate_filtered, ReplicateReport, Verdict};
+use crate::replicate::{
+    replicate, replicate_budgeted, Budget, ReplicateReport, StartAt, Verdict, MAX_PULL_BYTES,
+};
 use crate::scan::{scan_class_with, Candidate, ScanFilter, Skipped, MAX_FILE_BYTES};
 use crate::seen::{Seen, MAX_SEEN};
 use crate::state::{descends, satisfied, DeviceState};
@@ -453,6 +455,15 @@ pub struct Engine<S> {
     foreign_memory: Mutex<ForeignAcks>,
     /// Cache negativo do `pull`: manifests de outra época já classificados (só memória, com teto).
     foreign_seen: Mutex<Seen>,
+    /// Manifests lidos pelo `pull` só para classificar que não são de outra época (veredito
+    /// `Accept`, `Forged` ou malformado): só memória, com teto, para a rodada seguinte não os ler
+    /// de novo (ver `replicate::Budget`). O veredito depende dos bytes e das chaves, que um
+    /// `Engine` não troca: o `begin_epoch` cria um `Engine` novo, com isto vazio.
+    judged_seen: Mutex<Seen>,
+    /// Teto de bytes de uma rodada de `pull` (`MAX_PULL_BYTES`); só os testes o baixam.
+    pub(crate) pull_max_bytes: u64,
+    /// Por onde a classificação do `pull` começa na lista (aleatório; só os testes o fixam).
+    pull_start: StartAt,
 }
 
 impl<S: BlobStore> Engine<S> {
@@ -473,7 +484,24 @@ impl<S: BlobStore> Engine<S> {
             scan_filters: Vec::new(),
             foreign_memory: Mutex::new(ForeignAcks::default()),
             foreign_seen: Mutex::new(Seen::new(MAX_SEEN)),
+            judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
+            pull_max_bytes: MAX_PULL_BYTES,
+            pull_start: StartAt::Random,
         })
+    }
+
+    /// Fixa por onde a classificação do `pull` começa (os testes não podem depender do acaso).
+    #[cfg(test)]
+    pub(crate) fn with_pull_start(mut self, start: StartAt) -> Engine<S> {
+        self.pull_start = start;
+        self
+    }
+
+    /// Baixa o teto de bytes de uma rodada de `pull` (os testes não podem alocar 1 GiB).
+    #[cfg(test)]
+    pub(crate) fn with_pull_limit(mut self, max_bytes: u64) -> Engine<S> {
+        self.pull_max_bytes = max_bytes;
+        self
     }
 
     /// Liga a proteção contra rollback: `snapshot`, `merge` e `apply` passam a consultar e a
@@ -517,7 +545,9 @@ impl<S: BlobStore> Engine<S> {
     /// (lida do cabeçalho, em claro) conta (P-24): as anteriores vão para `superseded`, sem
     /// serem abertas. Se a maior época é mais nova que a das chaves, `NeedsNewKey`. Um manifest
     /// ilegível da época que conta vai para `rejected` e nunca vira ponta; backend fora do ar
-    /// aborta (não é "ilegível").
+    /// aborta (não é "ilegível"). Um manifest acima do teto de leitura do armazenamento
+    /// (`MAX_MANIFEST_OBJECT_BYTES`, `Unavailable(InvalidData)`) é `rejected` com o id e não
+    /// aborta; qualquer outro `Unavailable` ainda aborta.
     pub async fn heads(&self) -> Result<Heads, EngineError> {
         let Loaded {
             readable,
@@ -551,6 +581,18 @@ impl<S: BlobStore> Engine<S> {
                     rejected.push(Rejected { id, error });
                 }
                 Ok(Read::OtherEpoch(epoch)) => others.push((id, epoch)),
+                // `Unavailable(InvalidData)` do armazenamento: o teto de leitura de um objeto
+                // (`DiskStore::get`, e também `HubStore::get` e `S3Store::get`, que devolvem o
+                // mesmo erro). Qualquer `InvalidData` do store é tratado como manifest ilegível:
+                // `rejected` com o id, como o corrompido, sem abortar a leitura dos demais. Isso
+                // inclui o HTTP 400 do hub ("o hub recusou o objeto", `check_status` em `hub.rs`),
+                // que também vira `InvalidData`, e não só o teto de leitura. O
+                // Warden usa `Engine<DiskStore>` no ciclo de sync e `Engine<HubStore>` no
+                // `verify` (`warden-sync/src/arca_sync.rs`, `arca_verify_with`): lá o manifest
+                // grande demais do hub também cai aqui, e o `verify` o lista em `rejected`
+                Err(
+                    error @ EngineError::Store(StoreError::Unavailable(io::ErrorKind::InvalidData)),
+                ) => rejected.push(Rejected { id, error }),
                 Err(e @ EngineError::Store(StoreError::Unavailable(_))) => return Err(e),
                 // sem época conhecida (corrompido, ausente, cabeçalho inválido)
                 Err(error) => rejected.push(Rejected { id, error }),
@@ -691,6 +733,8 @@ impl<S: BlobStore> Engine<S> {
         };
         match self.classify_manifest(&id).await {
             Ok(Read::Opened(manifest)) => loaded.readable.push((id, manifest)),
+            // acima do teto de leitura: como corrompido, o grafo fica como estava (ver `scan_manifests`)
+            Err(EngineError::Store(StoreError::Unavailable(io::ErrorKind::InvalidData))) => {}
             Err(e @ EngineError::Store(StoreError::Unavailable(_))) => return Err(e),
             _ => {}
         }
@@ -774,11 +818,25 @@ impl<S: BlobStore> Engine<S> {
     /// `apply` com `NeedsNewKey` até `acknowledge_foreign` (em arquivo com `with_state`, senão só
     /// na memória deste `Engine`). Toma a trava do estado: ocupado é `Busy`. É o único caminho
     /// público para trazer objetos de fora; o inverso é `push`.
+    ///
+    /// Uma rodada grava no máximo `MAX_PULL_BYTES` (1 GiB, valor de palpite) de objetos e, com
+    /// os manifests retidos, lê manifests só para classificar épocas até o mesmo orçamento:
+    /// este passa dele por no máximo um manifest (até `MAX_MANIFEST_OBJECT_BYTES`). Ver
+    /// `ReplicateReport::byte_limit_reached` para o que o teto não cobre. **`Ok` com
+    /// `byte_limit_reached` ou `manifests_withheld` ligado é rodada incompleta**: nenhum
+    /// manifest foi gravado sem os blobs que ele cita. Repetir o `pull` neste mesmo `Engine`
+    /// continua a gravação de onde a rodada parou (ela é idempotente). A classificação **não tem
+    /// garantia de progresso**: começa num ponto aleatório da lista, então cada rodada tem alguma
+    /// chance de chegar à época nova (o Warden cria um `Engine` por ciclo, que não lembra nada
+    /// do ciclo anterior); só o mesmo `Engine` lembra o que já leu, em memória e com teto. Com
+    /// `k` manifests cabendo no orçamento (`k >= 1`) e `n` na lista, a chance por rodada de um
+    /// `Engine` novo é cerca de `k / n`, e um backend hostil que controla a ordem e o tamanho da
+    /// lista pode torná-la arbitrariamente pequena.
     pub async fn pull<R: BlobStore>(&self, remote: &R) -> Result<ReplicateReport, EngineError> {
         // a trava do estado cobre a leitura, a rodada e a gravação da pendência (ADR 0018)
         let _state_lock = self.lock_state().await?;
         let mine = self.keys.epoch();
-        let report = replicate_filtered(
+        let report = replicate_budgeted(
             remote,
             &self.store,
             |id| self.foreign_seen.lock().unwrap().contains(id),
@@ -792,6 +850,11 @@ impl<S: BlobStore> Engine<S> {
                 }
                 Ok((header, _)) => Verdict::Foreign(header.key_epoch),
                 Err(_) => Verdict::Forged,
+            },
+            &Budget {
+                max_bytes: self.pull_max_bytes,
+                judged: &self.judged_seen,
+                start: self.pull_start,
             },
         )
         .await?;
@@ -1381,6 +1444,9 @@ impl<S: BlobStore> Engine<S> {
             scan_filters: self.scan_filters.clone(),
             foreign_memory: Mutex::new(ForeignAcks::default()),
             foreign_seen: Mutex::new(Seen::new(MAX_SEEN)),
+            judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
+            pull_max_bytes: self.pull_max_bytes,
+            pull_start: self.pull_start,
         };
         // uma trava só: pedi-la de novo (pelo `snapshot` do `next`) daria `Busy` contra mim mesmo
         let _state_lock = self.lock_state().await?;
@@ -1396,7 +1462,7 @@ impl<S: BlobStore> Engine<S> {
         // chamada: na primeira tentativa o `self.load()` ainda o pega, se a anotação ocorrer antes
         // dele; na retomada só o `next.load()` roda e a rotação passa nesta chamada (fail-open por
         // esta chamada; o próximo `pull` só o traz de volta se o remoto ainda o mostrar, porque o
-        // `foreign_seen` do `next` nasce vazio).
+        // `foreign_seen` do `next` nasce vazio; o `judged_seen` também).
         let inherited = self.foreign_memory.lock().unwrap().clone();
         *next.foreign_memory.lock().unwrap() = inherited;
         ensure_not_interrupted(roots)?;
@@ -2603,6 +2669,12 @@ mod tests {
     // ---------- new / heads ----------
 
     #[test]
+    fn a_new_engine_starts_the_pull_classification_at_a_random_point() {
+        let rig = Rig::new();
+        assert_eq!(rig.engine("pc").pull_start, StartAt::Random);
+    }
+
+    #[test]
     fn new_applies_the_manifest_device_rules() {
         let rig = Rig::new();
         for bad in ["", ".oculto", "a b", "ação", "a/b"] {
@@ -2817,6 +2889,56 @@ mod tests {
             })
         );
         assert_eq!(rig.count(ObjectKind::Manifest).await, 3);
+    }
+
+    #[tokio::test]
+    async fn a_manifest_file_over_the_cap_is_rejected_with_its_id_and_does_not_abort_heads() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        write(&vault, "a.md", b"1");
+        let eng = rig.engine("pc");
+        let (real, ..) = created(eng.snapshot(&vault_only(&vault), 1).await.unwrap());
+        // um arquivo esparso um byte acima do teto de manifest, no lugar de um objeto
+        let huge = ObjectId::of(ObjectKind::Manifest, b"gigante");
+        let file = fs::File::create(rig.store_dir().join(huge.to_string())).unwrap();
+        file.set_len(crate::server::MAX_MANIFEST_OBJECT_BYTES + 1)
+            .unwrap();
+
+        let heads = eng
+            .heads()
+            .await
+            .expect("o arquivo gigante não aborta heads");
+        assert_eq!(
+            heads.tips.iter().map(|tip| tip.id).collect::<Vec<_>>(),
+            [real]
+        );
+        assert_eq!(
+            heads.rejected,
+            [Rejected {
+                id: huge,
+                error: EngineError::Store(StoreError::Unavailable(io::ErrorKind::InvalidData))
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn another_unavailable_get_of_a_manifest_still_aborts_heads() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        let lag = LaggedList::new(&rig.store);
+        let eng = Engine::new(lag.clone(), keys(1), "pc").unwrap();
+        write(&vault, "a.md", b"1");
+        let (id, ..) = created(eng.snapshot(&vault_only(&vault), 1).await.unwrap());
+        assert_eq!(eng.heads().await.map(|h| h.tips.len()), Ok(1));
+
+        // só o `InvalidData` do teto vira `rejected`: qualquer outro `Unavailable` ainda aborta
+        lag.fail_get(&id);
+        assert_eq!(
+            eng.heads().await,
+            Err(EngineError::Store(StoreError::Unavailable(
+                io::ErrorKind::Other
+            )))
+        );
     }
 
     #[tokio::test]
