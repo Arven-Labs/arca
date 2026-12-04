@@ -590,10 +590,9 @@ impl<S: BlobStore> Engine<S> {
                 // Warden usa `Engine<DiskStore>` no ciclo de sync e `Engine<HubStore>` no
                 // `verify` (`warden-sync/src/arca_sync.rs`, `arca_verify_with`): lá o manifest
                 // grande demais do hub também cai aqui, e o `verify` o lista em `rejected`
-                Err(
-                    error @ EngineError::Store(StoreError::Unavailable(io::ErrorKind::InvalidData)),
-                ) => rejected.push(Rejected { id, error }),
-                Err(e @ EngineError::Store(StoreError::Unavailable(_))) => return Err(e),
+                Err(error @ EngineError::Store(StoreError::Unavailable(_))) => {
+                    rejected.push(Rejected { id, error })
+                }
                 // sem época conhecida (corrompido, ausente, cabeçalho inválido)
                 Err(error) => rejected.push(Rejected { id, error }),
             }
