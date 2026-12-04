@@ -1445,7 +1445,7 @@ impl<S: BlobStore> Engine<S> {
             foreign_memory: Mutex::new(ForeignAcks::default()),
             foreign_seen: Mutex::new(Seen::new(MAX_SEEN)),
             judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
-            pull_max_bytes: self.pull_max_bytes,
+            pull_max_bytes: MAX_PULL_BYTES,
             pull_start: self.pull_start,
         };
         // uma trava só: pedi-la de novo (pelo `snapshot` do `next`) daria `Busy` contra mim mesmo
