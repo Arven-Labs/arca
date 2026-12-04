@@ -318,15 +318,11 @@ async fn classify_foreign<A: BlobStore>(
     budget: &Budget<'_>,
     report: &mut ReplicateReport,
 ) {
+    let _ = have;
     let mut seen = HashSet::new();
     let pending: Vec<ObjectId> = ids
         .into_iter()
-        .filter(|id| {
-            seen.insert(*id)
-                && !have.contains(id)
-                && !known(id)
-                && !budget.judged.lock().unwrap().contains(id)
-        })
+        .filter(|id| seen.insert(*id) && !known(id) && !budget.judged.lock().unwrap().contains(id))
         .collect();
     let offset = start_offset(budget.start, pending.len());
     let mut read_bytes: u64 = 0;
