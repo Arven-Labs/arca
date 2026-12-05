@@ -84,7 +84,7 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
             };
             let rel = join(&prefix, name);
             match entry.kind {
-                ListedKind::Link => skip(&mut scan, rel, "symlink"),
+                ListedKind::Link => skip(&mut scan, rel, "not a regular file"),
                 // Dentro desta pasta o menor caminho possível é `rel` + `/` + 1 byte: se nem
                 // esse cabe no manifest, nenhum arquivo dela pode entrar, e descer só custaria
                 // reaberturas e memória (auditoria do #374, I-1). Falha fechada: a pasta
