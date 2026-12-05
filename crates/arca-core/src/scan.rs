@@ -89,7 +89,7 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
                 // esse cabe no manifest, nenhum arquivo dela pode entrar, e descer só custaria
                 // reaberturas e memória (auditoria do #374, I-1). Falha fechada: a pasta
                 // aparece em `skipped`, a classe não perde nada que o manifest aceitaria.
-                ListedKind::Folder if rel.len() + 2 > MAX_PATH_BYTES => {
+                ListedKind::Folder if rel.len() + 1 > MAX_PATH_BYTES => {
                     skip(&mut scan, rel, "folder path too long");
                 }
                 ListedKind::Folder => stack.push(rel),
