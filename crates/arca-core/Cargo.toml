@@ -7,6 +7,14 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 publish = false
+autotests = false
+
+[lib]
+test = false
+
+[[test]]
+name = "deep_path_snapshot"
+path = "tests/deep_path_snapshot.rs"
 
 [lints]
 workspace = true
