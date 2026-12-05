@@ -323,7 +323,7 @@ mod imp {
                 if matches!(name.to_bytes(), b"." | b"..") {
                     continue;
                 }
-                let st = statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                let st = statat(&self.fd, name, AtFlags::empty())?;
                 let kind = match FileType::from_raw_mode(st.st_mode) {
                     FileType::RegularFile => ListedKind::File {
                         len: u64::try_from(st.st_size).unwrap_or(0),
