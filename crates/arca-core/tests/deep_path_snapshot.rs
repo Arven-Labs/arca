@@ -118,7 +118,9 @@ fn build(vault: &Path, names: &[String]) -> io::Result<()> {
         fs::create_dir(name)?;
         std::env::set_current_dir(name)?;
     }
-    fs::write("f", b"x")
+    fs::write("f", b"x")?;
+    // um link ao lado do arquivo: o scan nunca o segue, vai para `skipped`
+    std::os::unix::fs::symlink("f", "l")
 }
 
 /// Tamanho do arquivo da ponta lido pelo caminho relativo à raiz da classe, se for arquivo.
@@ -145,6 +147,7 @@ fn remove(vault: &Path, names: &[String]) {
         depth += 1;
     }
     let _ = fs::remove_file("f");
+    let _ = fs::remove_file("l");
     for name in names[..depth].iter().rev() {
         let _ = std::env::set_current_dir("..");
         let _ = fs::remove_dir(name);
@@ -199,24 +202,21 @@ impl Row {
         )
     }
 
-    /// O que o `snapshot` deve devolver: funciona enquanto a pasta mais funda cabe em 4095 bytes
-    /// de caminho absoluto, e aborta com `InvalidFilename` a partir de 4096.
+    /// O que o `snapshot` deve devolver: o arquivo da ponta entra no manifest e o link ao lado
+    /// dele vai para `skipped`, seja qual for o comprimento do caminho absoluto da pasta mais
+    /// funda (o scan desce por pasta aberta, sem montar caminho absoluto).
     fn expected(&self) -> Outcome {
-        if self.deepest_dir_len <= MAX_ABSOLUTE_DIR_BYTES {
-            Outcome::Created {
-                files: 1,
-                leaf_in_manifest: true,
-                new_blobs: 1,
-                skipped: 0,
-            }
-        } else {
-            Outcome::Failed(EngineError::Io(io::ErrorKind::InvalidFilename))
+        Outcome::Created {
+            files: 1,
+            leaf_in_manifest: true,
+            new_blobs: 1,
+            skipped: 1,
         }
     }
 }
 
-/// Maior caminho absoluto de pasta que o scan consegue abrir, medido no CI: 4095 passou e 4096
-/// falhou (`dir_at_4095` e `dir_at_4096`).
+/// Maior caminho absoluto de pasta que o scan antigo conseguia abrir, medido no CI: 4095 passou e
+/// 4096 falhou. Os casos acima dele são os que o scan novo tem de aguentar.
 const MAX_ABSOLUTE_DIR_BYTES: usize = 4095;
 
 struct Case {
@@ -329,6 +329,17 @@ async fn a_deep_folder_is_snapshotted_or_aborts_as_measured() {
         .map(|(name, len)| format!("{name} não ficou com a pasta mais funda em {len}"))
         .collect();
     assert!(misplaced.is_empty(), "{misplaced:#?}\n{table:#?}");
+
+    // o teste só vale se exercita caminhos acima do limite que o scan antigo aguentava
+    let above_the_old_limit = rows
+        .iter()
+        .filter(|r| r.deepest_dir_len > MAX_ABSOLUTE_DIR_BYTES)
+        .count();
+    assert!(
+        above_the_old_limit >= 3,
+        "esperava 3 casos (A_1byte, B_100x40 e dir_at_4096) acima de {MAX_ABSOLUTE_DIR_BYTES} \
+         bytes, achei {above_the_old_limit}: {table:#?}"
+    );
 
     let wrong: Vec<String> = rows
         .iter()
