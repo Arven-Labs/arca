@@ -310,8 +310,11 @@ mod imp {
 
         /// As entradas desta pasta (sem `.` e `..`), cada uma com o tipo visto por `statat` sem
         /// seguir link, na ordem do sistema de arquivos. Não monta caminho: `name` é só o
-        /// componente, então não há limite de profundidade nem de `PATH_MAX`. Erro ao listar ou
-        /// ao olhar uma entrada (inclusive uma que sumiu no meio) sobe, não vira "ausente".
+        /// componente, então o `PATH_MAX` não se aplica. Erro ao olhar uma entrada (inclusive uma
+        /// que sumiu entre a leitura e o `statat`) sobe, não vira "ausente". Se a própria pasta
+        /// foi removida depois de aberta, o `rustix` do Linux devolve `ENOENT`; no backend libc
+        /// (macOS) a listagem sai vazia, sem erro (lido no código do `rustix` 1.1.6 pelo
+        /// revisor, não testado).
         pub(crate) fn list(&self) -> io::Result<Vec<Listed>> {
             let mut listed = Vec::new();
             for entry in Dir::read_from(&self.fd)? {

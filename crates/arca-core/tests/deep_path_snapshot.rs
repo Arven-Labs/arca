@@ -29,7 +29,8 @@
 
 use arca_core::disk::DiskStore;
 use arca_core::engine::{Engine, EngineError, Roots, Snapshot};
-use arca_core::manifest::validate_path;
+use arca_core::manifest::{validate_path, Class};
+use arca_core::scan::scan_class;
 use arca_core::{EpochKeys, VaultKey};
 use std::fs;
 use std::io;
@@ -177,7 +178,7 @@ struct Row {
     rel_len: usize,
     /// Caminho absoluto da raiz da classe, em bytes.
     root_len: usize,
-    /// Caminho absoluto da pasta mais funda, em bytes: é o que o `read_dir` do scan recebe.
+    /// Caminho absoluto da pasta mais funda, em bytes (o scan antigo o passava inteiro ao kernel).
     deepest_dir_len: usize,
     /// O arquivo da ponta existe, é arquivo e tem 1 byte, lido pelo caminho relativo (nos casos
     /// em que o manifest recusa o caminho nem o kernel o resolve: vale "a árvore montou").
@@ -186,6 +187,9 @@ struct Row {
     manifest_accepts_path: bool,
     /// O caso quer que o manifest aceite o caminho do arquivo da ponta.
     fits_manifest: bool,
+    /// Só nos casos em que o manifest recusa: o que `scan_class` pulou, como (bytes do caminho
+    /// relativo, motivo).
+    scan_skips: Vec<(usize, &'static str)>,
     /// Depois da limpeza a pasta da classe ficou vazia (a limpeza não falhou em silêncio).
     vault_empty_after_cleanup: bool,
     outcome: Outcome,
@@ -205,6 +209,17 @@ impl Row {
             self.vault_empty_after_cleanup,
             self.outcome
         )
+    }
+
+    /// O que `scan_class` deve ter pulado nos casos em que o manifest recusa o arquivo da ponta:
+    /// só a pasta que não comporta arquivo válido (caminho relativo = pastas, `rel_len - 2`), com
+    /// o motivo próprio; nem o arquivo nem o link dentro dela são vistos.
+    fn expected_scan_skips(&self) -> Vec<(usize, &'static str)> {
+        if self.fits_manifest {
+            Vec::new()
+        } else {
+            vec![(self.rel_len - 2, "folder path too long")]
+        }
     }
 
     /// O que o `snapshot` deve devolver: o arquivo da ponta entra no manifest e o link ao lado
@@ -249,7 +264,8 @@ async fn run(case: &Case) -> Row {
     // relativo; acima disso (o manifest aceita 4096) basta a árvore ter montado, porque o
     // `build` criou o arquivo da ponta por nome relativo, de pasta em pasta
     let leaf_found = built.is_ok() && (rel.len() > 4095 || leaf_len(&lab.vault, &rel) == Some(1));
-    // aqui o diretório atual já é a raiz da classe, e o `snapshot` só usa caminhos absolutos
+    // o diretório atual é o da pasta mais funda (ou a raiz da classe), mas o `snapshot` só usa
+    // caminhos absolutos e descritores, nunca o diretório atual
     let outcome = if leaf_found {
         match lab.engine.snapshot(&lab.roots(), 1).await {
             Ok(Snapshot::Created {
@@ -269,6 +285,18 @@ async fn run(case: &Case) -> Row {
     } else {
         Outcome::NotBuildable(format!("{:?}", built.err().map(|e| e.kind())))
     };
+    let scan_skips = if case.fits_manifest {
+        Vec::new()
+    } else {
+        scan_class(Class::Vault, &lab.vault)
+            .map(|scan| {
+                scan.skipped
+                    .iter()
+                    .map(|s| (s.path.len(), s.reason))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     remove(&lab.vault, &names);
     let vault_empty_after_cleanup =
         fs::read_dir(&lab.vault).is_ok_and(|mut entries| entries.next().is_none());
@@ -280,6 +308,7 @@ async fn run(case: &Case) -> Row {
         deepest_dir_len: root_len + 1 + dirs_len,
         leaf_found,
         fits_manifest: case.fits_manifest,
+        scan_skips,
         manifest_accepts_path: validate_path(&rel).is_ok(),
         vault_empty_after_cleanup,
         outcome,
@@ -287,7 +316,7 @@ async fn run(case: &Case) -> Row {
 }
 
 #[tokio::test]
-async fn a_deep_folder_is_snapshotted_or_aborts_as_measured() {
+async fn a_deep_folder_is_snapshotted_whatever_the_absolute_path_length() {
     let cases = [
         // controle: o cenário monta e o snapshot funciona em geral
         Case {
@@ -369,21 +398,41 @@ async fn a_deep_folder_is_snapshotted_or_aborts_as_measured() {
     assert!(misplaced.is_empty(), "{misplaced:#?}\n{table:#?}");
 
     // o teste só vale se exercita caminhos acima do limite que o scan antigo aguentava
-    let above_the_old_limit = rows
+    let above_the_old_limit: Vec<&str> = rows
         .iter()
         .filter(|r| r.deepest_dir_len > MAX_ABSOLUTE_DIR_BYTES)
-        .count();
+        .map(|r| r.name)
+        .collect();
     assert!(
-        above_the_old_limit >= 2,
-        "esperava ao menos 2 casos (A_1byte e dir_at_4096; o B_100x40 depende do prefixo da \
-         pasta temporária) acima de {MAX_ABSOLUTE_DIR_BYTES} bytes, achei \
-         {above_the_old_limit}: {table:#?}"
+        ["A_1byte", "dir_at_4096"]
+            .iter()
+            .all(|name| above_the_old_limit.contains(name)),
+        "A_1byte e dir_at_4096 têm de passar de {MAX_ABSOLUTE_DIR_BYTES} bytes (o B_100x40 \
+         depende do prefixo da pasta temporária), mas só passaram {above_the_old_limit:?}: \
+         {table:#?}"
     );
+
+    // os dois lados do limite do manifest: o arquivo da ponta com exatamente 4096 bytes (pastas
+    // com 4094, a pasta é percorrida) e com 4097 (pastas com 4095, a pasta é pulada)
+    let rel_pins = [("file_rel_4096", 4096), ("dirs_rel_4095", 4097)];
+    let rel_misplaced: Vec<String> = rel_pins
+        .iter()
+        .filter(|(name, len)| !rows.iter().any(|r| r.name == *name && r.rel_len == *len))
+        .map(|(name, len)| format!("{name} não ficou com o caminho do arquivo em {len}"))
+        .collect();
+    assert!(rel_misplaced.is_empty(), "{rel_misplaced:#?}\n{table:#?}");
 
     let wrong: Vec<String> = rows
         .iter()
-        .filter(|r| r.outcome != r.expected())
-        .map(|r| format!("{} (esperado {:?})", r.describe(), r.expected()))
+        .filter(|r| r.outcome != r.expected() || r.scan_skips != r.expected_scan_skips())
+        .map(|r| {
+            format!(
+                "{} (esperado {:?}; skips do scan esperados {:?})",
+                r.describe(),
+                r.expected(),
+                r.expected_scan_skips()
+            )
+        })
         .collect();
     assert!(
         wrong.is_empty(),
