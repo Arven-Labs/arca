@@ -336,9 +336,10 @@ async fn a_deep_folder_is_snapshotted_or_aborts_as_measured() {
         .filter(|r| r.deepest_dir_len > MAX_ABSOLUTE_DIR_BYTES)
         .count();
     assert!(
-        above_the_old_limit >= 3,
-        "esperava 3 casos (A_1byte, B_100x40 e dir_at_4096) acima de {MAX_ABSOLUTE_DIR_BYTES} \
-         bytes, achei {above_the_old_limit}: {table:#?}"
+        above_the_old_limit >= 2,
+        "esperava ao menos 2 casos (A_1byte e dir_at_4096; o B_100x40 depende do prefixo da \
+         pasta temporária) acima de {MAX_ABSOLUTE_DIR_BYTES} bytes, achei \
+         {above_the_old_limit}: {table:#?}"
     );
 
     let wrong: Vec<String> = rows
