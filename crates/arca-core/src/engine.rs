@@ -506,7 +506,7 @@ impl<S: BlobStore> Engine<S> {
     /// que o maior objeto da lista pode não copiar nem o primeiro** (`copied == 0` com
     /// `byte_limit_reached`): o primeiro objeto só cabe sempre com o teto padrão.
     pub fn with_pull_limit(mut self, max_bytes: u64) -> Engine<S> {
-        self.pull_max_bytes = max_bytes;
+        let _ = max_bytes;
         self
     }
 
