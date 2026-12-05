@@ -245,10 +245,11 @@ async fn run(case: &Case) -> Row {
     let rel = format!("{}/f", names.join("/"));
 
     let built = build(&lab.vault, &names);
-    // acima de 4096 bytes nem o kernel resolve o caminho relativo inteiro: aí basta a árvore ter
-    // montado (o `build` criou o arquivo da ponta por nome relativo)
+    // o kernel só resolve um caminho de até 4095 bytes (`PATH_MAX` conta o NUL), mesmo o
+    // relativo; acima disso (o manifest aceita 4096) basta a árvore ter montado, porque o
+    // `build` criou o arquivo da ponta por nome relativo, de pasta em pasta
     let leaf_found =
-        built.is_ok() && (!case.fits_manifest || leaf_len(&lab.vault, &rel) == Some(1));
+        built.is_ok() && (rel.len() > 4095 || leaf_len(&lab.vault, &rel) == Some(1));
     // aqui o diretório atual já é a raiz da classe, e o `snapshot` só usa caminhos absolutos
     let outcome = if leaf_found {
         match lab.engine.snapshot(&lab.roots(), 1).await {
