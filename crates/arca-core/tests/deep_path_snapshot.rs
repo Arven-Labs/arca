@@ -1,14 +1,13 @@
 //! Investigação do P-45 (3): uma pasta com caminho fundo (o manifest aceita até 4096 bytes de
 //! caminho, `MAX_PATH_BYTES`) faz o `snapshot` abortar com `ENAMETOOLONG`?
 //!
-//! DEFEITO CONHECIDO, P-45 (3) em `project/PENDING.md`. Ao corrigir o scan, `expected()` passa a
-//! devolver sempre `Created`; os `pins` e a premissa continuam valendo. Não use `#[ignore]`.
-//!
-//! A hipótese vinha de leitura de código. A varredura (`scan.rs`) desce com `fs::read_dir(&dir)`
-//! sobre o caminho **absoluto** de cada pasta. O limite medido (4095 passa, 4096 falha) COINCIDE
-//! com o `PATH_MAX` do Linux (4096, contando o NUL), mas o código do kernel não foi lido: é
-//! coincidência medida, não fato afirmado. Já a leitura do arquivo (`read_beneath`, em
-//! `engine.rs`) desce por `openat` de um componente por vez a partir da raiz da classe.
+//! P-45 (3) em `project/PENDING.md`, corrigido: a varredura (`scan.rs`) desce por descritor
+//! (`Folder::list` e `Folder::open_beneath`, `openat` de um componente por vez), como já fazia a
+//! leitura do arquivo (`read_beneath`, em `engine.rs`), e não monta mais o caminho absoluto. Antes
+//! ela usava `fs::read_dir(&dir)` sobre o caminho absoluto de cada pasta, e o limite medido (4095
+//! passava, 4096 falhava) COINCIDIA com o `PATH_MAX` do Linux (4096, contando o NUL); o código do
+//! kernel não foi lido, então era coincidência medida, não fato afirmado. `expected()` devolve
+//! sempre `Created`, os `pins` e a premissa continuam valendo. Não use `#[ignore]`.
 //!
 //! O teste monta, para cada caso, uma árvore de pastas aninhadas com um arquivo na ponta e roda o
 //! `snapshot` do `Engine` de verdade. A árvore é criada com `chdir` e nomes relativos, porque um
@@ -17,20 +16,21 @@
 //! cenário. Cada caso afirma a **premissa** (o arquivo da ponta existe, com 1 byte, lido pelo
 //! caminho relativo) antes de aceitar o resultado do `snapshot`.
 //!
-//! Resultado medido no CI (Linux, raiz da classe com 35 bytes): o aborto **existe**. Com o caminho
-//! absoluto da pasta mais funda em 4095 bytes o `snapshot` funciona; com 4096 ou mais ele devolve
-//! `EngineError::Io(InvalidFilename)` (é o `ErrorKind` que o Rust dá ao `ENAMETOOLONG`; o erro do
-//! `Engine` guarda só o `kind`, então o número do errno não aparece aqui). O que decide é o
-//! comprimento do caminho **absoluto**, que soma o prefixo da pasta do usuário ao caminho
-//! relativo que o manifest valida (até 4096): o mesmo caminho relativo passa numa raiz curta e
-//! aborta numa raiz longa. O teste fixa esse comportamento; ele não o aprova.
+//! Medido no CI ANTES da correção (Linux, raiz da classe com 35 bytes, run 47525803025): o aborto
+//! existia. Com o caminho absoluto da pasta mais funda em 4095 bytes o `snapshot` funcionava; com
+//! 4096 ou mais devolvia `EngineError::Io(InvalidFilename)` (é o `ErrorKind` que o Rust dá ao
+//! `ENAMETOOLONG`; o erro do `Engine` guarda só o `kind`, então o número do errno não aparece
+//! aqui). O que decidia era o comprimento do caminho **absoluto**, que soma o prefixo da pasta do
+//! usuário ao caminho relativo que o manifest valida (até 4096): o mesmo caminho relativo passava
+//! numa raiz curta e abortava numa raiz longa.
 //!
 //! Só Linux: o limite do caminho é outro no macOS e no Windows.
 #![cfg(target_os = "linux")]
 
 use arca_core::disk::DiskStore;
 use arca_core::engine::{Engine, EngineError, Roots, Snapshot};
-use arca_core::manifest::validate_path;
+use arca_core::manifest::{validate_path, Class};
+use arca_core::scan::scan_class;
 use arca_core::{EpochKeys, VaultKey};
 use std::fs;
 use std::io;
@@ -114,11 +114,15 @@ fn chain(rel_len: usize, comp: usize) -> Vec<String> {
 /// relativos ao diretório atual.
 fn build(vault: &Path, names: &[String]) -> io::Result<()> {
     std::env::set_current_dir(vault)?;
+    // um arquivo na raiz, para o scan nunca ficar vazio mesmo quando a pasta funda é pulada
+    fs::write("top", b"y")?;
     for name in names {
         fs::create_dir(name)?;
         std::env::set_current_dir(name)?;
     }
-    fs::write("f", b"x")
+    fs::write("f", b"x")?;
+    // um link ao lado do arquivo: o scan nunca o segue, vai para `skipped`
+    std::os::unix::fs::symlink("f", "l")
 }
 
 /// Tamanho do arquivo da ponta lido pelo caminho relativo à raiz da classe, se for arquivo.
@@ -145,11 +149,13 @@ fn remove(vault: &Path, names: &[String]) {
         depth += 1;
     }
     let _ = fs::remove_file("f");
+    let _ = fs::remove_file("l");
     for name in names[..depth].iter().rev() {
         let _ = std::env::set_current_dir("..");
         let _ = fs::remove_dir(name);
     }
     let _ = std::env::set_current_dir(vault);
+    let _ = fs::remove_file("top");
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -172,12 +178,18 @@ struct Row {
     rel_len: usize,
     /// Caminho absoluto da raiz da classe, em bytes.
     root_len: usize,
-    /// Caminho absoluto da pasta mais funda, em bytes: é o que o `read_dir` do scan recebe.
+    /// Caminho absoluto da pasta mais funda, em bytes (o scan antigo o passava inteiro ao kernel).
     deepest_dir_len: usize,
-    /// O arquivo da ponta existe, é arquivo e tem 1 byte, lido pelo caminho relativo.
+    /// O arquivo da ponta existe, é arquivo e tem 1 byte, lido pelo caminho relativo (nos casos
+    /// em que o manifest recusa o caminho nem o kernel o resolve: vale "a árvore montou").
     leaf_found: bool,
     /// O manifest aceitaria o caminho relativo (`validate_path`, o mesmo que o scan usa).
     manifest_accepts_path: bool,
+    /// O caso quer que o manifest aceite o caminho do arquivo da ponta.
+    fits_manifest: bool,
+    /// Só nos casos em que o manifest recusa: o que `scan_class` pulou, como (bytes do caminho
+    /// relativo, motivo).
+    scan_skips: Vec<(usize, &'static str)>,
     /// Depois da limpeza a pasta da classe ficou vazia (a limpeza não falhou em silêncio).
     vault_empty_after_cleanup: bool,
     outcome: Outcome,
@@ -199,30 +211,45 @@ impl Row {
         )
     }
 
-    /// O que o `snapshot` deve devolver: funciona enquanto a pasta mais funda cabe em 4095 bytes
-    /// de caminho absoluto, e aborta com `InvalidFilename` a partir de 4096.
-    fn expected(&self) -> Outcome {
-        if self.deepest_dir_len <= MAX_ABSOLUTE_DIR_BYTES {
-            Outcome::Created {
-                files: 1,
-                leaf_in_manifest: true,
-                new_blobs: 1,
-                skipped: 0,
-            }
+    /// O que `scan_class` deve ter pulado nos casos em que o manifest recusa o arquivo da ponta:
+    /// só a pasta que não comporta arquivo válido (caminho relativo = pastas, `rel_len - 2`), com
+    /// o motivo próprio; nem o arquivo nem o link dentro dela são vistos.
+    fn expected_scan_skips(&self) -> Vec<(usize, &'static str)> {
+        if self.fits_manifest {
+            Vec::new()
         } else {
-            Outcome::Failed(EngineError::Io(io::ErrorKind::InvalidFilename))
+            vec![(self.rel_len - 2, "folder path too long")]
+        }
+    }
+
+    /// O que o `snapshot` deve devolver: o arquivo da ponta entra no manifest e o link ao lado
+    /// dele vai para `skipped`, seja qual for o comprimento do caminho absoluto da pasta mais
+    /// funda (o scan desce por pasta aberta, sem montar caminho absoluto).
+    ///
+    /// Se o caminho do arquivo da ponta passa do que o manifest aceita, a pasta que não comporta
+    /// nenhum arquivo válido é pulada inteira (1 skip, o link dentro dela nem é visto) e só o
+    /// arquivo da raiz entra.
+    fn expected(&self) -> Outcome {
+        let files = if self.fits_manifest { 2 } else { 1 };
+        Outcome::Created {
+            files,
+            leaf_in_manifest: self.fits_manifest,
+            new_blobs: files,
+            skipped: 1,
         }
     }
 }
 
-/// Maior caminho absoluto de pasta que o scan consegue abrir, medido no CI: 4095 passou e 4096
-/// falhou (`dir_at_4095` e `dir_at_4096`).
+/// Maior caminho absoluto de pasta que o scan antigo conseguia abrir, medido no CI: 4095 passou e
+/// 4096 falhou. Os casos acima dele são os que o scan novo tem de aguentar.
 const MAX_ABSOLUTE_DIR_BYTES: usize = 4095;
 
 struct Case {
     name: &'static str,
     /// Os nomes das pastas, dado o comprimento (bytes) do caminho absoluto da raiz da classe.
     names: fn(usize) -> Vec<String>,
+    /// O manifest aceita o caminho do arquivo da ponta (`<pastas>/f`, até 4096 bytes).
+    fits_manifest: bool,
 }
 
 async fn run(case: &Case) -> Row {
@@ -233,8 +260,12 @@ async fn run(case: &Case) -> Row {
     let rel = format!("{}/f", names.join("/"));
 
     let built = build(&lab.vault, &names);
-    let leaf_found = built.is_ok() && leaf_len(&lab.vault, &rel) == Some(1);
-    // aqui o diretório atual já é a raiz da classe, e o `snapshot` só usa caminhos absolutos
+    // o kernel só resolve um caminho de até 4095 bytes (`PATH_MAX` conta o NUL), mesmo o
+    // relativo; acima disso (o manifest aceita 4096) basta a árvore ter montado, porque o
+    // `build` criou o arquivo da ponta por nome relativo, de pasta em pasta
+    let leaf_found = built.is_ok() && (rel.len() > 4095 || leaf_len(&lab.vault, &rel) == Some(1));
+    // o diretório atual é o da pasta mais funda (ou a raiz da classe), mas o `snapshot` só usa
+    // caminhos absolutos e descritores, nunca o diretório atual
     let outcome = if leaf_found {
         match lab.engine.snapshot(&lab.roots(), 1).await {
             Ok(Snapshot::Created {
@@ -254,6 +285,18 @@ async fn run(case: &Case) -> Row {
     } else {
         Outcome::NotBuildable(format!("{:?}", built.err().map(|e| e.kind())))
     };
+    let scan_skips = if case.fits_manifest {
+        Vec::new()
+    } else {
+        scan_class(Class::Vault, &lab.vault)
+            .map(|scan| {
+                scan.skipped
+                    .iter()
+                    .map(|s| (s.path.len(), s.reason))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     remove(&lab.vault, &names);
     let vault_empty_after_cleanup =
         fs::read_dir(&lab.vault).is_ok_and(|mut entries| entries.next().is_none());
@@ -264,6 +307,8 @@ async fn run(case: &Case) -> Row {
         root_len,
         deepest_dir_len: root_len + 1 + dirs_len,
         leaf_found,
+        fits_manifest: case.fits_manifest,
+        scan_skips,
         manifest_accepts_path: validate_path(&rel).is_ok(),
         vault_empty_after_cleanup,
         outcome,
@@ -271,31 +316,49 @@ async fn run(case: &Case) -> Row {
 }
 
 #[tokio::test]
-async fn a_deep_folder_is_snapshotted_or_aborts_as_measured() {
+async fn a_deep_folder_is_snapshotted_whatever_the_absolute_path_length() {
     let cases = [
         // controle: o cenário monta e o snapshot funciona em geral
         Case {
             name: "control",
             names: |_| chain(26, 8),
+            fits_manifest: true,
         },
         // A: componentes de 1 byte; caminho relativo do arquivo com 4089 bytes
         Case {
             name: "A_1byte",
             names: |_| chain(4087, 1),
+            fits_manifest: true,
         },
         // B: 40 níveis de 100 bytes; o caminho absoluto depende do prefixo da pasta temporária
         Case {
             name: "B_100x40",
             names: |_| chain(4039, 100),
+            fits_manifest: true,
         },
         // a pasta mais funda com 4095 e com 4096 bytes de caminho absoluto, em qualquer prefixo
         Case {
             name: "dir_at_4095",
             names: |root_len| chain(4095 - root_len - 1, 100),
+            fits_manifest: true,
         },
         Case {
             name: "dir_at_4096",
             names: |root_len| chain(4096 - root_len - 1, 100),
+            fits_manifest: true,
+        },
+        // o limite do manifest (4096 bytes de caminho relativo): o arquivo da ponta com
+        // exatamente 4096 entra (pastas com 4094)...
+        Case {
+            name: "file_rel_4096",
+            names: |_| chain(4094, 2),
+            fits_manifest: true,
+        },
+        // ...e com pastas de 4095 o arquivo teria 4097: a pasta é pulada inteira, sem descer
+        Case {
+            name: "dirs_rel_4095",
+            names: |_| chain(4095, 2),
+            fits_manifest: false,
         },
     ];
     let mut rows = Vec::new();
@@ -308,7 +371,11 @@ async fn a_deep_folder_is_snapshotted_or_aborts_as_measured() {
     // premissa: a árvore montou, o arquivo da ponta existe e o manifest aceitaria o caminho
     let not_premise: Vec<String> = rows
         .iter()
-        .filter(|r| !r.leaf_found || !r.manifest_accepts_path || r.rel_len > 4096)
+        .filter(|r| {
+            !r.leaf_found
+                || r.manifest_accepts_path != r.fits_manifest
+                || (r.fits_manifest && r.rel_len > 4096)
+        })
         .map(Row::describe)
         .collect();
     assert!(
@@ -330,16 +397,48 @@ async fn a_deep_folder_is_snapshotted_or_aborts_as_measured() {
         .collect();
     assert!(misplaced.is_empty(), "{misplaced:#?}\n{table:#?}");
 
+    // o teste só vale se exercita caminhos acima do limite que o scan antigo aguentava
+    let above_the_old_limit: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.deepest_dir_len > MAX_ABSOLUTE_DIR_BYTES)
+        .map(|r| r.name)
+        .collect();
+    assert!(
+        ["A_1byte", "dir_at_4096"]
+            .iter()
+            .all(|name| above_the_old_limit.contains(name)),
+        "A_1byte e dir_at_4096 têm de passar de {MAX_ABSOLUTE_DIR_BYTES} bytes (o B_100x40 \
+         depende do prefixo da pasta temporária), mas só passaram {above_the_old_limit:?}: \
+         {table:#?}"
+    );
+
+    // os dois lados do limite do manifest: o arquivo da ponta com exatamente 4096 bytes (pastas
+    // com 4094, a pasta é percorrida) e com 4097 (pastas com 4095, a pasta é pulada)
+    let rel_pins = [("file_rel_4096", 4096), ("dirs_rel_4095", 4097)];
+    let rel_misplaced: Vec<String> = rel_pins
+        .iter()
+        .filter(|(name, len)| !rows.iter().any(|r| r.name == *name && r.rel_len == *len))
+        .map(|(name, len)| format!("{name} não ficou com o caminho do arquivo em {len}"))
+        .collect();
+    assert!(rel_misplaced.is_empty(), "{rel_misplaced:#?}\n{table:#?}");
+
     let wrong: Vec<String> = rows
         .iter()
-        .filter(|r| r.outcome != r.expected())
-        .map(|r| format!("{} (esperado {:?})", r.describe(), r.expected()))
+        .filter(|r| r.outcome != r.expected() || r.scan_skips != r.expected_scan_skips())
+        .map(|r| {
+            format!(
+                "{} (esperado {:?}; skips do scan esperados {:?})",
+                r.describe(),
+                r.expected(),
+                r.expected_scan_skips()
+            )
+        })
         .collect();
     assert!(
         wrong.is_empty(),
-        "DEFEITO CONHECIDO, P-45 (3) em project/PENDING.md. Ao corrigir o scan, `expected()` \
-         passa a devolver sempre `Created`; os `pins` e a premissa continuam valendo. Não use \
-         #[ignore]. Resultado diferente do medido: {wrong:#?}"
+        "P-45 (3): o `snapshot` de uma árvore funda tem de gravar o arquivo da ponta e pular o \
+         link, qualquer que seja o comprimento do caminho absoluto. Não use #[ignore]. \
+         Resultado diferente do esperado: {wrong:#?}"
     );
 
     let not_cleaned: Vec<String> = rows

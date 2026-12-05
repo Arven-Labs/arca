@@ -7230,11 +7230,10 @@ mod tests {
     // O candidato é montado à mão, como o `scan` o viu; o disco já está diferente (a troca
     // acontece entre a varredura e a leitura).
 
-    fn seen_by_scan(root: &Path, rel: &str) -> Candidate {
+    fn seen_by_scan(rel: &str) -> Candidate {
         Candidate {
             class: Class::Vault,
             path: rel.to_string(),
-            abs: root.join(rel),
             len: 1,
         }
     }
@@ -7245,7 +7244,7 @@ mod tests {
         let vault = rig.dir("vault");
         write(&vault, "sub/a.md", b"conteudo");
         let mut skipped = Vec::new();
-        let data = read_file(&seen_by_scan(&vault, "sub/a.md"), &vault, &mut skipped)
+        let data = read_file(&seen_by_scan("sub/a.md"), &vault, &mut skipped)
             .await
             .unwrap();
         assert_eq!(
@@ -7260,7 +7259,7 @@ mod tests {
         let rig = Rig::new();
         let vault = rig.dir("vault");
         let mut skipped = Vec::new();
-        let data = read_file(&seen_by_scan(&vault, "a.md"), &vault, &mut skipped)
+        let data = read_file(&seen_by_scan("a.md"), &vault, &mut skipped)
             .await
             .unwrap();
         assert!(data.is_none());
@@ -7277,7 +7276,7 @@ mod tests {
         write(&outside, "id_ed25519", b"chave privada");
         std::os::unix::fs::symlink(outside.join("id_ed25519"), vault.join("a.md")).unwrap();
         let mut skipped = Vec::new();
-        let data = read_file(&seen_by_scan(&vault, "a.md"), &vault, &mut skipped)
+        let data = read_file(&seen_by_scan("a.md"), &vault, &mut skipped)
             .await
             .unwrap();
         assert!(data.is_none(), "leu o alvo do link: {data:?}");
@@ -7294,7 +7293,7 @@ mod tests {
         write(&outside, "a.md", b"segredo de fora da raiz");
         std::os::unix::fs::symlink(&outside, vault.join("sub")).unwrap();
         let mut skipped = Vec::new();
-        let data = read_file(&seen_by_scan(&vault, "sub/a.md"), &vault, &mut skipped)
+        let data = read_file(&seen_by_scan("sub/a.md"), &vault, &mut skipped)
             .await
             .unwrap();
         assert!(data.is_none(), "leu fora da raiz: {data:?}");
@@ -7316,7 +7315,7 @@ mod tests {
             let _ = fs::write(fifo, b"x");
         });
         let mut skipped = Vec::new();
-        let data = read_file(&seen_by_scan(&vault, "a.md"), &vault, &mut skipped)
+        let data = read_file(&seen_by_scan("a.md"), &vault, &mut skipped)
             .await
             .unwrap();
         assert!(data.is_none(), "leu o FIFO: {data:?}");
@@ -7335,7 +7334,7 @@ mod tests {
             .set_len(MAX_FILE_BYTES + 1)
             .unwrap();
         let mut skipped = Vec::new();
-        let data = read_file(&seen_by_scan(&vault, "a.md"), &vault, &mut skipped)
+        let data = read_file(&seen_by_scan("a.md"), &vault, &mut skipped)
             .await
             .unwrap();
         assert!(data.is_none());
