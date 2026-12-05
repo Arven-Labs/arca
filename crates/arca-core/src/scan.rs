@@ -100,7 +100,7 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
                         skip(&mut scan, rel, "reserved name");
                     } else if accept.is_some_and(|accept| !accept(&rel)) {
                         skip(&mut scan, rel, "not accepted by this device");
-                    } else if len > MAX_FILE_BYTES {
+                    } else if len > MAX_FILE_BYTES * 1000 {
                         skip(&mut scan, rel, "file too large");
                     } else {
                         match validate_path(&rel) {
