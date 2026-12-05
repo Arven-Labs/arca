@@ -70,11 +70,11 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
     // teto de comprimento do caminho **relativo** (o do manifest) limita isso a ~2048 níveis.
     let mut stack = vec![String::new()];
     while let Some(prefix) = stack.pop() {
-        let folder = Folder::open_beneath(root, Path::new(&prefix)).map_err(|e| match e {
-            // uma pasta vista na listagem virou link ou arquivo antes de abrir: nunca se segue
-            OpenError::NotAFolder => io::Error::from(io::ErrorKind::NotADirectory),
-            OpenError::Io(e) => e,
-        })?;
+        let folder = match Folder::open_beneath(root, Path::new(&prefix)) {
+            Ok(folder) => folder,
+            Err(OpenError::NotAFolder) => continue,
+            Err(OpenError::Io(e)) => return Err(e),
+        };
         for entry in folder.list()? {
             let name = entry.name;
             let Some(name) = name.to_str() else {
