@@ -2,6 +2,13 @@
 
 Mais recente no topo.
 
+### 2026-12-05 — Sessão 174 (individual: `Engine::with_pull_limit` público, para o P187 do Warden)
+
+- **O que aconteceu:** depois de o Warden subir o `rev` para `05a9474` (warden#418 e #419), a troca de chave dele ficou com um limite: ela apaga a réplica antes do `pull` e, com hub acima do teto de 1 GiB por rodada, nunca termina (P187, item 1, lido no código, não medido). O conserto é repetir o `pull` no mesmo `Engine` (documentado, `engine.rs`), e a causa nunca foi reproduzida; para o Warden prová-lo é preciso baixar o teto. Este PR só tira o `#[cfg(test)]` de `with_pull_limit` (agora `pub`, com doc) e acrescenta `tests/pull_limit_public.rs`. Decisão do dono: "só o item 1" e "o arca expõe o teto" (plano aprovado).
+- **Teste de caracterização** (o comportamento já existia e `replicate.rs` o cobre por dentro): quatro blobs e um manifest no remoto, teto de 2 vezes o maior objeto; a 1ª rodada para no teto (`byte_limit_reached` e `manifests_withheld`, sem manifest local) e repetir no mesmo `Engine` termina em 3 rodadas ou mais, com `copied` total igual a 5 e a ponta igual à do remoto. Não há rodada vermelha por asserção (sem o `pub` o arquivo nem compila: conta como "não deu para rodar").
+- **Risco**: o knob vira API pública, e qualquer consumidor pode baixar o teto de uma rodada (mais rodadas, mais lento); `Ok` com o teto atingido continua sendo rodada incompleta, então a falha fechada não muda.
+- **Correção de registro**: o P-45 dizia "falta o Warden chamar o `count_near_cap`"; o Warden não usa o `S3Store` (`grep` vazio), então a linha foi corrigida, e "falta o Warden tratar `byte_limit_reached`" está feito (warden#419).
+
 ### 2026-12-05 — Sessão 173 (individual: P-45 (3), scan por descritor, arca#374)
 
 - **O que aconteceu:** com o aborto já reproduzido (Sessão 171), a etapa 0 mediu o efeito dominó (arca#372, fechado): `apply` aguenta caminho fundo; `restore` e `list_kept` falham com raiz longa. O dono escolheu a abordagem A (scan por descritor, sem pular nada) e o escopo **só o scan**. Testes primeiro, controle arca#373 (fechado): run `47525803025`, `3a9ae57`, só `A_1byte` e `dir_at_4096` caíram por asserção (`Failed(Io(InvalidFilename))`). Implementação `9eb1255`: `Folder::list` (`dirfd.rs`) e `scan.rs` reescrito; `Candidate.abs` removido (ninguém o lia).

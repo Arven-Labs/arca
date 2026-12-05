@@ -497,9 +497,15 @@ impl<S: BlobStore> Engine<S> {
         self
     }
 
-    /// Baixa o teto de bytes de uma rodada de `pull` (os testes não podem alocar 1 GiB).
-    #[cfg(test)]
-    pub(crate) fn with_pull_limit(mut self, max_bytes: u64) -> Engine<S> {
+    /// Troca o teto de bytes que uma rodada de `pull` grava (padrão: `MAX_PULL_BYTES`, 1 GiB, valor
+    /// de palpite). Os testes não podem alocar 1 GiB, e quem repete o `pull` até acabar (o Warden,
+    /// na troca de chave) precisa prová-lo com um teto baixo.
+    ///
+    /// Baixar o teto só traz mais rodadas incompletas (`ReplicateReport::byte_limit_reached`): `Ok`
+    /// com o teto atingido continua sendo rodada incompleta, nunca um sucesso a mais. **Um teto menor
+    /// que o maior objeto da lista pode não copiar nem o primeiro** (`copied == 0` com
+    /// `byte_limit_reached`): o primeiro objeto só cabe sempre com o teto padrão.
+    pub fn with_pull_limit(mut self, max_bytes: u64) -> Engine<S> {
         self.pull_max_bytes = max_bytes;
         self
     }
