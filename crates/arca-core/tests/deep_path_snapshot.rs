@@ -113,6 +113,8 @@ fn chain(rel_len: usize, comp: usize) -> Vec<String> {
 /// relativos ao diretório atual.
 fn build(vault: &Path, names: &[String]) -> io::Result<()> {
     std::env::set_current_dir(vault)?;
+    // um arquivo na raiz, para o scan nunca ficar vazio mesmo quando a pasta funda é pulada
+    fs::write("top", b"y")?;
     for name in names {
         fs::create_dir(name)?;
         std::env::set_current_dir(name)?;
@@ -152,6 +154,7 @@ fn remove(vault: &Path, names: &[String]) {
         let _ = fs::remove_dir(name);
     }
     let _ = std::env::set_current_dir(vault);
+    let _ = fs::remove_file("top");
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -176,10 +179,13 @@ struct Row {
     root_len: usize,
     /// Caminho absoluto da pasta mais funda, em bytes: é o que o `read_dir` do scan recebe.
     deepest_dir_len: usize,
-    /// O arquivo da ponta existe, é arquivo e tem 1 byte, lido pelo caminho relativo.
+    /// O arquivo da ponta existe, é arquivo e tem 1 byte, lido pelo caminho relativo (nos casos
+    /// em que o manifest recusa o caminho nem o kernel o resolve: vale "a árvore montou").
     leaf_found: bool,
     /// O manifest aceitaria o caminho relativo (`validate_path`, o mesmo que o scan usa).
     manifest_accepts_path: bool,
+    /// O caso quer que o manifest aceite o caminho do arquivo da ponta.
+    fits_manifest: bool,
     /// Depois da limpeza a pasta da classe ficou vazia (a limpeza não falhou em silêncio).
     vault_empty_after_cleanup: bool,
     outcome: Outcome,
@@ -204,11 +210,16 @@ impl Row {
     /// O que o `snapshot` deve devolver: o arquivo da ponta entra no manifest e o link ao lado
     /// dele vai para `skipped`, seja qual for o comprimento do caminho absoluto da pasta mais
     /// funda (o scan desce por pasta aberta, sem montar caminho absoluto).
+    ///
+    /// Se o caminho do arquivo da ponta passa do que o manifest aceita, a pasta que não comporta
+    /// nenhum arquivo válido é pulada inteira (1 skip, o link dentro dela nem é visto) e só o
+    /// arquivo da raiz entra.
     fn expected(&self) -> Outcome {
+        let files = if self.fits_manifest { 2 } else { 1 };
         Outcome::Created {
-            files: 1,
-            leaf_in_manifest: true,
-            new_blobs: 1,
+            files,
+            leaf_in_manifest: self.fits_manifest,
+            new_blobs: files,
             skipped: 1,
         }
     }
@@ -222,6 +233,8 @@ struct Case {
     name: &'static str,
     /// Os nomes das pastas, dado o comprimento (bytes) do caminho absoluto da raiz da classe.
     names: fn(usize) -> Vec<String>,
+    /// O manifest aceita o caminho do arquivo da ponta (`<pastas>/f`, até 4096 bytes).
+    fits_manifest: bool,
 }
 
 async fn run(case: &Case) -> Row {
@@ -232,7 +245,10 @@ async fn run(case: &Case) -> Row {
     let rel = format!("{}/f", names.join("/"));
 
     let built = build(&lab.vault, &names);
-    let leaf_found = built.is_ok() && leaf_len(&lab.vault, &rel) == Some(1);
+    // acima de 4096 bytes nem o kernel resolve o caminho relativo inteiro: aí basta a árvore ter
+    // montado (o `build` criou o arquivo da ponta por nome relativo)
+    let leaf_found =
+        built.is_ok() && (!case.fits_manifest || leaf_len(&lab.vault, &rel) == Some(1));
     // aqui o diretório atual já é a raiz da classe, e o `snapshot` só usa caminhos absolutos
     let outcome = if leaf_found {
         match lab.engine.snapshot(&lab.roots(), 1).await {
@@ -263,6 +279,7 @@ async fn run(case: &Case) -> Row {
         root_len,
         deepest_dir_len: root_len + 1 + dirs_len,
         leaf_found,
+        fits_manifest: case.fits_manifest,
         manifest_accepts_path: validate_path(&rel).is_ok(),
         vault_empty_after_cleanup,
         outcome,
@@ -276,25 +293,43 @@ async fn a_deep_folder_is_snapshotted_or_aborts_as_measured() {
         Case {
             name: "control",
             names: |_| chain(26, 8),
+            fits_manifest: true,
         },
         // A: componentes de 1 byte; caminho relativo do arquivo com 4089 bytes
         Case {
             name: "A_1byte",
             names: |_| chain(4087, 1),
+            fits_manifest: true,
         },
         // B: 40 níveis de 100 bytes; o caminho absoluto depende do prefixo da pasta temporária
         Case {
             name: "B_100x40",
             names: |_| chain(4039, 100),
+            fits_manifest: true,
         },
         // a pasta mais funda com 4095 e com 4096 bytes de caminho absoluto, em qualquer prefixo
         Case {
             name: "dir_at_4095",
             names: |root_len| chain(4095 - root_len - 1, 100),
+            fits_manifest: true,
         },
         Case {
             name: "dir_at_4096",
             names: |root_len| chain(4096 - root_len - 1, 100),
+            fits_manifest: true,
+        },
+        // o limite do manifest (4096 bytes de caminho relativo): o arquivo da ponta com
+        // exatamente 4096 entra (pastas com 4094)...
+        Case {
+            name: "file_rel_4096",
+            names: |_| chain(4094, 2),
+            fits_manifest: true,
+        },
+        // ...e com pastas de 4095 o arquivo teria 4097: a pasta é pulada inteira, sem descer
+        Case {
+            name: "dirs_rel_4095",
+            names: |_| chain(4095, 2),
+            fits_manifest: false,
         },
     ];
     let mut rows = Vec::new();
@@ -307,7 +342,11 @@ async fn a_deep_folder_is_snapshotted_or_aborts_as_measured() {
     // premissa: a árvore montou, o arquivo da ponta existe e o manifest aceitaria o caminho
     let not_premise: Vec<String> = rows
         .iter()
-        .filter(|r| !r.leaf_found || !r.manifest_accepts_path || r.rel_len > 4096)
+        .filter(|r| {
+            !r.leaf_found
+                || r.manifest_accepts_path != r.fits_manifest
+                || (r.fits_manifest && r.rel_len > 4096)
+        })
         .map(Row::describe)
         .collect();
     assert!(

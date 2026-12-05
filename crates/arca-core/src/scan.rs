@@ -5,7 +5,7 @@
 use crate::apply::is_reserved_name;
 use crate::dirfd::{Folder, ListedKind, OpenError};
 use crate::error::Error;
-use crate::manifest::{validate_path, Class};
+use crate::manifest::{validate_path, Class, MAX_PATH_BYTES};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -64,9 +64,10 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
     };
     // Pilha em vez de recursão: a profundidade vem do disco. Cada pasta é aberta a partir da raiz,
     // um componente por vez, e lida pelo descritor: nenhum caminho absoluto chega ao kernel, então
-    // o `PATH_MAX` não limita a profundidade (P-45 item 3). Guardar só o caminho relativo (e não
-    // os descritores dos pais) mantém o nº de descritores abertos em 1; o custo é reabrir os
-    // ancestrais de cada pasta, quadrático só numa cadeia de pastas muito funda.
+    // o `PATH_MAX` não limita o caminho absoluto (P-45 item 3). Guardar só o caminho relativo (e
+    // não os descritores dos pais) mantém poucos descritores abertos (a pasta, a listagem e, na
+    // descida, o pai), sem crescer com o disco; o custo é reabrir os ancestrais de cada pasta. O
+    // teto de comprimento do caminho **relativo** (o do manifest) limita isso a ~2048 níveis.
     let mut stack = vec![String::new()];
     while let Some(prefix) = stack.pop() {
         let folder = Folder::open_beneath(root, Path::new(&prefix)).map_err(|e| match e {
@@ -84,6 +85,13 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
             let rel = join(&prefix, name);
             match entry.kind {
                 ListedKind::Link => skip(&mut scan, rel, "symlink"),
+                // Dentro desta pasta o menor caminho possível é `rel` + `/` + 1 byte: se nem
+                // esse cabe no manifest, nenhum arquivo dela pode entrar, e descer só custaria
+                // reaberturas e memória (auditoria do #374, I-1). Falha fechada: a pasta
+                // aparece em `skipped`, a classe não perde nada que o manifest aceitaria.
+                ListedKind::Folder if rel.len() + 2 > MAX_PATH_BYTES => {
+                    skip(&mut scan, rel, "folder path too long");
+                }
                 ListedKind::Folder => stack.push(rel),
                 ListedKind::File { len } => {
                     if is_reserved_name(name) {
