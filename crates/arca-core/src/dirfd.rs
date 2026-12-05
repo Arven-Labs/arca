@@ -9,6 +9,7 @@
 
 use crate::manifest::Hash32;
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::io::{self, Read};
 
 pub(crate) use imp::{Folder, FolderLock};
@@ -47,6 +48,26 @@ pub(crate) struct Entry {
     pub len: u64,
 }
 
+/// O que uma entrada listada por `Folder::list` é, sem seguir link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListedKind {
+    /// Arquivo regular, com o tamanho visto na listagem.
+    File {
+        len: u64,
+    },
+    Folder,
+    Link,
+    /// FIFO, socket, dispositivo.
+    Other,
+}
+
+/// Uma entrada de `Folder::list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Listed {
+    pub name: OsString,
+    pub kind: ListedKind,
+}
+
 /// O que `Folder::read_limited` leu.
 #[derive(Debug)]
 pub(crate) struct FileRead {
@@ -81,10 +102,10 @@ fn plain_name(name: &str) -> io::Result<&str> {
 
 #[cfg(unix)]
 mod imp {
-    use super::{hash_reader, plain_name, Entry, FileRead, OpenError};
+    use super::{hash_reader, plain_name, Entry, FileRead, Listed, ListedKind, OpenError};
     use crate::manifest::Hash32;
     use rustix::fs::{
-        flock, fstat, fsync, linkat, mkdirat, openat, renameat, statat, unlinkat, AtFlags,
+        flock, fstat, fsync, linkat, mkdirat, openat, renameat, statat, unlinkat, AtFlags, Dir,
         FileType, FlockOperation, Mode, OFlags, CWD,
     };
     use rustix::io::Errno;
@@ -93,6 +114,7 @@ mod imp {
     use std::fs::File;
     use std::io::{self, Read, Write};
     use std::os::fd::OwnedFd;
+    use std::os::unix::ffi::OsStrExt;
     use std::path::{Component, Path, PathBuf};
 
     /// Uma pasta aberta. Todas as operações agem nela, não em um caminho refeito do zero.
@@ -286,6 +308,35 @@ mod imp {
             })
         }
 
+        /// As entradas desta pasta (sem `.` e `..`), cada uma com o tipo visto por `statat` sem
+        /// seguir link, na ordem do sistema de arquivos. Não monta caminho: `name` é só o
+        /// componente, então não há limite de profundidade nem de `PATH_MAX`. Erro ao listar ou
+        /// ao olhar uma entrada (inclusive uma que sumiu no meio) sobe, não vira "ausente".
+        pub(crate) fn list(&self) -> io::Result<Vec<Listed>> {
+            let mut listed = Vec::new();
+            for entry in Dir::read_from(&self.fd)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if matches!(name.to_bytes(), b"." | b"..") {
+                    continue;
+                }
+                let st = statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                let kind = match FileType::from_raw_mode(st.st_mode) {
+                    FileType::RegularFile => ListedKind::File {
+                        len: u64::try_from(st.st_size).unwrap_or(0),
+                    },
+                    FileType::Directory => ListedKind::Folder,
+                    FileType::Symlink => ListedKind::Link,
+                    _ => ListedKind::Other,
+                };
+                listed.push(Listed {
+                    name: OsStr::from_bytes(name.to_bytes()).to_os_string(),
+                    kind,
+                });
+            }
+            Ok(listed)
+        }
+
         /// `sha256` de um arquivo regular desta pasta. Link ou outra coisa: `InvalidInput`.
         /// Abre com `O_NOFOLLOW` e `O_NONBLOCK` (um FIFO não trava a abertura) e confere o tipo
         /// no descritor aberto, não no nome.
@@ -348,7 +399,7 @@ mod imp {
 
 #[cfg(not(unix))]
 mod imp {
-    use super::{hash_reader, plain_name, Entry, FileRead, OpenError};
+    use super::{hash_reader, plain_name, Entry, FileRead, Listed, ListedKind, OpenError};
     use crate::disk::{create_private_dir, write_atomic};
     use crate::manifest::Hash32;
     use std::fs;
@@ -450,6 +501,31 @@ mod imp {
                 is_file: meta.file_type().is_file(),
                 len: meta.len(),
             })
+        }
+
+        /// Fora do Unix a listagem usa o caminho: o limite de caminho do sistema continua valendo.
+        pub(crate) fn list(&self) -> io::Result<Vec<Listed>> {
+            let mut listed = Vec::new();
+            for entry in fs::read_dir(&self.path)? {
+                let entry = entry?;
+                let file_type = entry.file_type()?;
+                let kind = if file_type.is_symlink() {
+                    ListedKind::Link
+                } else if file_type.is_dir() {
+                    ListedKind::Folder
+                } else if file_type.is_file() {
+                    ListedKind::File {
+                        len: entry.metadata()?.len(),
+                    }
+                } else {
+                    ListedKind::Other
+                };
+                listed.push(Listed {
+                    name: entry.file_name(),
+                    kind,
+                });
+            }
+            Ok(listed)
         }
 
         pub(crate) fn sha256(&self, name: &str) -> io::Result<Hash32> {

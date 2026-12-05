@@ -1,14 +1,13 @@
 //! Investigação do P-45 (3): uma pasta com caminho fundo (o manifest aceita até 4096 bytes de
 //! caminho, `MAX_PATH_BYTES`) faz o `snapshot` abortar com `ENAMETOOLONG`?
 //!
-//! DEFEITO CONHECIDO, P-45 (3) em `project/PENDING.md`. Ao corrigir o scan, `expected()` passa a
-//! devolver sempre `Created`; os `pins` e a premissa continuam valendo. Não use `#[ignore]`.
-//!
-//! A hipótese vinha de leitura de código. A varredura (`scan.rs`) desce com `fs::read_dir(&dir)`
-//! sobre o caminho **absoluto** de cada pasta. O limite medido (4095 passa, 4096 falha) COINCIDE
-//! com o `PATH_MAX` do Linux (4096, contando o NUL), mas o código do kernel não foi lido: é
-//! coincidência medida, não fato afirmado. Já a leitura do arquivo (`read_beneath`, em
-//! `engine.rs`) desce por `openat` de um componente por vez a partir da raiz da classe.
+//! P-45 (3) em `project/PENDING.md`, corrigido: a varredura (`scan.rs`) desce por descritor
+//! (`Folder::list` e `Folder::open_beneath`, `openat` de um componente por vez), como já fazia a
+//! leitura do arquivo (`read_beneath`, em `engine.rs`), e não monta mais o caminho absoluto. Antes
+//! ela usava `fs::read_dir(&dir)` sobre o caminho absoluto de cada pasta, e o limite medido (4095
+//! passava, 4096 falhava) COINCIDIA com o `PATH_MAX` do Linux (4096, contando o NUL); o código do
+//! kernel não foi lido, então era coincidência medida, não fato afirmado. `expected()` devolve
+//! sempre `Created`, os `pins` e a premissa continuam valendo. Não use `#[ignore]`.
 //!
 //! O teste monta, para cada caso, uma árvore de pastas aninhadas com um arquivo na ponta e roda o
 //! `snapshot` do `Engine` de verdade. A árvore é criada com `chdir` e nomes relativos, porque um
@@ -17,13 +16,13 @@
 //! cenário. Cada caso afirma a **premissa** (o arquivo da ponta existe, com 1 byte, lido pelo
 //! caminho relativo) antes de aceitar o resultado do `snapshot`.
 //!
-//! Resultado medido no CI (Linux, raiz da classe com 35 bytes): o aborto **existe**. Com o caminho
-//! absoluto da pasta mais funda em 4095 bytes o `snapshot` funciona; com 4096 ou mais ele devolve
-//! `EngineError::Io(InvalidFilename)` (é o `ErrorKind` que o Rust dá ao `ENAMETOOLONG`; o erro do
-//! `Engine` guarda só o `kind`, então o número do errno não aparece aqui). O que decide é o
-//! comprimento do caminho **absoluto**, que soma o prefixo da pasta do usuário ao caminho
-//! relativo que o manifest valida (até 4096): o mesmo caminho relativo passa numa raiz curta e
-//! aborta numa raiz longa. O teste fixa esse comportamento; ele não o aprova.
+//! Medido no CI ANTES da correção (Linux, raiz da classe com 35 bytes, run 47525803025): o aborto
+//! existia. Com o caminho absoluto da pasta mais funda em 4095 bytes o `snapshot` funcionava; com
+//! 4096 ou mais devolvia `EngineError::Io(InvalidFilename)` (é o `ErrorKind` que o Rust dá ao
+//! `ENAMETOOLONG`; o erro do `Engine` guarda só o `kind`, então o número do errno não aparece
+//! aqui). O que decidia era o comprimento do caminho **absoluto**, que soma o prefixo da pasta do
+//! usuário ao caminho relativo que o manifest valida (até 4096): o mesmo caminho relativo passava
+//! numa raiz curta e abortava numa raiz longa.
 //!
 //! Só Linux: o limite do caminho é outro no macOS e no Windows.
 #![cfg(target_os = "linux")]
@@ -349,9 +348,9 @@ async fn a_deep_folder_is_snapshotted_or_aborts_as_measured() {
         .collect();
     assert!(
         wrong.is_empty(),
-        "DEFEITO CONHECIDO, P-45 (3) em project/PENDING.md. Ao corrigir o scan, `expected()` \
-         passa a devolver sempre `Created`; os `pins` e a premissa continuam valendo. Não use \
-         #[ignore]. Resultado diferente do medido: {wrong:#?}"
+        "P-45 (3): o `snapshot` de uma árvore funda tem de gravar o arquivo da ponta e pular o \
+         link, qualquer que seja o comprimento do caminho absoluto. Não use #[ignore]. \
+         Resultado diferente do esperado: {wrong:#?}"
     );
 
     let not_cleaned: Vec<String> = rows

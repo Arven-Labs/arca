@@ -3,11 +3,12 @@
 //! em vez de derrubar o backup inteiro.
 
 use crate::apply::is_reserved_name;
+use crate::dirfd::{Folder, ListedKind, OpenError};
 use crate::error::Error;
 use crate::manifest::{validate_path, Class};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Teto de um arquivo, em bytes (o arquivo inteiro é lido e cifrado de uma vez). Palpite a
 /// revisar na Fase 3/4.
@@ -19,8 +20,6 @@ pub struct Candidate {
     pub class: Class,
     /// Relativo à raiz da classe, separador `/`, já válido para o manifest.
     pub path: String,
-    /// Caminho no disco, para ler o conteúdo.
-    pub abs: PathBuf,
     /// Tamanho visto na varredura.
     pub len: u64,
 }
@@ -63,47 +62,51 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
             reason,
         });
     };
-    // Pilha em vez de recursão: a profundidade vem do disco.
-    let mut stack = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, prefix)) = stack.pop() {
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
+    // Pilha em vez de recursão: a profundidade vem do disco. Cada pasta é aberta a partir da raiz,
+    // um componente por vez, e lida pelo descritor: nenhum caminho absoluto chega ao kernel, então
+    // o `PATH_MAX` não limita a profundidade (P-45 item 3). Guardar só o caminho relativo (e não
+    // os descritores dos pais) mantém o nº de descritores abertos em 1; o custo é reabrir os
+    // ancestrais de cada pasta, quadrático só numa cadeia de pastas muito funda.
+    let mut stack = vec![String::new()];
+    while let Some(prefix) = stack.pop() {
+        let folder = Folder::open_beneath(root, Path::new(&prefix)).map_err(|e| match e {
+            // uma pasta vista na listagem virou link ou arquivo antes de abrir: nunca se segue
+            OpenError::NotAFolder => io::Error::from(io::ErrorKind::NotADirectory),
+            OpenError::Io(e) => e,
+        })?;
+        for entry in folder.list()? {
+            let name = entry.name;
             let Some(name) = name.to_str() else {
                 let lossy = name.to_string_lossy();
                 skip(&mut scan, join(&prefix, &lossy), "name is not UTF-8");
                 continue;
             };
             let rel = join(&prefix, name);
-            // `file_type` e `metadata` da entrada não seguem symlink.
-            let kind = entry.file_type()?;
-            if kind.is_symlink() {
-                skip(&mut scan, rel, "symlink");
-            } else if kind.is_dir() {
-                stack.push((entry.path(), rel));
-            } else if kind.is_file() {
-                let len = entry.metadata()?.len();
-                if is_reserved_name(name) {
-                    // sobra do `apply` ou do `write_atomic`: pode ter a versão antiga de um segredo
-                    skip(&mut scan, rel, "reserved name");
-                } else if accept.is_some_and(|accept| !accept(&rel)) {
-                    skip(&mut scan, rel, "not accepted by this device");
-                } else if len > MAX_FILE_BYTES {
-                    skip(&mut scan, rel, "file too large");
-                } else {
-                    match validate_path(&rel) {
-                        Ok(()) => scan.candidates.push(Candidate {
-                            class,
-                            path: rel,
-                            abs: entry.path(),
-                            len,
-                        }),
-                        Err(Error::InvalidPath(reason)) => skip(&mut scan, rel, reason),
-                        Err(_) => skip(&mut scan, rel, "invalid path"),
+            match entry.kind {
+                ListedKind::Link => skip(&mut scan, rel, "symlink"),
+                ListedKind::Folder => stack.push(rel),
+                ListedKind::File { len } => {
+                    if is_reserved_name(name) {
+                        // sobra do `apply` ou do `write_atomic`: pode ter a versão antiga de um
+                        // segredo
+                        skip(&mut scan, rel, "reserved name");
+                    } else if accept.is_some_and(|accept| !accept(&rel)) {
+                        skip(&mut scan, rel, "not accepted by this device");
+                    } else if len > MAX_FILE_BYTES {
+                        skip(&mut scan, rel, "file too large");
+                    } else {
+                        match validate_path(&rel) {
+                            Ok(()) => scan.candidates.push(Candidate {
+                                class,
+                                path: rel,
+                                len,
+                            }),
+                            Err(Error::InvalidPath(reason)) => skip(&mut scan, rel, reason),
+                            Err(_) => skip(&mut scan, rel, "invalid path"),
+                        }
                     }
                 }
-            } else {
-                skip(&mut scan, rel, "not a regular file");
+                ListedKind::Other => skip(&mut scan, rel, "not a regular file"),
             }
         }
     }
@@ -211,7 +214,6 @@ mod tests {
             .find(|c| c.path == "a/y/deep.md")
             .unwrap();
         assert_eq!(deep.len, 3);
-        assert_eq!(deep.abs, tmp.path().join("a/y/deep.md"));
     }
 
     #[test]
