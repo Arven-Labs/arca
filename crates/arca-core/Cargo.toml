@@ -7,6 +7,14 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 publish = false
+autotests = false
+
+[lib]
+test = false
+
+[[test]]
+name = "pull_limit_public"
+path = "tests/pull_limit_public.rs"
 
 [lints]
 workspace = true
