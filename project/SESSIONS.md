@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-05 — Sessão 173 (individual: P-45 (3), scan por descritor, arca#374)
+
+- **O que aconteceu:** com o aborto já reproduzido (Sessão 171), a etapa 0 mediu o efeito dominó (arca#372, fechado): `apply` aguenta caminho fundo; `restore` e `list_kept` falham com raiz longa. O dono escolheu a abordagem A (scan por descritor, sem pular nada) e o escopo **só o scan**. Testes primeiro, controle arca#373 (fechado): run `47525803025`, `3a9ae57`, só `A_1byte` e `dir_at_4096` caíram por asserção (`Failed(Io(InvalidFilename))`). Implementação `9eb1255`: `Folder::list` (`dirfd.rs`) e `scan.rs` reescrito; `Candidate.abs` removido (ninguém o lia).
+- **Auditoria de segurança** (antes de sair de rascunho): sem achado crítico; I-1 (sem o `PATH_MAX`, cadeia funda custa CPU e memória quadráticas) aplicado por decisão do dono: pasta com `rel + 2 > 4096` vira 1 skip `folder path too long`. Isso contraria a suposição "sem teto novo" do plano; o dono escolheu aplicar. **Revisão adversarial:** sem crítico; apliquei no teste o motivo e o tamanho do skip, o `rel_len` exato das bordas e a contagem por nome. Dois pontos ficaram como limite escrito no PENDING (custo O(profundidade) de `openat`, 2 modos de aborto novos), por não serem decisão minha.
+- **Erros meus:** (1) o 1º pino `>= 3` do teste estava errado; (2) `file_rel_4096` caiu na premissa porque o kernel só resolve 4095 bytes; (3) empurrei um commit com `cargo fmt --check` ainda acusando diferença; (4) previ que M2 cairia no `deep_path` e ela sobrevive (defesa em profundidade da leitura).
+- **Mutações:** ver P-45 (3) no PENDING (base `81bed78`; base de medição só com o binário `deep_path_snapshot`). Todos os PRs de mutação e de controle foram fechados.
+- **Não verificado:** macOS e Windows (o CI só roda Linux); custo real em árvore larga e funda; Warden (não li o consumo de `Skipped.reason`).
+- **Em aberto, suas:** o merge do #374; decidir se `restore` e `list_kept` em raiz longa viram tarefa própria; decidir se o custo O(profundidade) pede o fd do pai na pilha.
+
 ### 2026-12-05 — Sessão 172 (equipe, rodada 17: P-45 (1b) medido em arca#370 (descartado); T-A e T-B cancelados por já estarem na `main`)
 
 - **O que aconteceu:** abri a sessão com a `main` local **2 commits atrás da `origin/main`** (sem `git fetch`): li a Sessão 170 como a mais recente, e a Sessão 171 (arca#340 e #342, mesclados em 2026-12-04) só apareceu depois. O plano aprovado tinha T-A (teto por objeto no `DiskStore`), T-B (reproduzir o item 3) e T-C (medir o `load()`). **T-A:** o worker leu a `main`, viu o #340 e parou sem criar nada. **T-B:** parado por mim (`TaskStop`) por repetir o #342. Nenhum teve PR. **Só o T-C valeu.** Erro meu, dito ao dono na hora: o `/projeto` não confere o `fetch`; a regra de abertura deve incluir `git fetch` antes de ler o registro.
