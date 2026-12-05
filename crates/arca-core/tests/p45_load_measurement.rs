@@ -16,8 +16,10 @@
 //!
 //! Fases (só API pública), medidas numa 2ª passada sobre os mesmos manifests, depois do
 //! `heads()` cronometrado: `list`, `get` (leitura do arquivo), SHA-256 (o que `verified_get`
-//! recalcula), `Manifest::open` (decifrar + JSON + `validate`, juntos: a API pública não os
-//! separa) e `tips`. A soma das fases serve de conferência do tempo do `heads()`.
+//! recalcula), `open` (só decifrar, XChaCha20-Poly1305), `Manifest::from_slice` (JSON do serde +
+//! `validate`, juntos: a API pública não os separa; o `zeroize` do texto claro entra aqui) e
+//! `tips`. É o mesmo trabalho de `Manifest::open`, que é `open` + `from_slice` + conferir a época.
+//! A soma das fases serve de conferência do tempo do `heads()`.
 //!
 //! Memória: `VmRSS` antes do `heads()` e `VmHWM` depois, de `/proc/self/status` (Linux). O pico é
 //! zerado antes com `echo 5 > /proc/self/clear_refs`; se isso falhar a tabela diz "n/d".
@@ -31,7 +33,7 @@ use arca_core::engine::Engine;
 use arca_core::heads::tips;
 use arca_core::manifest::{Class, FileEntry, Hash32, Manifest};
 use arca_core::store::BlobStore;
-use arca_core::{EpochKeys, ObjectId, ObjectKind, VaultKey, FORMAT_VERSION};
+use arca_core::{open, EpochKeys, ObjectId, ObjectKind, VaultKey, FORMAT_VERSION};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -133,7 +135,8 @@ struct Row {
     list: Duration,
     read: Duration,
     sha: Duration,
-    open: Duration,
+    decrypt: Duration,
+    parse: Duration,
     tips: Duration,
     rss_before_kb: Option<u64>,
     peak_kb: Option<u64>,
@@ -150,9 +153,9 @@ impl Row {
             }
             _ => "n/d".to_string(),
         };
-        let phases = self.list + self.read + self.sha + self.open + self.tips;
+        let phases = self.list + self.read + self.sha + self.decrypt + self.parse + self.tips;
         format!(
-            "{:>5} {:>5} {:>9} {:>8.2} {:>8.1} {:>9.0} {:>8.1} {:>8.0} {:>8.0} {:>9.0} {:>8.0} {:>9.0} {:>9} {:>9} {:>9}",
+            "{:>5} {:>5} {:>9} {:>8.2} {:>8.1} {:>9.0} {:>8.1} {:>8.0} {:>8.0} {:>10.0} {:>9.0} {:>8.0} {:>9.0} {:>9} {:>9} {:>10}",
             self.chain,
             self.files,
             self.chain * self.files,
@@ -162,7 +165,8 @@ impl Row {
             ms(self.list),
             ms(self.read),
             ms(self.sha),
-            ms(self.open),
+            ms(self.decrypt),
+            ms(self.parse),
             ms(self.tips),
             ms(phases),
             mib(self.rss_before_kb),
@@ -172,7 +176,7 @@ impl Row {
     }
 }
 
-const HEADER: &str = "    N     F  entradas MiB/manif  setup_s  heads_ms  list_ms   get_ms   sha_ms   open_ms  tips_ms  fases_ms  rss_antes pico_MiB  pico-antes";
+const HEADER: &str = "    N     F  entradas MiB/manif  setup_s  heads_ms  list_ms   get_ms   sha_ms decrypt_ms parse_ms  tips_ms  fases_ms  rss_antes pico_MiB pico-antes";
 
 async fn run_case(chain: usize, files: usize) -> Row {
     let started = Instant::now();
@@ -234,7 +238,8 @@ async fn run_case(chain: usize, files: usize) -> Row {
     let ids = store.list(ObjectKind::Manifest).await.unwrap();
     let list = t.elapsed();
     assert_eq!(ids.len(), chain, "PREMISSA: o armazenamento lista a cadeia");
-    let (mut read, mut sha, mut open) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+    let (mut read, mut sha) = (Duration::ZERO, Duration::ZERO);
+    let (mut decrypt, mut parse) = (Duration::ZERO, Duration::ZERO);
     let mut graph = Vec::with_capacity(ids.len());
     for id in ids {
         let t = Instant::now();
@@ -245,8 +250,12 @@ async fn run_case(chain: usize, files: usize) -> Row {
         sha += t.elapsed();
         assert!(same, "PREMISSA: o objeto bate com o id");
         let t = Instant::now();
-        let manifest = Manifest::open(&sealing, &bytes).unwrap();
-        open += t.elapsed();
+        let json = open(&sealing, ObjectKind::Manifest, &bytes).unwrap();
+        decrypt += t.elapsed();
+        let t = Instant::now();
+        let manifest = Manifest::from_slice(&json).unwrap();
+        drop(json);
+        parse += t.elapsed();
         graph.push((id, manifest));
     }
     let t = Instant::now();
@@ -264,7 +273,8 @@ async fn run_case(chain: usize, files: usize) -> Row {
         list,
         read,
         sha,
-        open,
+        decrypt,
+        parse,
         tips: tips_time,
         rss_before_kb,
         peak_kb,
