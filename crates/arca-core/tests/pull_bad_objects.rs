@@ -1,8 +1,11 @@
 //! O teto de bytes de uma rodada de `Engine::pull` conta também os bytes lidos de **blob
 //! corrompido** (o hash não bate). Antes, só os bytes gravados gastavam o teto, e o hub podia
 //! fazer cada rodada baixar uma lista inteira de blobs corrompidos sem que `byte_limit_reached`
-//! ligasse. O blob corrompido pode gastar o teto porque já retém todos os manifests (`blob_gap`):
-//! encerrar a rodada nele não tira dela nada que ela gravaria.
+//! ligasse.
+//!
+//! **Custo aceito** (fixado por `a_corrupt_blob_prefix_over_the_limit_keeps_good_blobs_out`): um
+//! blob corrompido persistente cuja soma passa do teto impede a gravação dos blobs bons listados
+//! depois dele, em toda rodada enquanto o hub o servir assim; os manifests já estavam retidos.
 //!
 //! O contrário também é contrato (testes de **liveness**, que passam antes e depois): objeto
 //! malformado, manifest forjado, manifest de outra época e manifest corrompido **não** gastam o
@@ -364,6 +367,48 @@ async fn once_the_hub_serves_healthy_blobs_the_next_round_copies_them() {
     );
     assert_eq!((second.copied, second.corrupt.len()), (6, 0), "{second:?}");
     assert_eq!(stored(&dest).await, 6);
+}
+
+/// A consequência aceita de contar o blob corrompido: um prefixo de blobs corrompidos que soma
+/// mais que o teto encerra a fase dos blobs, e os bons listados depois dele não são copiados. Os
+/// bons caberiam folgados (120 de 250): só o prefixo os impede. Na `main` eles eram copiados.
+#[tokio::test]
+async fn a_corrupt_blob_prefix_over_the_limit_keeps_good_blobs_out() {
+    let tmp = Tmp::new();
+    let limit = 250u64;
+    let corrupt: Vec<Obj> = (1..=4u8).map(|i| bad(Class::CorruptBlob, i, 100)).collect();
+    let good: Vec<Obj> = (1..=3u8).map(|i| good_blob(i, 40)).collect();
+    let objects: Vec<Obj> = corrupt.iter().chain(&good).cloned().collect();
+    // premissa: o prefixo sozinho passa do teto, e os bons sozinhos cabem nele
+    assert!(corrupt.iter().map(Obj::len).sum::<u64>() >= limit);
+    assert!(good.iter().map(Obj::len).sum::<u64>() < limit);
+
+    let hub = Hub::new(&objects);
+    let dest = local(&tmp, "destino");
+    let engine = Engine::new(dest.clone(), keys(), "b")
+        .unwrap()
+        .with_pull_limit(limit);
+
+    // as duas rodadas, no mesmo `Engine`, terminam igual: o hub não mudou
+    let mut wrong = Vec::new();
+    for round in 1..=2usize {
+        let report = engine.pull(&hub).await.unwrap();
+        let got = (
+            hub.reads_of(&objects),
+            report.byte_limit_reached,
+            report.manifests_withheld,
+            report.copied,
+            stored(&dest).await,
+        );
+        // 100 + 100 + 100 passa de 250 no 3º corrompido; o 4º e os bons nem são lidos
+        let expected = ([round, round, round, 0, 0, 0, 0].to_vec(), true, true, 0, 0);
+        if got != expected {
+            wrong.push(format!(
+                "rodada {round}: veio {got:?}, esperado {expected:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[tokio::test]
