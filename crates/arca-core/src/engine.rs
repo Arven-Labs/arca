@@ -827,10 +827,15 @@ impl<S: BlobStore> Engine<S> {
     /// público para trazer objetos de fora; o inverso é `push`.
     ///
     /// O teto da rodada (`MAX_PULL_BYTES`, 1 GiB, valor de palpite) conta os bytes gravados e os
-    /// de blob corrompido lido; malformado, manifest forjado, de outra época e manifest corrompido
-    /// são lidos e descartados **sem gastar o teto** (não há teto de banda para eles). Com
+    /// de blob corrompido lido. **Sem teto de banda:** malformado, manifest forjado, manifest de
+    /// outra época, manifest corrompido e `unreadable` são lidos e descartados sem gastar o teto
+    /// (o `read_capped` do `HubStore` lê até o teto do tipo, até 256 MiB por blob, e devolve
+    /// `Unavailable(InvalidData)`, que cai em `unreadable`; lido em `hub.rs`). Um blob corrompido
+    /// persistente cuja soma passa do teto encerra a fase dos blobs: os blobs bons listados
+    /// depois dele não são copiados, e os manifests já ficavam retidos. Com
     /// os manifests retidos, lê manifests só para classificar épocas até o mesmo orçamento:
-    /// este passa dele por no máximo um manifest (até `MAX_MANIFEST_OBJECT_BYTES`). Ver
+    /// este passa dele por no máximo um manifest que conte (até `MAX_MANIFEST_OBJECT_BYTES`);
+    /// manifest ilegível ou que falha no hash não conta nessa fase (`classify_foreign`). Ver
     /// `ReplicateReport::byte_limit_reached` para o que o teto não cobre. **`Ok` com
     /// `byte_limit_reached` ou `manifests_withheld` ligado é rodada incompleta**: nenhum
     /// manifest foi gravado sem os blobs que ele cita. Repetir o `pull` neste mesmo `Engine`
