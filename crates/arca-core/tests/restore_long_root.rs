@@ -1,13 +1,24 @@
 //! Investigação do P-45 (3), a parte do `restore`: o `Engine::restore` aguenta um destino cujo
 //! caminho **absoluto** passa do `PATH_MAX` do Linux (4096 bytes, contando o NUL)?
 //!
-//! Contexto: o `snapshot` já desce por descritor (`tests/deep_path_snapshot.rs`). O `restore`,
-//! pelo que se lê em `engine.rs`, monta o caminho absoluto de cada arquivo (`safe_join`) e age
-//! sobre ele por caminho: `check_target` (`fs::read_dir(root)`), `create_private_dir` (`DirBuilder`
-//! recursivo), `write_atomic` (`OpenOptions::open` do temporário e `fs::rename`) e o desfazer
-//! (`undo_restore`, `fs::remove_file`/`remove_dir`); as travas (`lock_roots`) abrem a raiz por
-//! `Folder::open_beneath(root, "")`, que também abre o caminho inteiro de uma vez. Isto é leitura,
-//! não medida: o que cada chamada devolve a este arquivo é o que o CI mostra na tabela.
+//! Contexto: o `snapshot` já desce por descritor (`tests/deep_path_snapshot.rs`). O `restore`
+//! montava o caminho absoluto de cada arquivo (`safe_join`) e agia sobre ele por caminho: em
+//! `engine.rs`, `place` (`create_private_dir` recursivo e `disk::write_atomic`, que abre o
+//! temporário e o renomeia por caminho) e `undo_restore` (`fs::remove_file`/`remove_dir`).
+//! Medido no CI ANTES da correção (Linux, raiz de destino com 34 bytes no arquivo fundo; run
+//! 47906967689, commit só do teste): o controle passava, e os seis casos abaixo falhavam com
+//! `Io(InvalidFilename)` (o `ErrorKind` do `ENAMETOOLONG`; o erro do `Engine` guarda só o `kind`),
+//! com a raiz vazia e o sentinela intactos (o desfazer não apagou o que existia). Qual chamada
+//! devolveu o erro em cada caso é LEITURA do código, não medida: nos casos de arquivo fundo e
+//! em `root_4095`, o `place`; em `root_4096` e `root_4200`, antes de tudo, o `check_target`
+//! (`fs::read_dir(root)`).
+//!
+//! Hoje o `place` e o desfazer descem por descritor (`Folder::create_beneath`,
+//! `Folder::write_atomic`, `undo_all`, como o `apply`): o que importa é o caminho RELATIVO do
+//! manifest (até 4096 bytes), não o absoluto. Limite que fica: a RAIZ é aberta por caminho
+//! (`check_target` e `Folder::open_beneath`, que abre a raiz de uma vez, usada por `lock_roots`
+//! e pelo `place`), então uma raiz com 4096 bytes ou mais de caminho absoluto é recusada com
+//! `Io(InvalidFilename)`, sem escrever nada.
 //!
 //! Cada caso: monta uma árvore de origem (`top` na raiz e `<pastas>/f`), faz o `snapshot` dela
 //! (que funciona, #374) e restaura o manifest numa raiz de destino que existe e está vazia. Dois
@@ -22,8 +33,9 @@
 //! estouraria. Por isso o arquivo tem um único teste (o diretório atual é do processo), que roda
 //! numa thread própria com limite de tempo: se algo travar, o teste acusa em vez de pendurar o CI.
 //!
-//! Duas coisas são afirmadas em separado: (1) o desfecho esperado (`restore` devolve `Ok`, com os
-//! dois arquivos legíveis por descida) e (2) o que vale mesmo quando o `restore` falha: a raiz de
+//! Duas coisas são afirmadas em separado: (1) o desfecho esperado (`Ok` com os dois arquivos
+//! legíveis por descida, ou, na raiz de 4096 bytes ou mais, o erro acima) e (2) o que vale mesmo
+//! quando o `restore` falha: a raiz de
 //! destino continua lá e vazia, e o arquivo-sentinela ao lado dela (que já existia) não foi
 //! apagado (P-43: o desfazer só apaga o que a própria restauração criou).
 //!
@@ -189,7 +201,21 @@ impl Row {
         self.premises_hold_before_snapshot() && self.snapshot_files == Some(2)
     }
 
-    fn restored_everything(&self) -> bool {
+    /// A própria raiz de destino passa do que o kernel resolve por caminho (`PATH_MAX`, 4096
+    /// contando o NUL): nada abre essa pasta (nem o `check_target`, nem o `open_beneath`, que
+    /// abre a raiz de uma vez), então o `restore` recusa antes de escrever.
+    fn root_is_unreachable_by_path(&self) -> bool {
+        self.dest_root_len > 4095
+    }
+
+    /// O desfecho esperado: nas raízes que o kernel abre por caminho, restaura `top` e `f`
+    /// (lidos por descida); nas outras, recusa com o erro do kernel e não escreve nada.
+    fn outcome_is_as_expected(&self) -> bool {
+        if self.root_is_unreachable_by_path() {
+            return self.outcome == Some(Err(EngineError::Io(io::ErrorKind::InvalidFilename)))
+                && self.top.is_none()
+                && self.leaf.is_none();
+        }
         self.outcome
             == Some(Ok(Restored {
                 files: 2,
@@ -431,17 +457,19 @@ fn restore_into_a_long_destination_keeps_what_existed_and_restores_what_it_can()
          {lost:#?}"
     );
 
-    // o desfecho esperado: restaura os dois arquivos, qualquer que seja o comprimento absoluto
+    // o desfecho esperado: restaura os dois arquivos enquanto a raiz cabe num caminho (4095), por
+    // mais fundo que seja o arquivo; acima disso recusa com `Io(InvalidFilename)` e nada escreve
     let wrong: Vec<&String> = rows
         .iter()
         .zip(&table)
-        .filter(|(r, _)| !r.restored_everything())
+        .filter(|(r, _)| !r.outcome_is_as_expected())
         .map(|(_, line)| line)
         .collect();
     assert!(
         wrong.is_empty(),
         "P-45 (3): `restore` tem de restaurar `top` e `f` (2 arquivos) e lê-los por descida, \
-         qualquer que seja o comprimento do caminho absoluto do destino. Não use #[ignore]. \
+         qualquer que seja o comprimento do caminho absoluto do ARQUIVO (a raiz até 4095 bytes); \
+         raiz com 4096 ou mais recusa com `Io(InvalidFilename)`. Não use #[ignore]. \
          Resultado diferente do esperado: {wrong:#?}"
     );
 

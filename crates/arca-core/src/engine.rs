@@ -6,8 +6,8 @@ mod verify;
 pub use verify::{RestoreCheck, VerifyMode, VerifyReport};
 
 use crate::apply::{
-    commit, finish, is_reserved_name, lock_roots, missing_dirs, plan, stage, undo_all, Item, Kind,
-    Planned, Undo,
+    commit, finish, is_reserved_name, lock_roots, missing_dirs, name_of, plan, stage, undo_all,
+    Item, Kind, Planned, Undo,
 };
 use crate::crypto::{open, seal, EpochKeys, VaultKey};
 use crate::dirfd::{Folder, FolderLock, OpenError};
@@ -1929,7 +1929,7 @@ impl<S: BlobStore> Engine<S> {
         .await;
         if result.is_err() {
             let _ = run(move || {
-                undo_restore(&created);
+                undo_restore(created);
                 Ok(())
             })
             .await;
@@ -1960,10 +1960,10 @@ impl<S: BlobStore> Engine<S> {
             let plain = self.plain_blob(entry).await?;
             let dest = safe_join(root, &entry.path)?;
             let root = root.to_path_buf();
-            let (new_dirs, written) = run(move || Ok(place(&root, dest, &plain))).await?;
+            let (steps, written) = run(move || Ok(place(&root, &dest, &plain))).await?;
             // as pastas entram na lista mesmo que a gravação tenha falhado
-            created.dirs.extend(new_dirs);
-            created.files.push(written?);
+            created.steps.extend(steps);
+            written?;
             files += 1;
         }
         Ok(Restored { files, skipped })
@@ -2419,62 +2419,67 @@ fn check_target(root: &Path) -> Result<bool, EngineError> {
 struct Created {
     /// Raízes que não existiam.
     roots: Vec<PathBuf>,
-    /// Pastas que não existiam, o pai antes do filho.
-    dirs: Vec<PathBuf>,
-    /// Arquivos gravados.
-    files: Vec<PathBuf>,
+    /// Pastas criadas e arquivos gravados dentro das raízes, na ordem em que nasceram (a pasta
+    /// antes do que vai nela). Cada passo leva a raiz da classe: o desfazer reabre a pasta-pai
+    /// descendo dela, sem seguir link, e não monta o caminho absoluto.
+    steps: Vec<Undo>,
 }
 
-/// Desfaz uma restauração que falhou: arquivos, depois pastas do fundo para a raiz, depois as
-/// raízes criadas. Só remove pasta **vazia** (`remove_dir`): se a pessoa pôs algo dentro, a pasta
-/// e o conteúdo ficam.
-fn undo_restore(created: &Created) {
-    for file in &created.files {
-        let _ = fs::remove_file(file);
-    }
-    for dir in created.dirs.iter().rev() {
-        let _ = fs::remove_dir(dir);
-    }
+/// Desfaz uma restauração que falhou: o que há dentro das raízes, do último criado para o
+/// primeiro (`undo_all`: arquivo por `unlink`, pasta por `rmdir`), depois as raízes criadas. Só
+/// remove pasta **vazia**: se a pessoa pôs algo dentro, a pasta e o conteúdo ficam.
+fn undo_restore(created: Created) {
+    let _ = undo_all(created.steps);
     for root in &created.roots {
         let _ = fs::remove_dir(root);
     }
 }
 
-/// As pastas entre `root` (exclusive) e `parent` (inclusive) que não existem agora, o pai antes
-/// do filho.
-fn missing_ancestors(root: &Path, parent: &Path) -> Vec<PathBuf> {
-    let mut missing = Vec::new();
-    let mut current = parent;
-    while current != root && fs::symlink_metadata(current).is_err() {
-        missing.push(current.to_path_buf());
-        match current.parent() {
-            Some(up) => current = up,
-            None => break,
-        }
-    }
-    missing.reverse();
-    missing
+/// Cria as pastas que faltam e grava `plain` em `dest`, tudo por descritor a partir de `root`
+/// (`Folder::create_beneath` e `Folder::write_atomic`, um componente por vez): o caminho
+/// absoluto de `dest` pode passar do `PATH_MAX`, o relativo do manifest não. Devolve o que
+/// desfazer (mesmo se a gravação falhar) e o resultado da gravação.
+fn place(root: &Path, dest: &Path, plain: &[u8]) -> (Vec<Undo>, Result<(), EngineError>) {
+    let mut steps = Vec::new();
+    let result = place_into(root, dest, plain, &mut steps);
+    (steps, result)
 }
 
-/// Cria as pastas que faltam e grava `plain` em `dest`. Devolve as pastas criadas (mesmo se a
-/// gravação falhar) e o resultado da gravação.
-fn place(root: &Path, dest: PathBuf, plain: &[u8]) -> (Vec<PathBuf>, Result<PathBuf, EngineError>) {
-    let Some(parent) = dest.parent() else {
-        return (
-            Vec::new(),
-            write_atomic(&dest, plain)
-                .map(|()| dest.clone())
-                .map_err(io_error),
-        );
+fn place_into(
+    root: &Path,
+    dest: &Path,
+    plain: &[u8],
+    steps: &mut Vec<Undo>,
+) -> Result<(), EngineError> {
+    let invalid = || EngineError::Io(io::ErrorKind::InvalidInput);
+    let parent = dest
+        .strip_prefix(root)
+        .map_err(|_| invalid())?
+        .parent()
+        .ok_or_else(invalid)?;
+    let name = name_of(dest)?;
+    let mut new_dirs = Vec::new();
+    let folder = Folder::create_beneath(root, parent, &mut new_dirs);
+    // cada pasta entra no desfazer mesmo que uma seguinte falhe
+    steps.extend(new_dirs.into_iter().map(|path| Undo::RemoveDir {
+        root: root.to_path_buf(),
+        path,
+    }));
+    let folder = match folder {
+        Ok(folder) => folder,
+        // link ou arquivo no caminho: nada é criado através dele
+        Err(OpenError::NotAFolder) => return Err(EngineError::LocalChanges),
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotADirectory => {
+            return Err(EngineError::LocalChanges)
+        }
+        Err(OpenError::Io(e)) => return Err(io_error(e)),
     };
-    let new_dirs = missing_ancestors(root, parent);
-    if let Err(e) = create_private_dir(parent) {
-        return (new_dirs, Err(io_error(e)));
-    }
-    let written = write_atomic(&dest, plain)
-        .map(|()| dest.clone())
-        .map_err(io_error);
-    (new_dirs, written)
+    folder.write_atomic(name, plain).map_err(io_error)?;
+    steps.push(Undo::RemoveFile {
+        root: root.to_path_buf(),
+        path: dest.to_path_buf(),
+    });
+    Ok(())
 }
 
 /// O nome é válido para o manifest mas tem um caractere de formatação que engana a leitura
