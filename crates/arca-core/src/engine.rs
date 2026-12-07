@@ -2421,13 +2421,19 @@ struct Created {
     roots: Vec<PathBuf>,
     /// Pastas criadas e arquivos gravados dentro das raízes, na ordem em que nasceram (a pasta
     /// antes do que vai nela). Cada passo leva a raiz da classe: o desfazer reabre a pasta-pai
-    /// descendo dela, sem seguir link, e não monta o caminho absoluto.
+    /// descendo dela, sem seguir link, e não monta o caminho absoluto (ver `undo_restore` para o
+    /// que acontece quando a pasta-pai não abre).
     steps: Vec<Undo>,
 }
 
 /// Desfaz uma restauração que falhou: o que há dentro das raízes, do último criado para o
-/// primeiro (`undo_all`: arquivo por `unlink`, pasta por `rmdir`), depois as raízes criadas. Só
+/// primeiro (`undo_all`: arquivo por `unlink`, pasta por `rmdir`, os dois pela pasta-pai aberta
+/// descendo da raiz sem seguir link), depois as raízes criadas por caminho (`remove_dir`). Só
 /// remove pasta **vazia**: se a pessoa pôs algo dentro, a pasta e o conteúdo ficam.
+///
+/// Se a pasta-pai não abre (sumiu, virou link ou arquivo), o `undo_all` de `apply.rs` não apaga o
+/// arquivo (fica) e, para uma pasta, cai em `fs::remove_dir(path)` por caminho absoluto, que
+/// segue link e só remove pasta vazia: a promessa "sem seguir link" vale só quando o pai abre.
 fn undo_restore(created: Created) {
     let _ = undo_all(created.steps);
     for root in &created.roots {
@@ -7593,6 +7599,21 @@ mod tests {
                 BTreeMap::from([("dono.txt".to_string(), b"nao mexa".to_vec())]),
                 "o arquivo da pessoa fica (pasta que já existia: {existed}) e o que a restauração \
                  gravou some"
+            );
+            // `tree` só lista arquivos: a pasta `a`, que a restauração criou para gravar `a/x.md`
+            // antes de o blob de `b.md` falhar, também tem de ter sumido
+            let entries: Vec<String> = fs::read_dir(&target)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(
+                entries,
+                ["dono.txt"],
+                "só o arquivo da pessoa fica na pasta (pasta que já existia: {existed})"
+            );
+            assert!(
+                !target.join("a").exists(),
+                "a pasta que a restauração criou some (pasta que já existia: {existed})"
             );
         }
     }

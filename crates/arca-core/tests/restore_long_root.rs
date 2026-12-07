@@ -5,20 +5,35 @@
 //! montava o caminho absoluto de cada arquivo (`safe_join`) e agia sobre ele por caminho: em
 //! `engine.rs`, `place` (`create_private_dir` recursivo e `disk::write_atomic`, que abre o
 //! temporário e o renomeia por caminho) e `undo_restore` (`fs::remove_file`/`remove_dir`).
-//! Medido no CI ANTES da correção (Linux, raiz de destino com 34 bytes no arquivo fundo; run
-//! 47906967689, commit só do teste): o controle passava, e os seis casos abaixo falhavam com
-//! `Io(InvalidFilename)` (o `ErrorKind` do `ENAMETOOLONG`; o erro do `Engine` guarda só o `kind`),
-//! com a raiz vazia e o sentinela intactos (o desfazer não apagou o que existia). Qual chamada
-//! devolveu o erro em cada caso é LEITURA do código, não medida: nos casos de arquivo fundo e
-//! em `root_4095`, o `place`; em `root_4096` e `root_4200`, antes de tudo, o `check_target`
-//! (`fs::read_dir(root)`).
+//! Medido no CI ANTES da correção (commit `93e0412`, só o teste; runs 47906967689 no #390 e
+//! 47908243085 no controle #393): o vermelho foi com a asserção ANTIGA, que esperava `Ok` em
+//! todos os casos. O controle passava e os seis casos falhavam com `Io(InvalidFilename)` (o
+//! `ErrorKind` do `ENAMETOOLONG`; o erro do `Engine` guarda só o `kind`), com a raiz vazia e o
+//! sentinela intactos. Só quatro desses vermelhos provam a correção: `root_4095`,
+//! `parent_abs_4095`, `parent_abs_4096` e `file_rel_4096`. `root_4096` e `root_4200` já davam
+//! `InvalidFilename` antes e continuam dando, hoje por asserção nova (recusa pelo
+//! `check_target`): para eles não há vermelho que prove nada. Qual chamada devolveu o erro em
+//! cada caso é LEITURA do código, não medida: nos casos de arquivo fundo e em `root_4095`, o
+//! `place`; em `root_4096` e `root_4200`, antes de tudo, o `check_target` (`fs::read_dir(root)`).
 //!
 //! Hoje o `place` e o desfazer descem por descritor (`Folder::create_beneath`,
 //! `Folder::write_atomic`, `undo_all`, como o `apply`): o que importa é o caminho RELATIVO do
-//! manifest (até 4096 bytes), não o absoluto. Limite que fica: a RAIZ é aberta por caminho
+//! manifest (até 4096 bytes), não o absoluto. A RAIZ continua aberta por caminho
 //! (`check_target` e `Folder::open_beneath`, que abre a raiz de uma vez, usada por `lock_roots`
 //! e pelo `place`), então uma raiz com 4096 bytes ou mais de caminho absoluto é recusada com
-//! `Io(InvalidFilename)`, sem escrever nada.
+//! `Io(InvalidFilename)`, sem escrever nada. Isso é limite OBSERVADO, não decisão do dono.
+//!
+//! Três cenários a mais, sobre um armazém que embrulha o `DiskStore` (`Hooked`, só API
+//! pública: `BlobStore`) e roda um gancho na leitura de blobs; não são caracterização de uma
+//! falha medida antes da correção (a produção já estava corrigida quando eles foram escritos):
+//! - `midway_failure_removes_the_deep_tree`: raiz curta que não existia, arquivo fundo (caminho
+//!   relativo de 4096 bytes, absoluto acima de 4096) gravado, o blob do arquivo seguinte falha:
+//!   o gancho confere que o arquivo fundo EXISTIA na hora da falha, e depois a raiz criada e
+//!   toda a árvore funda somem (a raiz só some se tudo dentro dela saiu) e o sentinela fica;
+//! - `a_link_or_a_file_where_a_folder_goes_is_refused`: depois do `check_target`, o gancho põe,
+//!   no lugar da pasta `a`, um link para fora da raiz ou um arquivo; o `restore` devolve
+//!   `LocalChanges`, nada é escrito através do link, e o link ou arquivo da pessoa fica. Cada
+//!   um parte de um `restore` válido (controle) no mesmo armazém.
 //!
 //! Cada caso: monta uma árvore de origem (`top` na raiz e `<pastas>/f`), faz o `snapshot` dela
 //! (que funciona, #374) e restaura o manifest numa raiz de destino que existe e está vazia. Dois
@@ -45,11 +60,12 @@
 use arca_core::disk::DiskStore;
 use arca_core::engine::{Engine, EngineError, Restored, Roots, Snapshot};
 use arca_core::manifest::validate_path;
-use arca_core::{EpochKeys, VaultKey};
+use arca_core::store::{BlobStore, Capabilities, StoreError};
+use arca_core::{EpochKeys, ObjectId, ObjectKind, VaultKey};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 /// Pasta única em `temp_dir()`, removida no `Drop` (a árvore funda já foi apagada antes, por
@@ -321,6 +337,286 @@ fn describe(rows: &[Row]) -> Vec<String> {
     rows.iter().map(|r| format!("{r:?}")).collect()
 }
 
+/// Gancho do `Hooked`: roda a cada `get` de blob; `Some(erro)` faz o `get` falhar.
+type Hook = Box<dyn FnMut(&ObjectId) -> Option<StoreError> + Send>;
+type HookSlot = Arc<Mutex<Option<Hook>>>;
+/// O que o gancho viu no disco: o arquivo fundo `f` e `top`, lidos por descida (`None` = não leu).
+type Seen = Option<(Option<Vec<u8>>, Option<Vec<u8>>)>;
+
+/// `DiskStore` com um gancho na leitura de blobs (só API pública: `BlobStore`). O gancho roda
+/// no meio do `restore`, depois de a raiz existir e de o `check_target` ter passado.
+struct Hooked {
+    inner: DiskStore,
+    hook: HookSlot,
+}
+
+impl BlobStore for Hooked {
+    async fn put(&self, id: &ObjectId, bytes: &[u8]) -> Result<(), StoreError> {
+        self.inner.put(id, bytes).await
+    }
+    async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
+        if id.kind == ObjectKind::Blob {
+            let mut slot = self.hook.lock().unwrap();
+            if let Some(hook) = slot.as_mut() {
+                if let Some(error) = hook(id) {
+                    return Err(error);
+                }
+            }
+        }
+        self.inner.get(id).await
+    }
+    async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
+        self.inner.has(id).await
+    }
+    async fn list(&self, kind: ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
+        self.inner.list(kind).await
+    }
+    async fn delete(&self, id: &ObjectId) -> Result<(), StoreError> {
+        self.inner.delete(id).await
+    }
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
+
+fn hooked_engine(tmp: &Tmp) -> (Engine<Hooked>, HookSlot) {
+    let hook = HookSlot::default();
+    let store = Hooked {
+        inner: DiskStore::open(tmp.0.join("store")).unwrap(),
+        hook: Arc::clone(&hook),
+    };
+    let keys = EpochKeys::derive(&VaultKey::from_bytes([3u8; 32]), 1);
+    (Engine::new(store, keys, "p").unwrap(), hook)
+}
+
+fn only_vault(root: &Path) -> Roots {
+    Roots {
+        vault: Some(root.to_path_buf()),
+        config: None,
+        secret: None,
+    }
+}
+
+/// Nomes (ordenados) do que há na pasta `dir`, por caminho (só para pastas rasas).
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut found: Vec<String> = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort();
+    found
+}
+
+/// Uma restauração que falha no meio desfaz a árvore funda inteira (P-43), por descritor: o
+/// arquivo fundo (caminho relativo de 4096 bytes, absoluto acima disso) é gravado primeiro e o
+/// blob do arquivo seguinte falha. Devolve os problemas achados (vazio = tudo como esperado).
+async fn midway_failure_removes_the_deep_tree() -> Vec<String> {
+    let mut problems = Vec::new();
+    let tmp = Tmp::new();
+    let names = chain(4094, 100);
+    let rel = format!("{}/f", names.join("/"));
+    let (vault, dest) = (tmp.0.join("vault"), tmp.0.join("dest"));
+    let source_ready = (|| -> io::Result<()> {
+        fs::create_dir(&vault)?;
+        make_chain(&vault, &names)?;
+        fs::write("f", b"x")?;
+        std::env::set_current_dir(&vault)?;
+        fs::write("top", b"y")?;
+        fs::write(tmp.0.join("keep"), b"k")
+    })()
+    .is_ok();
+    let (engine, hook) = hooked_engine(&tmp);
+    let snapshot = if source_ready {
+        engine.snapshot(&only_vault(&vault), 1).await.ok()
+    } else {
+        None
+    };
+    let Some(Snapshot::Created { id, manifest, .. }) = snapshot else {
+        return vec![format!(
+            "midway: a origem não montou ou o snapshot falhou ({source_ready})"
+        )];
+    };
+    // premissa: o arquivo fundo vem antes de `top` na ordem do manifest (é gravado primeiro)
+    let order: Vec<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
+    if order != [rel.as_str(), "top"] {
+        problems.push(format!(
+            "midway: ordem do manifest inesperada ({} entradas)",
+            order.len()
+        ));
+        return problems;
+    }
+    let (failing_blob, base) = (manifest.files[1].blob.0, tmp.0.clone());
+    let dest_names = ["dest".to_string()];
+    let leaf_names: Vec<String> = dest_names.iter().chain(&names).cloned().collect();
+    // o que o disco tinha na hora da falha, lido por descida: o efeito a desfazer EXISTIA
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let seen_in_hook = Arc::clone(&seen);
+    *hook.lock().unwrap() = Some(Box::new(move |id: &ObjectId| {
+        if id.hash != failing_blob {
+            return None;
+        }
+        let leaf = read_in(&base, &leaf_names, "f").ok();
+        let top = read_in(&base, &dest_names, "top").ok();
+        *seen_in_hook.lock().unwrap() = Some((leaf, top));
+        Some(StoreError::Unavailable(io::ErrorKind::Other))
+    }));
+
+    let outcome = engine.restore(&id, &only_vault(&dest)).await;
+    let _ = std::env::set_current_dir(&tmp.0);
+    let at_failure = seen.lock().unwrap().clone();
+    if at_failure != Some((Some(b"x".to_vec()), None)) {
+        problems.push(format!(
+            "midway: na hora da falha o arquivo fundo devia existir e `top` não: {at_failure:?}"
+        ));
+    }
+    let expected = Err(EngineError::Store(StoreError::Unavailable(
+        io::ErrorKind::Other,
+    )));
+    if outcome != expected {
+        problems.push(format!(
+            "midway: desfecho {outcome:?}, esperado {expected:?}"
+        ));
+    }
+    if fs::symlink_metadata(&dest).is_ok() {
+        problems
+            .push("midway: a raiz criada pela restauração (e a árvore funda) ficou".to_string());
+    }
+    if names_in(&tmp.0) != ["keep", "store", "vault"] {
+        problems.push(format!(
+            "midway: a pasta-mãe tem {:?}, esperado só keep, store e vault",
+            names_in(&tmp.0)
+        ));
+    }
+    if fs::read(tmp.0.join("keep")).ok().as_deref() != Some(b"k".as_slice()) {
+        problems.push("midway: o sentinela mudou ou sumiu".to_string());
+    }
+    let wiped = std::env::set_current_dir(&tmp.0)
+        .and_then(|()| wipe_here())
+        .is_ok();
+    if !wiped {
+        problems.push("midway: a limpeza da árvore funda falhou".to_string());
+    }
+    problems
+}
+
+/// Põe um link para `outside` em `at`.
+fn plant_link(at: &Path, outside: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(outside, at)
+}
+
+/// Põe um arquivo da pessoa em `at`.
+fn plant_file(at: &Path, _outside: &Path) -> io::Result<()> {
+    fs::write(at, b"dono")
+}
+
+/// Depois do `check_target` (na 1ª leitura de blob), um link ou um arquivo aparece no lugar da
+/// pasta `a`: o `restore` o recusa com `LocalChanges`, não escreve através do link e não apaga o
+/// que a pessoa pôs. Parte de um `restore` válido do mesmo armazém (controle).
+async fn a_link_or_a_file_where_a_folder_goes_is_refused(
+    name: &str,
+    plant: fn(&Path, &Path) -> io::Result<()>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let tmp = Tmp::new();
+    let vault = tmp.0.join("vault");
+    let source_ready = (|| -> io::Result<()> {
+        fs::create_dir_all(vault.join("a"))?;
+        fs::write(vault.join("a/x.md"), b"1")?;
+        fs::write(vault.join("b.md"), b"2")
+    })()
+    .is_ok();
+    let (engine, hook) = hooked_engine(&tmp);
+    let snapshot = if source_ready {
+        engine.snapshot(&only_vault(&vault), 1).await.ok()
+    } else {
+        None
+    };
+    let Some(Snapshot::Created { id, .. }) = snapshot else {
+        return vec![format!("{name}: a origem não montou ou o snapshot falhou")];
+    };
+    // controle: sem o gancho o mesmo manifest restaura os dois arquivos
+    let ok = tmp.0.join("ok");
+    let control = engine.restore(&id, &only_vault(&ok)).await;
+    let control_files = (
+        fs::read(ok.join("a/x.md")).ok(),
+        fs::read(ok.join("b.md")).ok(),
+    );
+    if control
+        != Ok(Restored {
+            files: 2,
+            skipped: 0,
+        })
+        || control_files != (Some(b"1".to_vec()), Some(b"2".to_vec()))
+    {
+        problems.push(format!(
+            "{name}: o restore de controle devia gravar os 2 arquivos: {control:?} {control_files:?}"
+        ));
+        return problems;
+    }
+
+    let (outside, dest) = (tmp.0.join("outside"), tmp.0.join("dest"));
+    if fs::create_dir(&outside).is_err() {
+        return vec![format!("{name}: não criou a pasta de fora")];
+    }
+    let (planted_at, outside_in_hook) = (dest.join("a"), outside.clone());
+    let mut fired = false;
+    *hook.lock().unwrap() = Some(Box::new(move |_: &ObjectId| {
+        if !fired {
+            fired = true;
+            let _ = plant(&planted_at, &outside_in_hook);
+        }
+        None
+    }));
+
+    let outcome = engine.restore(&id, &only_vault(&dest)).await;
+    if outcome != Err(EngineError::LocalChanges) {
+        problems.push(format!(
+            "{name}: desfecho {outcome:?}, esperado LocalChanges"
+        ));
+    }
+    // o que a pessoa pôs continua lá, e nada foi escrito através dele
+    let planted = fs::symlink_metadata(dest.join("a"));
+    let kept = match name {
+        "link" => {
+            planted.is_ok_and(|m| m.file_type().is_symlink())
+                && fs::read_link(dest.join("a")).ok().as_deref() == Some(outside.as_path())
+        }
+        _ => {
+            planted.is_ok_and(|m| m.file_type().is_file())
+                && fs::read(dest.join("a")).ok().as_deref() == Some(b"dono".as_slice())
+        }
+    };
+    if !kept {
+        problems.push(format!(
+            "{name}: o link ou arquivo da pessoa não ficou como estava"
+        ));
+    }
+    if !names_in(&outside).is_empty() {
+        problems.push(format!(
+            "{name}: escreveu através do link: {:?}",
+            names_in(&outside)
+        ));
+    }
+    if names_in(&dest) != ["a"] {
+        problems.push(format!(
+            "{name}: o destino tem {:?}, esperado só `a`",
+            names_in(&dest)
+        ));
+    }
+    problems
+}
+
+async fn run_scenarios() -> Vec<String> {
+    let mut problems = midway_failure_removes_the_deep_tree().await;
+    problems.extend(a_link_or_a_file_where_a_folder_goes_is_refused("link", plant_link).await);
+    problems.extend(a_link_or_a_file_where_a_folder_goes_is_refused("file", plant_file).await);
+    problems
+}
+
 async fn run_all() -> Vec<Row> {
     let cases = [
         // controle: o cenário monta, o `restore` funciona em geral
@@ -379,15 +675,21 @@ fn restore_into_a_long_destination_keeps_what_existed_and_restores_what_it_can()
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap();
-            let _ = tx.send(runtime.block_on(run_all()));
+            let _ = tx.send(runtime.block_on(async { (run_all().await, run_scenarios().await) }));
         })
         .unwrap();
-    let rows = match rx.recv_timeout(Duration::from_secs(240)) {
-        Ok(rows) => rows,
+    let (rows, scenario_problems) = match rx.recv_timeout(Duration::from_secs(240)) {
+        Ok(done) => done,
         Err(mpsc::RecvTimeoutError::Timeout) => panic!("o cenário passou de 240 s"),
         Err(mpsc::RecvTimeoutError::Disconnected) => panic!("a thread do cenário morreu"),
     };
     let table = describe(&rows);
+
+    // falha no meio com árvore funda, e link ou arquivo no lugar de pasta (cenários à parte)
+    assert!(
+        scenario_problems.is_empty(),
+        "cenários de falha no meio e de link ou arquivo no caminho: {scenario_problems:#?}"
+    );
 
     // premissa: a raiz de destino existe com o comprimento previsto e está vazia, o manifest aceita
     // o caminho e o snapshot da origem funcionou (2 arquivos), antes de qualquer conclusão
