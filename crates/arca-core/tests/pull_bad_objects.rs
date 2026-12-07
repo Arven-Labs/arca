@@ -1,20 +1,25 @@
-//! O teto de bytes de uma rodada de `Engine::pull` conta também o que é **lido e descartado**:
-//! objeto que falha no hash (corrupto), que não é um envelope do tipo do id (malformado), manifest
-//! da época do dispositivo que não abre (forjado) e manifest de outra época. Antes, só os bytes
-//! gravados gastavam o teto, e o hub podia fazer cada rodada baixar uma lista inteira de objetos
-//! ruins sem que `byte_limit_reached` ligasse.
+//! O teto de bytes de uma rodada de `Engine::pull` conta também os bytes lidos de **blob
+//! corrompido** (o hash não bate). Antes, só os bytes gravados gastavam o teto, e o hub podia
+//! fazer cada rodada baixar uma lista inteira de blobs corrompidos sem que `byte_limit_reached`
+//! ligasse. O blob corrompido pode gastar o teto porque já retém todos os manifests (`blob_gap`):
+//! encerrar a rodada nele não tira dela nada que ela gravaria.
+//!
+//! O contrário também é contrato (testes de **liveness**, que passam antes e depois): objeto
+//! malformado, manifest forjado, manifest de outra época e manifest corrompido **não** gastam o
+//! teto nem encerram a rodada, porque nunca retiveram a rodada (P-32). Se gastassem, quem
+//! controla a origem travaria a gravação dos bons listando lixo antes deles.
 //!
 //! Só usa a API pública, com um hub falso que o teste controla: ele serve o que lhe mandam
 //! (inclusive bytes que não têm o hash do id), lista numa ordem fixa e conta quantas vezes cada id
 //! foi lido (`get`). A premissa de cada teste é o número exato de leituras por id, e não só o flag.
 //!
-//! O limite que o teto **não** cobre continua valendo: ele limita a banda **por rodada** (o teto
-//! mais o objeto que o estoura), e não impede que a rodada seguinte leia de novo os mesmos objetos
-//! ruins.
+//! O que o teto **não** cobre: a banda dos objetos que não gastam (acima), e a repetição entre
+//! rodadas (a seguinte lê de novo o mesmo lixo).
 
 use arca_core::backend::Backend;
 use arca_core::disk::DiskStore;
 use arca_core::engine::Engine;
+use arca_core::manifest::Manifest;
 use arca_core::replicate::ReplicateReport;
 use arca_core::store::{BlobStore, Capabilities, StoreError};
 use arca_core::{
@@ -50,6 +55,12 @@ impl Drop for Tmp {
 struct Obj {
     id: ObjectId,
     served: Vec<u8>,
+}
+
+impl Obj {
+    fn len(&self) -> u64 {
+        self.served.len() as u64
+    }
 }
 
 /// Hub falso, só de leitura: lista numa ordem fixa, serve o que `served` tem e conta os `get`.
@@ -141,10 +152,31 @@ fn good_blob(n: u8, total: usize) -> Obj {
     }
 }
 
+/// Manifest legítimo, selado com as chaves do dispositivo: o `classify` do `pull` o aceita.
+fn good_manifest(n: u64) -> Obj {
+    let manifest = Manifest {
+        format_version: 1,
+        key_epoch: 1,
+        base_version: None,
+        merged_from: Vec::new(),
+        counter: n,
+        device: "a".to_string(),
+        created_at: n,
+        files: Vec::new(),
+    };
+    let sealed = manifest.seal(&keys()).unwrap();
+    Obj {
+        id: sealed.id,
+        served: sealed.bytes,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Class {
-    /// Blob cujo id não bate com os bytes servidos (`StoreError::Corrupt`).
-    Corrupt,
+    /// Blob cujo id não bate com os bytes servidos (`StoreError::Corrupt`): retém os manifests.
+    CorruptBlob,
+    /// Manifest cujo id não bate com os bytes servidos: só vai para `corrupt`, não retém nada.
+    CorruptManifest,
     /// Blob com o hash certo e sem envelope (`report.malformed`).
     Malformed,
     /// Manifest da época 1 (a do dispositivo) com envelope válido e corpo que não abre
@@ -154,8 +186,9 @@ enum Class {
     Foreign,
 }
 
-const CLASSES: [Class; 4] = [
-    Class::Corrupt,
+/// As classes que não gastam o teto nem encerram a rodada.
+const FREE: [Class; 4] = [
+    Class::CorruptManifest,
     Class::Malformed,
     Class::Forged,
     Class::Foreign,
@@ -164,11 +197,18 @@ const CLASSES: [Class; 4] = [
 /// Objeto ruim da classe dada com `total` bytes servidos; `n` o torna distinto dos outros.
 fn bad(class: Class, n: u8, total: usize) -> Obj {
     match class {
-        Class::Corrupt => Obj {
-            // o id é o de outros bytes: o `verified_get` recusa o que o hub serve
-            id: ObjectId::of(ObjectKind::Blob, &envelope(ObjectKind::Blob, 1, &[0xC0, n])),
-            served: vec![n; total],
-        },
+        Class::CorruptBlob | Class::CorruptManifest => {
+            let kind = if matches!(class, Class::CorruptBlob) {
+                ObjectKind::Blob
+            } else {
+                ObjectKind::Manifest
+            };
+            Obj {
+                // o id é o de outros bytes: o `verified_get` recusa o que o hub serve
+                id: ObjectId::of(kind, &envelope(kind, 1, &[0xC0, n])),
+                served: vec![n; total],
+            }
+        }
         Class::Malformed => {
             let bytes = vec![n; total];
             Obj {
@@ -190,7 +230,7 @@ fn bad(class: Class, n: u8, total: usize) -> Obj {
 /// Quantos objetos da classe o relatório da rodada acusou.
 fn reported(class: Class, report: &ReplicateReport) -> usize {
     match class {
-        Class::Corrupt => report.corrupt.len(),
+        Class::CorruptBlob | Class::CorruptManifest => report.corrupt.len(),
         Class::Malformed => report.malformed.len(),
         Class::Forged => report.forged.len(),
         Class::Foreign => report.foreign_epochs.len(),
@@ -203,63 +243,45 @@ async fn stored(local: &Backend) -> usize {
 }
 
 #[tokio::test]
-async fn bad_objects_of_every_class_spend_the_round_byte_limit() {
+async fn corrupt_blobs_spend_the_round_byte_limit() {
     const TOTAL: usize = 100;
-    // o teto cabe 2 objetos e meio: o 3º leva a soma a 300 e encerra a rodada
+    // o teto cabe 2 blobs e meio: o 3º leva a soma a 300 e encerra a rodada
     const LIMIT: u64 = 250;
     let tmp = Tmp::new();
-    let mut wrong = Vec::new();
-    for (n, class) in CLASSES.into_iter().enumerate() {
-        let objects: Vec<Obj> = (1..=6u8).map(|i| bad(class, i, TOTAL)).collect();
-        // premissa: seis objetos de 100 bytes (600 no total) e distintos, todos listados
-        let hub = Hub::new(&objects);
-        let kind = objects[0].id.kind;
-        if hub.list(kind).await.unwrap().len() != 6 {
-            wrong.push(format!("{class:?}: o hub não lista 6 objetos distintos"));
-        }
+    let objects: Vec<Obj> = (1..=6u8)
+        .map(|i| bad(Class::CorruptBlob, i, TOTAL))
+        .collect();
+    // premissa: seis blobs distintos de 100 bytes (600 no total), todos listados
+    let hub = Hub::new(&objects);
+    assert_eq!(hub.list(ObjectKind::Blob).await.unwrap().len(), 6);
+    assert!(objects.iter().map(Obj::len).sum::<u64>() > LIMIT);
 
-        let dest = local(&tmp, &format!("local-{n}"));
-        let engine = Engine::new(dest.clone(), keys(), "b")
-            .unwrap()
-            .with_pull_limit(LIMIT);
-        let report = engine.pull(&hub).await.unwrap();
+    let dest = local(&tmp, "destino");
+    let engine = Engine::new(dest.clone(), keys(), "b")
+        .unwrap()
+        .with_pull_limit(LIMIT);
+    let report = engine.pull(&hub).await.unwrap();
 
-        let got = (
-            hub.reads_of(&objects),
-            report.byte_limit_reached,
-            report.manifests_withheld,
-            report.copied,
-            reported(class, &report),
-        );
-        let expected = (vec![1, 1, 1, 0, 0, 0], true, true, 0, 3);
-        if got != expected {
-            wrong.push(format!("{class:?}: veio {got:?}, esperado {expected:?}"));
-        }
-        let kept = stored(&dest).await;
-        if kept != 0 {
-            wrong.push(format!("{class:?}: {kept} objetos gravados"));
-        }
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(hub.reads_of(&objects), vec![1, 1, 1, 0, 0, 0], "{report:?}");
+    assert!(
+        report.byte_limit_reached && report.manifests_withheld,
+        "{report:?}"
+    );
+    // o que estoura também é acusado: 3 lidos, 3 em `corrupt`
+    assert_eq!((report.copied, report.corrupt.len()), (0, 3), "{report:?}");
+    assert_eq!(stored(&dest).await, 0);
 }
 
 #[tokio::test]
-async fn small_bad_objects_mixed_with_good_blobs_stop_the_round_only_when_summed() {
+async fn small_corrupt_blobs_mixed_with_good_blobs_stop_the_round_only_when_summed() {
     let tmp = Tmp::new();
-    // 3 blobs bons de 60 bytes (180) e 8 ruins de 20 bytes (160), alternando corrupto e
-    // malformado: nenhum dos dois grupos sozinho chega ao teto de 250, a soma (340) passa
+    // 3 blobs bons de 60 bytes (180) e 8 corrompidos de 20 bytes (160): nenhum dos dois grupos
+    // sozinho chega ao teto de 250, a soma (340) passa
     let good: Vec<Obj> = (1..=3u8).map(|i| good_blob(i, 60)).collect();
     let small: Vec<Obj> = (0..8u8)
-        .map(|i| {
-            let class = if i % 2 == 0 {
-                Class::Corrupt
-            } else {
-                Class::Malformed
-            };
-            bad(class, 10 + i, 20)
-        })
+        .map(|i| bad(Class::CorruptBlob, 10 + i, 20))
         .collect();
-    // g0 b0 b1 b2 g1 b3 b4 b5 g2 b6 b7: acumulado 60 80 100 120 180 200 220 240 e o g2 (300) não cabe
+    // g0 b0 b1 b2 g1 b3 b4 b5 g2 b6 b7: acumulado 60 80 100 120 180 200 220 240, e o g2 estoura
     let objects = vec![
         good[0].clone(),
         small[0].clone(),
@@ -274,9 +296,9 @@ async fn small_bad_objects_mixed_with_good_blobs_stop_the_round_only_when_summed
         small[7].clone(),
     ];
     let limit = 250u64;
-    assert!(good.iter().map(|o| o.served.len() as u64).sum::<u64>() < limit);
-    assert!(small.iter().map(|o| o.served.len() as u64).sum::<u64>() < limit);
-    assert!(objects.iter().map(|o| o.served.len() as u64).sum::<u64>() > limit);
+    assert!(good.iter().map(Obj::len).sum::<u64>() < limit);
+    assert!(small.iter().map(Obj::len).sum::<u64>() < limit);
+    assert!(objects.iter().map(Obj::len).sum::<u64>() > limit);
 
     let hub = Hub::new(&objects);
     let dest = local(&tmp, "destino");
@@ -303,7 +325,7 @@ async fn small_bad_objects_mixed_with_good_blobs_stop_the_round_only_when_summed
 }
 
 #[tokio::test]
-async fn once_the_hub_serves_healthy_objects_the_next_round_copies_them() {
+async fn once_the_hub_serves_healthy_blobs_the_next_round_copies_them() {
     let tmp = Tmp::new();
     // 4 blobs que o hub serve corrompidos (100 bytes cada) e 2 bons; os 6, íntegros, somam 240
     let real: Vec<Obj> = (1..=6u8).map(|i| good_blob(i, 40)).collect();
@@ -312,7 +334,7 @@ async fn once_the_hub_serves_healthy_objects_the_next_round_copies_them() {
         obj.served = vec![0xEE; 100];
     }
     let limit = 250u64;
-    assert!(real.iter().map(|o| o.served.len() as u64).sum::<u64>() <= limit);
+    assert!(real.iter().map(Obj::len).sum::<u64>() <= limit);
 
     let hub = Hub::new(&served);
     let dest = local(&tmp, "destino");
@@ -363,4 +385,54 @@ async fn the_limit_still_holds_for_good_objects() {
     );
     assert_eq!(report.copied, 2, "{report:?}");
     assert_eq!(stored(&dest).await, 2);
+}
+
+/// Liveness: seis objetos ruins de 100 bytes (600, bem mais que o teto) listados ANTES dos bons.
+/// O teto é exatamente o que os bons ocupam, então qualquer gasto do lixo o estouraria. A rodada
+/// tem de ler tudo uma vez, gravar os bons e **não** ligar `byte_limit_reached` nem reter nada.
+#[tokio::test]
+async fn bad_objects_that_never_held_the_round_do_not_spend_the_limit_nor_end_the_round() {
+    const BAD_TOTAL: usize = 100;
+    let tmp = Tmp::new();
+    let mut wrong = Vec::new();
+    for (n, class) in FREE.into_iter().enumerate() {
+        let bads: Vec<Obj> = (1..=6u8).map(|i| bad(class, i, BAD_TOTAL)).collect();
+        // os bons do mesmo tipo do lixo, listados depois dele
+        let goods: Vec<Obj> = match class {
+            Class::Malformed => (1..=2u8).map(|i| good_blob(i, 60)).collect(),
+            _ => vec![good_manifest(1)],
+        };
+        let limit: u64 = goods.iter().map(Obj::len).sum();
+        // premissa: o lixo sozinho passa do teto, e os bons cabem nele no byte exato
+        assert!(bads.iter().map(Obj::len).sum::<u64>() > limit, "{class:?}");
+        let objects: Vec<Obj> = bads.iter().chain(&goods).cloned().collect();
+
+        let hub = Hub::new(&objects);
+        let dest = local(&tmp, &format!("destino-{n}"));
+        let engine = Engine::new(dest.clone(), keys(), "b")
+            .unwrap()
+            .with_pull_limit(limit);
+        let report = engine.pull(&hub).await.unwrap();
+
+        let got = (
+            hub.reads_of(&objects),
+            report.byte_limit_reached,
+            report.manifests_withheld,
+            report.copied,
+            stored(&dest).await,
+            reported(class, &report),
+        );
+        let expected = (
+            vec![1; objects.len()],
+            false,
+            false,
+            goods.len(),
+            goods.len(),
+            bads.len(),
+        );
+        if got != expected {
+            wrong.push(format!("{class:?}: veio {got:?}, esperado {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
