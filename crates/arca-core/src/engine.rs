@@ -7570,6 +7570,40 @@ mod tests {
     /// criou na pasta depois da conferência de "vazia" não é dela para apagar quando falha.
     #[tokio::test]
     async fn a_failed_restore_never_deletes_a_file_the_user_created_in_the_target() {
+        /// Envolve o `LaggedList` e anota, quando o blob que falha é pedido, se `watch`
+        /// (`a/x.md`) já era um arquivo: a premissa de que havia o que desfazer.
+        struct Probe {
+            inner: LaggedList,
+            failing: ObjectId,
+            watch: PathBuf,
+            seen: std::sync::Arc<Mutex<Option<bool>>>,
+        }
+
+        impl BlobStore for Probe {
+            async fn put(&self, id: &ObjectId, bytes: &[u8]) -> Result<(), StoreError> {
+                self.inner.put(id, bytes).await
+            }
+            async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
+                if *id == self.failing {
+                    let existed = fs::metadata(&self.watch).is_ok_and(|m| m.is_file());
+                    *self.seen.lock().unwrap() = Some(existed);
+                }
+                self.inner.get(id).await
+            }
+            async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
+                self.inner.has(id).await
+            }
+            async fn list(&self, kind: ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
+                self.inner.list(kind).await
+            }
+            async fn delete(&self, id: &ObjectId) -> Result<(), StoreError> {
+                self.inner.delete(id).await
+            }
+            fn capabilities(&self) -> Capabilities {
+                self.inner.capabilities()
+            }
+        }
+
         for existed in [false, true] {
             let rig = Rig::new();
             let vault = rig.dir("vault");
@@ -7579,10 +7613,11 @@ mod tests {
             let tip = rig.engine("pc").heads().await.unwrap().tips.remove(0);
             let last = &tip.manifest.files[1];
             let lag = LaggedList::new(&rig.store);
-            lag.fail_get(&ObjectId {
+            let failing = ObjectId {
                 kind: ObjectKind::Blob,
                 hash: last.blob.0,
-            });
+            };
+            lag.fail_get(&failing);
 
             let target = if existed {
                 rig.dir("ja-existia-vazia")
@@ -7591,9 +7626,22 @@ mod tests {
             };
             // o blob do primeiro arquivo é lido depois de a pasta existir: a pessoa cria um arquivo
             lag.drop_file_on_first_blob_get(&target.join("dono.txt"), b"nao mexa");
-            let eng = Engine::new(lag.clone(), keys(1), "pc").unwrap();
+            let seen = std::sync::Arc::new(Mutex::new(None));
+            let probe = Probe {
+                inner: lag.clone(),
+                failing,
+                watch: target.join("a/x.md"),
+                seen: std::sync::Arc::clone(&seen),
+            };
+            let eng = Engine::new(probe, keys(1), "pc").unwrap();
 
             assert!(eng.restore(&id, &vault_only(&target)).await.is_err());
+            assert_eq!(
+                *seen.lock().unwrap(),
+                Some(true),
+                "premissa: `a/x.md` já estava gravado quando o blob de `b.md` falhou, ou não há \
+                 nada a desfazer (pasta que já existia: {existed})"
+            );
             assert_eq!(
                 tree(&target),
                 BTreeMap::from([("dono.txt".to_string(), b"nao mexa".to_vec())]),
