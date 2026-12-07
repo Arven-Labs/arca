@@ -24,8 +24,11 @@
 //! É teste de **caracterização** (o código já existe e este PR ainda não o muda): cada teste
 //! afirma primeiro a premissa (a cópia existe em disco, naquela profundidade, e foi criada pelo
 //! `save_conflict_losers` ou pelo `recover`) e depois o que a listagem devolve **hoje**. Por isso
-//! passa de primeira: não há rodada vermelha por asserção. Quando a correção decidir o que a
-//! listagem faz acima de 64, este arquivo muda junto.
+//! passa de primeira: não há rodada vermelha por asserção. Os dois primeiros testes **continuam
+//! valendo** depois da correção: `list_kept` e `list_conflict_losers` não mudaram (decisão do
+//! dono: o silêncio vira visível por um método novo e separado, `list_kept_too_deep` e
+//! `list_conflict_losers_too_deep`, que devolvem a pasta de profundidade 65 de cada árvore cortada).
+//! Os dois testes seguintes (`*_too_deep_*`) são do método novo e têm rodada vermelha.
 //!
 //! Sem `chdir`: o caminho absoluto de 70 níveis de 1 byte cabe folgado no limite do sistema, então
 //! os dois testes podem rodar em paralelo.
@@ -350,6 +353,11 @@ const CASES: &[Case] = &[
     ),
 ];
 
+/// Cadeia só de pastas vazias, criada na 1ª raiz de todo caso. Nome que nenhum caso usa. Este
+/// guarda ("pasta de corte vazia não conta") passa também sobre o esqueleto: só uma mutação (tirar
+/// o filtro de `cut_folders`) o prova.
+const EMPTY: (&str, usize) = ("w", 65);
+
 fn chain(name: &str, depth: usize) -> String {
     [name].repeat(depth).join("/")
 }
@@ -417,6 +425,10 @@ async fn list_kept_too_deep_returns_the_folder_where_the_listing_stopped() {
         for (file, content) in &planted {
             assert_eq!(&fs::read(file).unwrap(), content, "{label}: {file:?}");
         }
+
+        // uma árvore de 65 pastas vazias na 1ª raiz: a pasta do corte não tem nada dentro, então
+        // não pode aparecer (senão o aviso nunca sumiria)
+        fs::create_dir_all(vault.join(chain(EMPTY.0, EMPTY.1))).unwrap();
 
         let mut cut = eng.list_kept_too_deep(&roots).await.unwrap();
         cut.sort();
@@ -486,6 +498,10 @@ async fn list_conflict_losers_too_deep_returns_the_folder_where_the_listing_stop
         for (file, content) in &planted {
             assert_eq!(&fs::read(file).unwrap(), content, "{label}: {file:?}");
         }
+
+        // uma árvore de 65 pastas vazias em `config`: a pasta do corte não tem nada dentro, então
+        // não pode aparecer (senão o aviso nunca sumiria)
+        fs::create_dir_all(dir.join("config").join(chain(EMPTY.0, EMPTY.1))).unwrap();
 
         let mut cut = eng
             .list_conflict_losers_too_deep(&dir, &roots)

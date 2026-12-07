@@ -191,9 +191,55 @@ pub(crate) fn list(dir: &Path) -> Result<Vec<LoserCopy>, EngineError> {
     Ok(out)
 }
 
-/// Esqueleto: ainda não vê nada (o comportamento de antes de existir).
-pub(crate) fn list_too_deep(_dir: &Path) -> Result<Vec<PathBuf>, EngineError> {
-    Ok(Vec::new())
+/// As pastas onde o `collect` (daqui e de `kept.rs`) parou de descer, para quem lista saber que
+/// há o que ele não viu. Percorre sob `current` do mesmo jeito que o `collect` (só pasta de
+/// verdade, nunca link) e, ao chegar à profundidade `MAX_DEPTH + 1`, que o `collect` não lê,
+/// anota a pasta **se ela tem alguma coisa dentro** e não desce mais: o que há lá embaixo não é
+/// olhado (pode ser só pastas vazias, e não se sabe). Pasta vazia no corte não é anotada: não há
+/// o que ver, e o aviso nunca sumiria. Erro de E/S ao ler uma pasta (que não seja "não existe")
+/// devolve o erro, como o `collect`.
+pub(crate) fn cut_folders(
+    current: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), EngineError> {
+    let mut entries = match fs::read_dir(current) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_error(e)),
+    };
+    if depth > MAX_DEPTH {
+        if entries.next().transpose().map_err(io_error)?.is_some() {
+            out.push(current.to_path_buf());
+        }
+        return Ok(());
+    }
+    for entry in entries {
+        let entry = entry.map_err(io_error)?;
+        if entry.file_type().map_err(io_error)?.is_dir() {
+            cut_folders(&entry.path(), depth + 1, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// As pastas onde `list` parou de descer em `dir/config` e `dir/secret` (ver `cut_folders`), em
+/// ordem estável.
+pub(crate) fn list_too_deep(dir: &Path) -> Result<Vec<PathBuf>, EngineError> {
+    let mut out = Vec::new();
+    for (name, _) in CLASS_DIRS {
+        let class_dir = dir.join(name);
+        // a mesma regra do `list`: a pasta da classe tem de ser uma pasta de verdade
+        match fs::symlink_metadata(&class_dir) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io_error(e)),
+        }
+        cut_folders(&class_dir, 0, &mut out)?;
+    }
+    out.sort();
+    Ok(out)
 }
 
 /// Apaga as cópias de `copies` que ainda são o que a arca gravou.

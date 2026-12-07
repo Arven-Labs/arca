@@ -10,7 +10,7 @@
 use crate::apply::current_sha;
 use crate::dirfd::{Folder, OpenError};
 use crate::engine::EngineError;
-use crate::losers::{remove_in, ClearReport, Skip, MAX_DEPTH};
+use crate::losers::{cut_folders, remove_in, ClearReport, Skip, MAX_DEPTH};
 use crate::manifest::Class;
 use crate::scan::MAX_FILE_BYTES;
 use std::fs;
@@ -118,9 +118,15 @@ pub(crate) fn list(roots: &[(Class, PathBuf)]) -> Result<Vec<KeptOriginal>, Engi
     Ok(out)
 }
 
-/// Esqueleto: ainda não vê nada (o comportamento de antes de existir).
-pub(crate) fn list_too_deep(_roots: &[(Class, PathBuf)]) -> Result<Vec<PathBuf>, EngineError> {
-    Ok(Vec::new())
+/// As pastas onde `list` parou de descer sob as raízes ligadas (ver `losers::cut_folders`), em
+/// ordem estável.
+pub(crate) fn list_too_deep(roots: &[(Class, PathBuf)]) -> Result<Vec<PathBuf>, EngineError> {
+    let mut out = Vec::new();
+    for (_, root) in roots {
+        cut_folders(root, 0, &mut out)?;
+    }
+    out.sort();
+    Ok(out)
 }
 
 /// Apaga os itens de `items` que ainda são o que a recuperação guardou. Nada do que o chamador

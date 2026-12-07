@@ -93,8 +93,10 @@ engine.apply(from: Option<&ObjectId>, to: &ObjectId, &Roots) -> Applied { create
 engine.recover(&Roots)                 -> Recovered { rolled_back, completed, kept }   // apply interrompido, §7
 engine.list_kept(&Roots)                                   -> Vec<KeptOriginal>  // P-33 item 5, §7
 engine.clear_kept(&Roots, &[KeptOriginal])                 -> ClearReport { removed, skipped, kept }   // P-33 item 5, §7
+engine.list_kept_too_deep(&Roots)                          -> Vec<PathBuf>       // P-45 (3): pastas de profundidade 65 (não lida por list_kept) com algo dentro
 engine.list_conflict_losers(dir, &Roots)                   -> Vec<LoserCopy>     // P-28, §7
 engine.clear_conflict_losers(dir, &Roots, &[LoserCopy])    -> ClearReport { removed, skipped, kept }   // P-28, §7
+engine.list_conflict_losers_too_deep(dir, &Roots)          -> Vec<PathBuf>       // P-45 (3): idem, para list_conflict_losers
 Roots { vault, config, secret: Option<PathBuf> }   // classe sem pasta = desligada
 ```
 
