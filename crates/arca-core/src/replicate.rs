@@ -45,13 +45,14 @@ pub struct ReplicateReport {
     /// "replicado".
     pub manifests_withheld: bool,
     /// `true` se a rodada parou por causa do teto de bytes (`MAX_PULL_BYTES` no `Engine::pull`),
-    /// em um de dois pontos: o próximo objeto lido na fase de gravação (bom ou ruim) não cabia no
-    /// que sobrou do teto (`manifests_withheld` liga, como descrito lá), ou a leitura de manifests
+    /// em um de dois pontos: o próximo objeto a gravar, ou um blob corrompido, não cabia no que
+    /// sobrou do teto (`manifests_withheld` liga, como descrito lá), ou a leitura de manifests
     /// só para classificar épocas (com os manifests retidos) chegou ao orçamento e sobraram
     /// manifests por ler: a época nova entre eles pode não aparecer em `foreign_epochs` nesta
-    /// rodada, e uma rodada seguinte **pode** trazê-la, sem garantia. A gravação recomeça, na rodada seguinte,
-    /// do que o destino ainda não tem (idempotente). A classificação **não tem garantia de
-    /// progresso**: ela começa num ponto aleatório da lista e dá a volta (`classify_foreign`).
+    /// rodada, e uma rodada seguinte **pode** trazê-la, sem garantia. A gravação recomeça, na
+    /// rodada seguinte, do que o destino ainda não tem (idempotente). A classificação **não tem
+    /// garantia de progresso**: ela começa num ponto aleatório da lista e dá a volta
+    /// (`classify_foreign`).
     /// Ordem de grandeza: com `k` manifests cabendo no orçamento e `n` na lista, a chance de
     /// um `Engine` novo alcançar a época nova numa rodada é cerca de `k / n` (`k >= 1` sempre:
     /// o primeiro é lido antes da conferência do orçamento). Um backend hostil que controla a
@@ -59,22 +60,26 @@ pub struct ReplicateReport {
     /// avança: o que já foi julgado sai da lista (`foreign_seen` e `Budget::judged`, com teto
     /// cada um). **`Ok` com isto ligado não é sucesso**, como em `manifests_withheld`.
     ///
-    /// O teto limita o que é **lido na fase de gravação** e, em separado (um orçamento de
-    /// leitura do mesmo tamanho), o que é **lido para classificar**. Na fase de gravação, todo
-    /// objeto lido gasta o teto, seja gravado ou descartado (`corrupt`, `malformed`, `forged`,
-    /// `foreign_epochs`): a banda dessa fase é no máximo o teto mais o objeto que o estoura (até
-    /// `MAX_BLOB_OBJECT_BYTES` ou `MAX_MANIFEST_OBJECT_BYTES`), e esse objeto também entra no
-    /// relatório da sua classe. A leitura para classificar passa do orçamento por no máximo um
-    /// manifest (até `MAX_MANIFEST_OBJECT_BYTES`), porque ele é conferido antes de cada leitura.
+    /// O teto limita o que é **gravado**, mais os bytes de **blob corrompido** (hash que não
+    /// bate), e, em separado (um orçamento de leitura do mesmo tamanho), o que é **lido para
+    /// classificar**.
+    /// O blob corrompido gasta o teto porque já retém todos os manifests (`blob_gap`): estourar o
+    /// teto com ele não tira da rodada nada que ela gravaria. O blob corrompido que estoura o
+    /// que sobrou entra em `corrupt` e encerra a rodada, como o objeto a gravar que não cabe
+    /// (este não entra em relatório nenhum). A leitura para classificar passa do orçamento por no
+    /// máximo um manifest (até `MAX_MANIFEST_OBJECT_BYTES`), porque ele é conferido antes de cada
+    /// leitura.
     /// Limites conhecidos, que ele **não** cobre: o objeto que não coube (já foi lido, e a
-    /// rodada seguinte o lê de novo); a **repetição entre rodadas**: o teto limita a banda de
-    /// cada rodada, não impede que a seguinte baixe de novo os mesmos objetos ruins (exceto os de
-    /// outra época já cacheados em `known`, que nem são baixados); e o erro de leitura
-    /// (`unreadable`), que não traz bytes e não gasta. Uma época estrangeira só
+    /// rodada seguinte o lê de novo) e os objetos lidos e descartados na fase de gravação que
+    /// **não retêm a rodada**: `malformed`, `forged`, `foreign_epochs` e manifest corrompido. Eles
+    /// são baixados sem contar e, exceto os de outra época já cacheados, de novo a cada rodada:
+    /// contá-los e encerrar a rodada deixaria quem controla a origem travar a gravação dos bons
+    /// com lixo listado antes (nunca retiveram a rodada, P-32). Não há teto de banda para eles.
+    /// O erro de leitura (`unreadable`) também não gasta, mesmo que parte dos bytes tenha
+    /// chegado: **não há banda máxima por rodada afirmada aqui**. Uma época estrangeira só
     /// entra no cache negativo (`known`) se `epoch <= mine`, ou se já foi reconhecida, ou se
     /// coube nas 256 pendências: fora disso é lida de novo, e gasta orçamento, a cada rodada.
-    /// Na leitura para classificar, um objeto que falha na leitura ou no hash **não** conta
-    /// (essa fase tem o mesmo furo que a de gravação tinha, e não foi mudada).
+    /// Na leitura para classificar, um objeto que falha na leitura ou no hash também não conta.
     /// A memória do que já foi julgado tem teto (`MAX_SEEN` ids por cache; passou dele, esquece
     /// o mais antigo).
     pub byte_limit_reached: bool,
@@ -121,8 +126,8 @@ pub(crate) async fn replicate<A: BlobStore, B: BlobStore>(
 /// O teto de bytes de uma rodada de `replicate_budgeted` e a memória do que a leitura para
 /// classificar já julgou.
 pub(crate) struct Budget<'a> {
-    /// Teto de bytes lidos na fase de gravação (gravados ou descartados) e, em separado, de bytes
-    /// lidos para classificar.
+    /// Teto de bytes gravados (mais os de blob corrompido) e, em separado, de bytes lidos para
+    /// classificar.
     pub(crate) max_bytes: u64,
     /// Ids de manifests lidos para classificar que **não** são de outra época (da própria época,
     /// aceitos ou forjados, ou malformados): o veredito depende só dos bytes (o id é o hash) e das
@@ -148,11 +153,11 @@ pub(crate) enum StartAt {
 }
 
 /// Teto de bytes de uma rodada de `Engine::pull` (1 GiB). **Valor de palpite, não medido**: não
-/// vem de medição de Vault real. Vale para os bytes **lidos da origem na fase de gravação**
-/// (gravados ou descartados por serem ruins) e, com o mesmo tamanho e em separado, para os bytes
-/// de manifests **lidos só para classificar épocas** quando os manifests estão retidos. Ao
-/// estourar, a rodada para (`ReplicateReport::byte_limit_reached`) e a seguinte continua do que
-/// falta; o que o teto não cobre está nesse campo.
+/// vem de medição de Vault real. Vale para os bytes **gravados** no destino mais os de **blob
+/// corrompido** lido da origem e, com o mesmo tamanho e em separado, para os bytes de manifests
+/// **lidos só para classificar épocas** quando os manifests estão retidos. Ao estourar, a rodada
+/// para (`ReplicateReport::byte_limit_reached`) e a seguinte continua do que falta; o que o teto
+/// não cobre está nesse campo.
 pub(crate) const MAX_PULL_BYTES: u64 = 1024 * 1024 * 1024;
 
 // O primeiro objeto de uma rodada tem de caber, ou o `pull` nunca sai do lugar: vale para os dois
@@ -180,15 +185,15 @@ pub(crate) enum Verdict {
 /// `Engine::pull` usa isto com a chave do dispositivo (P-32, P-47b) e com o teto de bytes da
 /// rodada (`budget.max_bytes`, `MAX_PULL_BYTES`; os testes usam um teto pequeno).
 ///
-/// O teto conta os bytes **lidos da origem** (blobs e manifests) e entregues: os dos objetos
-/// gravados e também os dos descartados (hash que não bate, sem envelope do tipo, recusado pelo
-/// `classify`, de outra época). O que o destino já tinha, o que a origem não entregou e o erro de
-/// leitura não contam. O objeto que não cabe no que sobrou do teto (bom ou ruim) **encerra** a
-/// rodada, e só o bom deixa de ser gravado (o ruim nunca seria): um objeto menor, mais adiante
-/// na lista, não é lido no lugar dele. Se foi um blob, nenhum manifest é gravado, pelo mesmo
-/// caminho de um blob pulado; se foi um manifest, os que faltam ficam para a próxima rodada. A
-/// banda da fase de gravação por rodada fica em no máximo o teto mais esse objeto. Com os
-/// manifests retidos, os que o destino não tem são lidos só para classificar épocas
+/// O teto conta os bytes dos objetos **gravados** no destino (blobs e manifests) e os dos
+/// **blobs corrompidos** (o hash não bate; os bytes vieram da origem e o blob já retém os
+/// manifests): o que o destino já tinha, o que foi pulado por outro motivo (sem envelope do tipo,
+/// recusado pelo `classify`, de outra época, manifest corrompido) e o erro de leitura não contam.
+/// O objeto que não cabe no que sobrou do teto não é gravado e **encerra** a rodada (um objeto
+/// menor, mais adiante na lista, não é lido no lugar dele): se foi um blob (bom, ou corrompido
+/// que entra no relatório `corrupt`), nenhum manifest é gravado, pelo mesmo caminho de um blob
+/// pulado; se foi um manifest, os que faltam ficam para a próxima rodada. Com os manifests
+/// retidos, os que o destino não tem são lidos só para classificar épocas
 /// (`classify_foreign`), com um orçamento de leitura próprio, também de `max_bytes`, e
 /// o que já foi julgado não é lido de novo (`Budget::judged`). O objeto que não coube já foi
 /// lido da origem: a próxima rodada o lê de novo. Os outros limites conhecidos estão em
@@ -241,32 +246,26 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
                 Ok(Fetched::Bytes(bytes)) => {
                     // o cabeçalho é em claro: dá para barrar lixo sem chave. Um cabeçalho
                     // forjado com corpo aleatório só o `classify` (com chave) barra.
-                    let rejected = if !is_envelope_of(kind, &bytes) {
+                    if !is_envelope_of(kind, &bytes) {
                         report.malformed.push(id);
-                        true
-                    } else if kind == ObjectKind::Manifest {
+                        continue;
+                    }
+                    if kind == ObjectKind::Manifest {
                         match classify(&bytes) {
-                            Verdict::Accept => false,
+                            Verdict::Accept => {}
                             Verdict::Forged => {
                                 report.forged.push(id);
-                                true
+                                continue;
                             }
                             Verdict::Foreign(epoch) => {
                                 report.foreign_epochs.push(ForeignEpoch { epoch, id });
-                                true
+                                continue;
                             }
                         }
-                    } else {
-                        false
-                    };
-                    // o que foi lido gasta o teto, seja gravado ou descartado: a banda da
-                    // rodada é o que veio da origem
+                    }
                     if !spend(&mut spent_bytes, bytes.len() as u64, max_bytes) {
                         stop_at_byte_limit(&mut report, kind);
                         break;
-                    }
-                    if rejected {
-                        continue;
                     }
                     to.put(&id, &bytes).await?;
                     report.copied += 1;
@@ -275,14 +274,19 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
                 Ok(Fetched::Absent) if kind == ObjectKind::Blob => report.missing.push(id),
                 // manifest que sumiu entre o `list` e o `get`: a próxima rodada pega
                 Ok(Fetched::Absent) => {}
-                // o hash não bate: os bytes vieram, e gastam o teto como os de um objeto bom
+                // o hash não bate. Só o blob gasta o teto: ele já retém todos os manifests
+                // (`blob_gap`), então encerrar a rodada nele não tira dela nada que gravaria. Um
+                // manifest corrompido nunca reteve a rodada e não gasta (P-32)
                 Ok(Fetched::Corrupt { read }) => {
                     report.corrupt.push(id);
-                    if !spend(&mut spent_bytes, read, max_bytes) {
+                    if kind == ObjectKind::Blob && !spend(&mut spent_bytes, read, max_bytes) {
                         stop_at_byte_limit(&mut report, kind);
                         break;
                     }
                 }
+                // `verified_fetch` não devolve `Corrupt` como erro; se um dia devolver, é o mesmo
+                // caso, sem gasto (o braço de cima é o que conta os bytes)
+                Err(StoreError::Corrupt) => report.corrupt.push(id),
                 // falha ao ler UM objeto da origem não trava o lote; erro do destino aborta
                 Err(StoreError::Unavailable(_)) => report.unreadable.push(id),
                 Err(e) => return Err(e),

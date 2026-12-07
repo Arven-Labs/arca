@@ -497,9 +497,10 @@ impl<S: BlobStore> Engine<S> {
         self
     }
 
-    /// Troca o teto de bytes que uma rodada de `pull` grava (padrão: `MAX_PULL_BYTES`, 1 GiB, valor
-    /// de palpite). Os testes não podem alocar 1 GiB, e quem repete o `pull` até acabar (o Warden,
-    /// na troca de chave) precisa prová-lo com um teto baixo.
+    /// Troca o teto de bytes que uma rodada de `pull` grava, contados com os bytes lidos de blob
+    /// corrompido (padrão: `MAX_PULL_BYTES`, 1 GiB, valor de palpite). Os testes não podem alocar
+    /// 1 GiB, e quem repete o `pull` até acabar (o Warden, na troca de chave) precisa prová-lo
+    /// com um teto baixo.
     ///
     /// Baixar o teto só traz mais rodadas incompletas (`ReplicateReport::byte_limit_reached`): `Ok`
     /// com o teto atingido continua sendo rodada incompleta, nunca um sucesso a mais. **Um teto menor
@@ -825,7 +826,9 @@ impl<S: BlobStore> Engine<S> {
     /// na memória deste `Engine`). Toma a trava do estado: ocupado é `Busy`. É o único caminho
     /// público para trazer objetos de fora; o inverso é `push`.
     ///
-    /// Uma rodada grava no máximo `MAX_PULL_BYTES` (1 GiB, valor de palpite) de objetos e, com
+    /// O teto da rodada (`MAX_PULL_BYTES`, 1 GiB, valor de palpite) conta os bytes gravados e os
+    /// de blob corrompido lido; malformado, manifest forjado, de outra época e manifest corrompido
+    /// são lidos e descartados **sem gastar o teto** (não há teto de banda para eles). Com
     /// os manifests retidos, lê manifests só para classificar épocas até o mesmo orçamento:
     /// este passa dele por no máximo um manifest (até `MAX_MANIFEST_OBJECT_BYTES`). Ver
     /// `ReplicateReport::byte_limit_reached` para o que o teto não cobre. **`Ok` com
