@@ -35,7 +35,7 @@
 #![cfg(target_os = "linux")]
 
 use arca_core::disk::DiskStore;
-use arca_core::engine::{Engine, Roots, SavedLosers};
+use arca_core::engine::{Engine, EngineError, Roots, SavedLosers};
 use arca_core::manifest::{Class, FileEntry, Hash32};
 use arca_core::merge::{Conflict, ConflictKind};
 use arca_core::store::BlobStore;
@@ -430,8 +430,8 @@ async fn list_kept_too_deep_returns_the_folder_where_the_listing_stopped() {
         // não pode aparecer (senão o aviso nunca sumiria)
         fs::create_dir_all(vault.join(chain(EMPTY.0, EMPTY.1))).unwrap();
 
-        let mut cut = eng.list_kept_too_deep(&roots).await.unwrap();
-        cut.sort();
+        // sem ordenar aqui: a ordem estável é do método, e o `expected` já vem ordenado
+        let cut = eng.list_kept_too_deep(&roots).await.unwrap();
         let mut expected: Vec<PathBuf> = cut_first
             .iter()
             .map(|(name, depth)| vault.join(chain(name, *depth)))
@@ -503,11 +503,11 @@ async fn list_conflict_losers_too_deep_returns_the_folder_where_the_listing_stop
         // não pode aparecer (senão o aviso nunca sumiria)
         fs::create_dir_all(dir.join("config").join(chain(EMPTY.0, EMPTY.1))).unwrap();
 
-        let mut cut = eng
+        // sem ordenar aqui: a ordem estável é do método, e o `expected` já vem ordenado
+        let cut = eng
             .list_conflict_losers_too_deep(&dir, &roots)
             .await
             .unwrap();
-        cut.sort();
         let mut expected: Vec<PathBuf> = cut_first
             .iter()
             .map(|(name, depth)| dir.join("config").join(chain(name, *depth)))
@@ -523,4 +523,198 @@ async fn list_conflict_losers_too_deep_returns_the_folder_where_the_listing_stop
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// ---------- bordas dos métodos novos ----------
+
+/// Deixa `.arca-kept-*` em `rels` (e em `top.md`), sob `root`, pelo `Engine::recover` de verdade, e
+/// confere que ficaram em disco com o conteúdo.
+async fn keep_under(eng: &Engine<DiskStore>, root: &Path, rels: &[String]) {
+    let planted = interrupt(root, rels);
+    let only_root = Roots {
+        vault: Some(root.to_path_buf()),
+        config: None,
+        secret: None,
+    };
+    let recovered = eng.recover(&only_root).await.unwrap();
+    assert_eq!(recovered.kept.len(), planted.len());
+    for (file, content) in &planted {
+        assert_eq!(&fs::read(file).unwrap(), content, "{file:?}");
+    }
+}
+
+/// Grava, com o `save_conflict_losers` de verdade, uma cópia (classe `config`) por `paths`, e
+/// confere que ficaram em disco com o conteúdo.
+async fn save_under(
+    eng: &Engine<DiskStore>,
+    store: &DiskStore,
+    dir: &Path,
+    roots: &Roots,
+    paths: &[String],
+) {
+    let mut conflicts = Vec::new();
+    for path in paths {
+        let data = format!("perdedor de {path}").into_bytes();
+        conflicts.push((conflict(store, path, &data).await, data));
+    }
+    let list: Vec<Conflict> = conflicts.iter().map(|(c, _)| c.clone()).collect();
+    assert_eq!(
+        eng.save_conflict_losers(&list, dir, roots).await,
+        Ok(SavedLosers {
+            saved: paths.len(),
+            already: 0
+        })
+    );
+    for (c, data) in &conflicts {
+        let file = dir
+            .join("config")
+            .join(format!("{}.conflito-pa-{}", c.path, short_hex(data)));
+        assert_eq!(&fs::read(&file).unwrap(), data, "{file:?}");
+    }
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Falha fechada de propósito: `cut_folders` lê a pasta de profundidade 65, que a listagem
+/// existente nunca lê, e um erro de E/S nela devolve `Err` para o método inteiro, **mesmo com um
+/// corte válido ao lado** (o que cai sempre nisso é quem tem uma pasta de corte ilegível; sai
+/// dando permissão a ela, movendo ou apagando por fora). Caracteriza o que o código já faz; passa
+/// de primeira. Como root a permissão não vale e o teste não prova nada (mesmo critério de
+/// `an_io_error_on_one_item_does_not_abort_the_batch`, em `losers.rs`).
+#[tokio::test]
+async fn an_unreadable_cut_folder_fails_the_whole_listing_closed() {
+    let tmp = Tmp::new();
+    let (eng, store) = engine(&tmp.0);
+
+    let vault = tmp.0.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    keep_under(&eng, &vault, &[format!("{}/f.md", chain("d", 65))]).await;
+    let locked_kept = vault.join(chain("e", 65));
+    fs::create_dir_all(&locked_kept).unwrap();
+
+    let live = tmp.0.join("config-vivo");
+    fs::create_dir_all(&live).unwrap();
+    let dir = tmp.0.join("conflitos");
+    let losers_roots = Roots {
+        vault: None,
+        config: Some(live),
+        secret: None,
+    };
+    save_under(
+        &eng,
+        &store,
+        &dir,
+        &losers_roots,
+        &[format!("{}/f.toml", chain("d", 65))],
+    )
+    .await;
+    let locked_loser = dir.join("config").join(chain("e", 65));
+    fs::create_dir_all(&locked_loser).unwrap();
+
+    set_mode(&locked_kept, 0o000);
+    set_mode(&locked_loser, 0o000);
+    if fs::read_dir(&locked_kept).is_ok() {
+        // rodando como root: a permissão não barra a leitura
+        set_mode(&locked_kept, 0o700);
+        set_mode(&locked_loser, 0o700);
+        return;
+    }
+    let kept_roots = Roots {
+        vault: Some(vault),
+        config: None,
+        secret: None,
+    };
+    let kept = eng.list_kept_too_deep(&kept_roots).await;
+    let losers = eng.list_conflict_losers_too_deep(&dir, &losers_roots).await;
+    set_mode(&locked_kept, 0o700);
+    set_mode(&locked_loser, 0o700);
+    let denied = Err(EngineError::Io(std::io::ErrorKind::PermissionDenied));
+    assert_eq!(kept, denied);
+    assert_eq!(losers, denied);
+}
+
+/// Link nunca é seguido (`a -> .` e um link para a pasta funda reabririam a árvore por dentro do
+/// link e achariam um corte que não existe), e uma cadeia de pastas **vazias** mais funda que o
+/// corte aparece (limite escrito no doc de `cut_folders`: a pasta de corte tem algo dentro, a
+/// próxima pasta, e não se desce para ver que é só pasta vazia). Caracteriza o que o código já
+/// faz; passa de primeira.
+#[tokio::test]
+async fn too_deep_does_not_follow_links_and_reports_a_chain_of_empty_folders_past_the_cut() {
+    use std::os::unix::fs::symlink;
+    let tmp = Tmp::new();
+    let (eng, store) = engine(&tmp.0);
+
+    let vault = tmp.0.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    keep_under(&eng, &vault, &[format!("{}/f.md", chain("d", 70))]).await;
+    symlink(".", vault.join("a")).unwrap();
+    symlink("d", vault.join("lnk")).unwrap();
+    fs::create_dir_all(vault.join(chain("z", 70))).unwrap();
+    // premissa: os links existem e, seguidos, abririam árvore com conteúdo
+    assert!(fs::symlink_metadata(vault.join("a"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(fs::metadata(vault.join("lnk/d")).unwrap().is_dir());
+    let kept_roots = Roots {
+        vault: Some(vault.clone()),
+        config: None,
+        secret: None,
+    };
+    assert_eq!(
+        eng.list_kept_too_deep(&kept_roots).await,
+        Ok(vec![vault.join(chain("d", 65)), vault.join(chain("z", 65))])
+    );
+
+    let live = tmp.0.join("config-vivo");
+    fs::create_dir_all(&live).unwrap();
+    let dir = tmp.0.join("conflitos");
+    let losers_roots = Roots {
+        vault: None,
+        config: Some(live),
+        secret: None,
+    };
+    save_under(
+        &eng,
+        &store,
+        &dir,
+        &losers_roots,
+        &[format!("{}/f.toml", chain("d", 70))],
+    )
+    .await;
+    let class_dir = dir.join("config");
+    symlink(".", class_dir.join("a")).unwrap();
+    symlink("d", class_dir.join("lnk")).unwrap();
+    fs::create_dir_all(class_dir.join(chain("z", 70))).unwrap();
+    assert!(fs::metadata(class_dir.join("lnk/d")).unwrap().is_dir());
+    assert_eq!(
+        eng.list_conflict_losers_too_deep(&dir, &losers_roots).await,
+        Ok(vec![
+            class_dir.join(chain("d", 65)),
+            class_dir.join(chain("z", 65))
+        ])
+    );
+}
+
+/// Duas classes apontando para a mesma pasta (o `Roots` não as recusa em `list_kept`): a pasta de
+/// corte aparece uma vez, não uma por classe. O `recover` roda com uma raiz só (com as duas ele
+/// pode dar `CorruptJournal`, ver o doc de `Roots`).
+#[tokio::test]
+async fn the_same_root_twice_lists_each_cut_folder_once() {
+    let tmp = Tmp::new();
+    let (eng, _store) = engine(&tmp.0);
+    let vault = tmp.0.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    keep_under(&eng, &vault, &[format!("{}/f.md", chain("d", 65))]).await;
+    let roots = Roots {
+        vault: Some(vault.clone()),
+        config: Some(vault.clone()),
+        secret: None,
+    };
+    assert_eq!(
+        eng.list_kept_too_deep(&roots).await,
+        Ok(vec![vault.join(chain("d", 65))])
+    );
 }
