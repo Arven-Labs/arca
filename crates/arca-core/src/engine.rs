@@ -1825,6 +1825,24 @@ impl<S: BlobStore> Engine<S> {
         .await
     }
 
+    /// As pastas onde `list_conflict_losers` parou de descer: para cada árvore de `dir/config` e
+    /// `dir/secret` mais funda que o corte da listagem, a pasta do primeiro nível que ela não lê
+    /// (profundidade 65), em ordem estável. Só as que têm algo dentro. Não descem além dela: o que
+    /// há lá embaixo (pode ser uma cópia em texto claro) não é listado nem apagado por estes
+    /// métodos, só apontado. `dir` passa pelas mesmas recusas da gravação (`UnsafeConflictsDir`).
+    pub async fn list_conflict_losers_too_deep(
+        &self,
+        dir: &Path,
+        roots: &Roots,
+    ) -> Result<Vec<PathBuf>, EngineError> {
+        let (dir, live) = (dir.to_path_buf(), live_dirs(roots));
+        run(move || {
+            check_conflicts_dir(&dir, &live)?;
+            losers::list_too_deep(&dir)
+        })
+        .await
+    }
+
     /// Apaga as cópias de `copies` que ainda são o que a arca gravou (P-28). Revalida cada item
     /// no disco: fora de `dir/config` e `dir/secret`, link, nome fora do padrão ou cópia que a
     /// pessoa editou nunca são apagados (ficam em `skipped`). Idempotente.
@@ -1848,6 +1866,16 @@ impl<S: BlobStore> Engine<S> {
     pub async fn list_kept(&self, roots: &Roots) -> Result<Vec<KeptOriginal>, EngineError> {
         let enabled = enabled_roots(roots);
         run(move || kept::list(&enabled)).await
+    }
+
+    /// As pastas onde `list_kept` parou de descer: para cada árvore das pastas ligadas de `roots`
+    /// mais funda que o corte da listagem, a pasta do primeiro nível que ela não lê (profundidade
+    /// 65), em ordem estável. Só as que têm algo dentro. Não descem além dela: um
+    /// `.arca-kept-<hex>` que esteja lá embaixo (na classe `secret` pode ser um token antigo) não
+    /// é listado nem apagado por estes métodos, só apontado.
+    pub async fn list_kept_too_deep(&self, roots: &Roots) -> Result<Vec<PathBuf>, EngineError> {
+        let enabled = enabled_roots(roots);
+        run(move || kept::list_too_deep(&enabled)).await
     }
 
     /// Apaga os itens de `items` que ainda são o que a recuperação guardou (P-33 item 5).

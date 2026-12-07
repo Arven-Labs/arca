@@ -118,6 +118,11 @@ pub(crate) fn list(roots: &[(Class, PathBuf)]) -> Result<Vec<KeptOriginal>, Engi
     Ok(out)
 }
 
+/// Esqueleto: ainda não vê nada (o comportamento de antes de existir).
+pub(crate) fn list_too_deep(_roots: &[(Class, PathBuf)]) -> Result<Vec<PathBuf>, EngineError> {
+    Ok(Vec::new())
+}
+
 /// Apaga os itens de `items` que ainda são o que a recuperação guardou. Nada do que o chamador
 /// mandou vale (`class`, `sha_prefix`, `edited`): a raiz, o nome e o hash vêm do caminho e do
 /// disco.

@@ -191,6 +191,11 @@ pub(crate) fn list(dir: &Path) -> Result<Vec<LoserCopy>, EngineError> {
     Ok(out)
 }
 
+/// Esqueleto: ainda não vê nada (o comportamento de antes de existir).
+pub(crate) fn list_too_deep(_dir: &Path) -> Result<Vec<PathBuf>, EngineError> {
+    Ok(Vec::new())
+}
+
 /// Apaga as cópias de `copies` que ainda são o que a arca gravou.
 pub(crate) fn clear(dir: &Path, copies: &[LoserCopy]) -> Result<ClearReport, EngineError> {
     let mut report = ClearReport::default();
