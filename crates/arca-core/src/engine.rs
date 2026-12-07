@@ -70,7 +70,9 @@ const MAX_CARRIED_BYTES: u64 = 2 * MAX_FILE_BYTES;
 /// - `list_kept` com pastas aninhadas **ou iguais** pode listar o mesmo `.arca-kept-*` duas
 ///   vezes: com pastas aninhadas, uma com a classe da pasta de dentro e outra com a da pasta de
 ///   fora, porque a varredura da de fora desce na de dentro (`kept::collect`); com pastas iguais,
-///   uma vez por classe.
+///   uma vez por classe. `list_kept_too_deep` tira a repetição de pastas **iguais** (`sort` e
+///   `dedup` em `kept::list_too_deep`); com pastas aninhadas, **não verificado** (a varredura da
+///   de fora desce na de dentro contando a profundidade a partir da de fora).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Roots {
     pub vault: Option<PathBuf>,
@@ -1825,11 +1827,26 @@ impl<S: BlobStore> Engine<S> {
         .await
     }
 
-    /// As pastas onde `list_conflict_losers` parou de descer: para cada árvore de `dir/config` e
+    /// Aponta onde `list_conflict_losers` parou de descer: para cada árvore de `dir/config` e
     /// `dir/secret` mais funda que o corte da listagem, a pasta do primeiro nível que ela não lê
-    /// (profundidade 65), em ordem estável. Só as que têm algo dentro. Não descem além dela: o que
-    /// há lá embaixo (pode ser uma cópia em texto claro) não é listado nem apagado por estes
-    /// métodos, só apontado. `dir` passa pelas mesmas recusas da gravação (`UnsafeConflictsDir`).
+    /// (profundidade 65), em ordem estável. Só as que têm algo dentro; não desce além dela (uma
+    /// que só tem pastas vazias dentro também é apontada).
+    ///
+    /// **Não prova que há uma cópia lá**: diz só "a listagem não olhou aqui". Quem mostra isto à
+    /// pessoa deve dizer "pode haver" (uma cópia gravada a mais de 64 níveis fica em texto claro,
+    /// mas esta pasta pode ter outra coisa). Nada no app faz o aviso sumir: só mover ou apagar a
+    /// pasta por fora.
+    ///
+    /// O que está lá embaixo não é listado, então não chega ao `clear_conflict_losers` pelo fluxo
+    /// `list_*` → `clear_*`. Mas o `clear_conflict_losers` **não tem teto de profundidade** (abre
+    /// a pasta por `open_beneath`, sem `MAX_DEPTH`; lido, sem teste): uma `LoserCopy` montada à
+    /// mão a 70 níveis seria apagada.
+    ///
+    /// Falha fechada: lê a própria pasta de profundidade 65, que `list_conflict_losers` nunca lê,
+    /// e um erro de E/S nela (pasta sem permissão) devolve `Err` para a chamada inteira. Quem cai
+    /// sempre nisso é quem tem uma pasta de corte ilegível; sai dando permissão a ela, movendo ou
+    /// apagando a pasta por fora. `dir` passa pelas mesmas recusas da gravação
+    /// (`UnsafeConflictsDir`).
     pub async fn list_conflict_losers_too_deep(
         &self,
         dir: &Path,
@@ -1868,11 +1885,27 @@ impl<S: BlobStore> Engine<S> {
         run(move || kept::list(&enabled)).await
     }
 
-    /// As pastas onde `list_kept` parou de descer: para cada árvore das pastas ligadas de `roots`
+    /// Aponta onde `list_kept` parou de descer: para cada árvore das pastas ligadas de `roots`
     /// mais funda que o corte da listagem, a pasta do primeiro nível que ela não lê (profundidade
-    /// 65), em ordem estável. Só as que têm algo dentro. Não descem além dela: um
-    /// `.arca-kept-<hex>` que esteja lá embaixo (na classe `secret` pode ser um token antigo) não
-    /// é listado nem apagado por estes métodos, só apontado.
+    /// 65), em ordem estável e sem repetir a mesma pasta (pastas iguais em duas classes). Só as
+    /// que têm algo dentro; não desce além dela (uma que só tem pastas vazias dentro também é
+    /// apontada).
+    ///
+    /// **Não prova que há um `.arca-kept-*` lá**: diz só "a listagem não olhou aqui". No `vault`
+    /// é dado comum da pessoa que o scan aceita acima de 64 níveis (`scan.rs`, caminhos de até
+    /// 4096 bytes). Quem mostra isto à pessoa deve dizer "pode haver" (na classe `secret` um
+    /// `.arca-kept-*` pode ser um token antigo). Nada no app faz o aviso sumir: só mover ou apagar
+    /// a pasta por fora (no `vault` isso é dado sincronizado da pessoa).
+    ///
+    /// O que está lá embaixo não é listado, então não chega ao `clear_kept` pelo fluxo
+    /// `list_*` → `clear_*`. Mas o `clear_kept` **não tem teto de profundidade** (abre a pasta por
+    /// `open_beneath`, sem `MAX_DEPTH`; lido, sem teste): um `KeptOriginal` montado à mão a 70
+    /// níveis seria apagado.
+    ///
+    /// Falha fechada: lê a própria pasta de profundidade 65, que `list_kept` nunca lê, e um erro
+    /// de E/S nela (pasta sem permissão) devolve `Err` para a chamada inteira. Quem cai sempre
+    /// nisso é quem tem uma pasta de corte ilegível; sai dando permissão a ela, movendo ou
+    /// apagando a pasta por fora.
     pub async fn list_kept_too_deep(&self, roots: &Roots) -> Result<Vec<PathBuf>, EngineError> {
         let enabled = enabled_roots(roots);
         run(move || kept::list_too_deep(&enabled)).await

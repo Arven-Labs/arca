@@ -93,10 +93,10 @@ engine.apply(from: Option<&ObjectId>, to: &ObjectId, &Roots) -> Applied { create
 engine.recover(&Roots)                 -> Recovered { rolled_back, completed, kept }   // apply interrompido, §7
 engine.list_kept(&Roots)                                   -> Vec<KeptOriginal>  // P-33 item 5, §7
 engine.clear_kept(&Roots, &[KeptOriginal])                 -> ClearReport { removed, skipped, kept }   // P-33 item 5, §7
-engine.list_kept_too_deep(&Roots)                          -> Vec<PathBuf>       // P-45 (3): pastas de profundidade 65 (não lida por list_kept) com algo dentro
+engine.list_kept_too_deep(&Roots)                          -> Vec<PathBuf>       // P-45 (3): aponta onde list_kept parou (pastas de profundidade 65 com algo dentro). NÃO prova que há .arca-kept: o consumidor diz "pode haver"; nada no app faz o aviso sumir, só mover ou apagar a pasta por fora (no vault é dado sincronizado da pessoa); falha fechada (Err) se uma pasta de corte é ilegível; clear_kept não tem teto de profundidade
 engine.list_conflict_losers(dir, &Roots)                   -> Vec<LoserCopy>     // P-28, §7
 engine.clear_conflict_losers(dir, &Roots, &[LoserCopy])    -> ClearReport { removed, skipped, kept }   // P-28, §7
-engine.list_conflict_losers_too_deep(dir, &Roots)          -> Vec<PathBuf>       // P-45 (3): idem, para list_conflict_losers
+engine.list_conflict_losers_too_deep(dir, &Roots)          -> Vec<PathBuf>       // P-45 (3): idem, para list_conflict_losers (e clear_conflict_losers não tem teto de profundidade)
 Roots { vault, config, secret: Option<PathBuf> }   // classe sem pasta = desligada
 ```
 

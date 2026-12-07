@@ -118,14 +118,16 @@ pub(crate) fn list(roots: &[(Class, PathBuf)]) -> Result<Vec<KeptOriginal>, Engi
     Ok(out)
 }
 
-/// As pastas onde `list` parou de descer sob as raízes ligadas (ver `losers::cut_folders`), em
-/// ordem estável.
+/// As pastas onde `list` parou de descer sob as raízes ligadas (ver `losers::cut_folders`, que
+/// também diz o que a pasta anotada **não** prova e que o erro de E/S falha fechado), em ordem
+/// estável. Duas classes com a mesma pasta a percorrem duas vezes: o `dedup` tira a repetição.
 pub(crate) fn list_too_deep(roots: &[(Class, PathBuf)]) -> Result<Vec<PathBuf>, EngineError> {
     let mut out = Vec::new();
     for (_, root) in roots {
         cut_folders(root, 0, &mut out)?;
     }
     out.sort();
+    out.dedup();
     Ok(out)
 }
 

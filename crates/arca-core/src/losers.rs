@@ -196,8 +196,16 @@ pub(crate) fn list(dir: &Path) -> Result<Vec<LoserCopy>, EngineError> {
 /// verdade, nunca link) e, ao chegar à profundidade `MAX_DEPTH + 1`, que o `collect` não lê,
 /// anota a pasta **se ela tem alguma coisa dentro** e não desce mais: o que há lá embaixo não é
 /// olhado (pode ser só pastas vazias, e não se sabe). Pasta vazia no corte não é anotada: não há
-/// o que ver, e o aviso nunca sumiria. Erro de E/S ao ler uma pasta (que não seja "não existe")
-/// devolve o erro, como o `collect`.
+/// o que ver, e o aviso nunca sumiria.
+///
+/// A pasta anotada **não prova** que há uma cópia ou um `.arca-kept-*` nela: é só "a listagem não
+/// olhou aqui" (no `vault` pode ser dado comum da pessoa).
+///
+/// Falha fechada, e **não "como o `collect`"**: esta função lê (`read_dir` e o 1º `next`) a pasta
+/// de profundidade `MAX_DEPTH + 1`, que o `collect` nunca lê. Erro de E/S nela (que não seja
+/// "não existe"), como pasta sem permissão, devolve `Err` para o percurso inteiro, mesmo com um
+/// corte válido ao lado. Quem cai sempre nisso é quem tem uma pasta de corte ilegível, e sai
+/// dando permissão a ela, movendo ou apagando a pasta por fora.
 pub(crate) fn cut_folders(
     current: &Path,
     depth: usize,
