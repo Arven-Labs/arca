@@ -1686,7 +1686,12 @@ impl<S: BlobStore> Engine<S> {
         let (all, marked) = (planned.clone(), journals.roots.clone());
         let (log, result) = with_log(log, move |log| {
             commit(log, &all)?;
-            mark_committed(&marked, &all, &group)
+            let marks = mark_committed(&marked, &all, &group);
+            if marks.is_err() {
+                // o marcador `committed` não pode ficar no disco enquanto o desfazer corre (P-46 6)
+                demote_committed(&marked, &all, &group);
+            }
+            marks
         })
         .await;
         if let Err(e) = result {
@@ -2356,6 +2361,11 @@ fn mark_committed(
         journal.save(root)?;
     }
     Ok(())
+}
+
+/// Esqueleto (P-46 6): ainda não rebaixa nada.
+fn demote_committed(roots: &[PathBuf], planned: &[Planned], group: &ApplyGroup) {
+    let _ = (roots, planned, group);
 }
 
 /// Fecha um `apply` que já trocou tudo: apaga os originais de lado e, só então, os diários.
@@ -6653,6 +6663,58 @@ mod tests {
         assert_eq!(opened.len(), 32);
         // um `apply` novo tem outro id
         assert_ne!(ApplyGroup::new(2).unwrap(), group);
+    }
+
+    /// P-46 6: `mark_committed` gravou a raiz A e falhou na B; antes de desfazer, o marcador de A
+    /// tem de sair do disco, senão uma queda no meio do desfazer faz a recuperação terminar
+    /// um `apply` que já voltava.
+    #[tokio::test]
+    async fn demoting_after_a_failed_mark_puts_every_journal_back_to_open() {
+        let h = hist().await;
+        let config = h.rig.tmp.path().join("config");
+        copy_dir(&h.target, &config);
+        let roots = vec![h.target.clone(), config.clone()];
+        let items: Vec<Item> = roots
+            .iter()
+            .map(|root| {
+                let entry = |data: &[u8]| FileEntry {
+                    path: "a.md".to_string(),
+                    class: Class::Vault,
+                    blob: Hash32([0u8; 32]),
+                    size: data.len() as u64,
+                    sha256: sha(data),
+                };
+                Item {
+                    kind: Kind::Update,
+                    root: root.clone(),
+                    dest: root.join("a.md"),
+                    from: Some(entry(b"1")),
+                    to: Some(entry(b"2")),
+                }
+            })
+            .collect();
+        let (planned, _) = plan(items).unwrap();
+        let group = ApplyGroup::new(roots.len()).unwrap();
+        open_journals(&roots, &planned, &group, &mut Vec::new()).unwrap();
+        let phase = |root: &PathBuf| Journal::load(root).unwrap().unwrap().phase;
+        // só a primeira raiz foi marcada (a segunda falhou)
+        mark_committed(&roots[..1], &planned, &group).unwrap();
+        assert_eq!(phase(&roots[0]), Phase::Committed);
+        assert_eq!(phase(&roots[1]), Phase::Open);
+
+        demote_committed(&roots, &planned, &group);
+        let phases: Vec<Phase> = roots.iter().map(phase).collect();
+        assert_eq!(phases, vec![Phase::Open, Phase::Open]);
+        // o id do `apply` e o número de raízes não mudam: a recuperação ainda junta os diários
+        let ids: Vec<_> = roots
+            .iter()
+            .map(|r| {
+                let j = Journal::load(r).unwrap().unwrap();
+                (j.apply_id, j.peers)
+            })
+            .collect();
+        assert_eq!(ids[0], ids[1]);
+        assert_eq!(ids[0].1, Some(2));
     }
 
     /// Achado 9: raiz aninhada que o próprio `apply` criou (`p1/p2/raiz`) sai inteira se falhar.

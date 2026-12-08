@@ -1500,6 +1500,36 @@ mod tests {
         }
     }
 
+    /// P-46 6, caracterização (verde de primeira): a volta em memória de um `apply` que falhou ao
+    /// marcar já tirou `x.md` novo da raiz A e ainda não devolveu o original. Com o marcador
+    /// `committed` de A no disco, a recuperação termina o `apply`: o original vai para `kept`,
+    /// `x.md` fica ausente e B segue para o estado novo. Sem o marcador (as duas `open`), tudo volta.
+    #[test]
+    fn a_lingering_committed_marker_turns_a_half_undone_apply_into_a_half_finished_one() {
+        let kept = |p: &Pair| kept_at(&p.a, b"X0");
+        let half_undone = || {
+            let p = pair();
+            fs::remove_file(p.a.join("x.md")).unwrap();
+            p
+        };
+
+        // marcador de A ainda no disco
+        let p = half_undone();
+        mark_committed_in(&p.a);
+        let done = recover_all(&[p.a.clone(), p.b.clone()]).unwrap();
+        assert_eq!((done.completed, done.rolled_back), (2, 0));
+        assert!(!p.a.join("x.md").exists());
+        assert_eq!(fs::read(kept(&p)).unwrap(), b"X0");
+        assert_eq!(fs::read(p.b.join("y.md")).unwrap(), b"Y1");
+
+        // marcador já rebaixado: o `apply` inteiro volta
+        let p = half_undone();
+        let done = recover_all(&[p.a.clone(), p.b.clone()]).unwrap();
+        assert_eq!((done.completed, done.rolled_back), (0, 2));
+        assert_eq!(contents(&p), (b"X0".to_vec(), b"Y0".to_vec()));
+        assert!(!kept(&p).exists());
+    }
+
     /// Falta uma raiz do `apply` e as que aparecem estão `open`: a que falta pode ter o
     /// marcador, então nada é tocado (e o diário fica para quando a raiz aparecer).
     #[test]
