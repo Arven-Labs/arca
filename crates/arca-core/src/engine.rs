@@ -65,7 +65,9 @@ const MAX_CARRIED_BYTES: u64 = 2 * MAX_FILE_BYTES;
 ///   `apply` de uma raiz só dava `CorruptJournal` com `apply_id`, e sem `apply_id` recuperava a
 ///   mesma raiz duas vezes, medido no CI). Com pastas aninhadas, **não verificado**:
 ///   `recover_with` não foi lido contra um diário cujas entradas caem na subpasta de outra raiz.
-/// - `list_kept` com pastas aninhadas **ou iguais** lista cada `.arca-kept-*` uma vez (P-46 b),
+/// - `list_kept` com pastas aninhadas **ou iguais** (caminhos sem `..` e sem misturar relativo
+///   com absoluto: a comparação é lexical, e "mais funda" é contagem de componentes) lista cada
+///   `.arca-kept-*` uma vez (P-46 b),
 ///   com a classe da pasta mais funda que o contém (`secret` dentro de `vault` continua
 ///   `secret`); em pastas iguais, a de menor ordem (vault, config, secret). `list_kept_too_deep`
 ///   tira a repetição de pastas **iguais** (`sort` e `dedup` em `kept::list_too_deep`); com
@@ -7202,6 +7204,29 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// P-46 (b), três níveis (a regra "a mais funda" não é só para pares): vault fora, secret no
+    /// meio e config dentro; cada `.arca-kept-*` sai uma vez, com a classe da pasta que o contém.
+    #[tokio::test]
+    async fn list_kept_with_three_nested_folders_gives_each_file_its_own_folder_class() {
+        let h = hist().await;
+        let middle = h.target.join("a");
+        let inner = middle.join("b");
+        let (in_middle, in_inner) = (kept_file(&middle), kept_file(&inner));
+        let roots = Roots {
+            vault: Some(h.target.clone()),
+            secret: Some(middle),
+            config: Some(inner),
+        };
+
+        let listed = h.rig.engine("pc").list_kept(&roots).await.unwrap();
+        let mut got: Vec<(PathBuf, Class)> =
+            listed.into_iter().map(|k| (k.file, k.class)).collect();
+        got.sort();
+        let mut want = vec![(in_middle, Class::Secret), (in_inner, Class::Config)];
+        want.sort();
+        assert_eq!(got, want);
     }
 
     /// P-46 (a), o que o dedup muda para um diário de `apply` de 2 raízes quando só uma pasta
