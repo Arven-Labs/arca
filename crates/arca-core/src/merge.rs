@@ -242,8 +242,9 @@ fn copy_path(path: &str, device: &str, stamp: &str, n: Option<usize>) -> String 
 /// (P-26; também a cópia `config`/`secret` do `save_conflict_losers`, P-46 11).
 ///
 /// O nome original é cortado numa fronteira de caractere e ganha `~<8 hex do sha256 do path
-/// completo>` antes do sufixo, que fica inteiro. O hash é do caminho original (não do conteúdo)
-/// para o nome ser o mesmo em qualquer dispositivo que funda o mesmo par (ADR 0014) e para dois
+/// completo>` antes do sufixo, que fica inteiro. O hash é do `path` recebido (não do conteúdo; na
+/// cópia `config`/`secret` já sem os caracteres de formatação enganosos) para o nome ser o mesmo
+/// em qualquer dispositivo que funda o mesmo par (ADR 0014) e para dois
 /// nomes longos que só diferem no trecho cortado não colidirem. Quando cabe, o nome é o de
 /// sempre. A pasta não muda: um caminho inteiro acima de `MAX_PATH_BYTES` segue recusado por
 /// `validate_path`.

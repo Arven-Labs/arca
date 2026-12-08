@@ -20,7 +20,10 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoserCopy {
     pub class: Class,
-    /// Caminho original do arquivo em conflito (o do manifest).
+    /// Caminho do arquivo em conflito **como a cópia o grava**, que nem sempre é o do manifest:
+    /// sem os caracteres de formatação enganosos (P-42b), `conflito~<hex>` se o nome limpo seria
+    /// inválido, ou com o último componente cortado e `~<8 hex>` no fim se ele não cabia ao lado
+    /// do sufixo (P-46 11). O caminho do manifest não é guardado e não dá para recuperá-lo.
     /// Pode ter caractere de formatação que engana a leitura, se a cópia foi gravada antes da
     /// regra do P-42b. **Quem mostra este nome a uma pessoa deve sanitizá-lo** (como o
     /// `FileEntry.path`).

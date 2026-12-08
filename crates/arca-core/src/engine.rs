@@ -1786,8 +1786,10 @@ impl<S: BlobStore> Engine<S> {
                 .map(|b| format!("{b:02x}"))
                 .collect();
             // nome legado (P-42b): o disco não recebe o caractere recusado (o `list` e o `clear`
-            // só leem com `validate_path_shape` as cópias antigas que já o têm); nome longo
-            // (P-46 11): o nome é cortado para o sufixo caber no componente
+            // só leem com `validate_path_shape` as cópias antigas que já o têm).
+            // Nome longo (P-46 11): o último componente é cortado para o sufixo caber em 255
+            // bytes; o caminho inteiro com `<classe>/` e o sufixo acima de 4096 segue recusado
+            // por `safe_join` (limite conhecido: derruba o lote).
             let relative = format!(
                 "{class_dir}/{}",
                 fit_copy_name(
@@ -5225,6 +5227,11 @@ mod tests {
                         wrong.push(format!("{case}: list deu {listed:?}"));
                         continue;
                     }
+                    // o `list` devolve o nome gravado (cortado, com `~`), não o do manifest
+                    let cut = listed.iter().filter(|c| c.path.contains('~')).count();
+                    if cut != 2 {
+                        wrong.push(format!("{case}: {cut} nomes cortados no list: {listed:?}"));
+                    }
                     let cleared = eng.clear_conflict_losers(&v.dir, &v.roots, &listed).await;
                     let left = tree(&v.dir).len();
                     if cleared.is_err() || left != 0 {
@@ -5247,8 +5254,9 @@ mod tests {
             format!("{}b.toml", "x".repeat(240)),
         );
         let mut conflicts = Vec::new();
-        for (path, data) in [(&a, &b"dado a"[..]), (&b, &b"dado b"[..])] {
-            let loser = stored_loser(&v.rig, Class::Config, path, data).await;
+        // o mesmo texto nos dois: só o hash do path pode separar os nomes
+        for path in [&a, &b] {
+            let loser = stored_loser(&v.rig, Class::Config, path, b"mesmo texto").await;
             conflicts.push(conflict(Class::Config, path, "pa", Some(loser)));
         }
         let saved = eng.save_conflict_losers(&conflicts, &v.dir, &v.roots).await;
