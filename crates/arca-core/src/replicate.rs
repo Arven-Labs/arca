@@ -1119,6 +1119,70 @@ mod tests {
         assert_eq!(to.has(&big.0).await, Ok(false));
     }
 
+    /// Um manifest que a origem lista e não entrega, sem nenhum blob faltando: o blob listado é
+    /// copiado (o efeito existe) e o relatório ainda acusa o id do manifest em `missing`, para o
+    /// consumidor não marcar "replicado" só pela flag `manifests_withheld`.
+    #[tokio::test]
+    async fn a_listed_manifest_that_is_not_delivered_is_reported_missing_even_with_no_blob_gap() {
+        let tmp = TempDir::new();
+        let inner = disk(&tmp, "origem");
+        let blob = object(ObjectKind::Blob, b"bom");
+        inner.put(&blob.0, &blob.1).await.unwrap();
+        let ghost = ObjectId::of(ObjectKind::Manifest, b"manifest-fantasma");
+        let from = Ordered {
+            inner,
+            order: vec![blob.0, ghost],
+        };
+        let to = disk(&tmp, "destino");
+
+        let report = replicate(&from, &to).await.unwrap();
+        // premissas: o blob foi copiado, nada de blob ficou para trás e o fantasma não foi gravado
+        assert_eq!(report.copied, 1);
+        assert_eq!(to.has(&blob.0).await, Ok(true));
+        assert_eq!(to.has(&ghost).await, Ok(false));
+        assert!(report.corrupt.is_empty() && report.unreadable.is_empty());
+        assert!(report.malformed.is_empty() && report.forged.is_empty());
+        // o manifest ausente é acusado, e só ele (um blob não é o que falta)
+        assert_eq!(report.missing, vec![ghost]);
+        // decisão: o manifest ausente não liga `manifests_withheld` (a rodada seguinte o pega)
+        assert!(!report.manifests_withheld);
+    }
+
+    /// O manifest ausente não para o laço: o outro manifest listado é copiado, venha ele antes ou
+    /// depois do ausente, e só o ausente é acusado.
+    #[tokio::test]
+    async fn an_absent_manifest_among_two_listed_does_not_stop_the_other_from_being_copied() {
+        let tmp = TempDir::new();
+        let inner = disk(&tmp, "origem");
+        let present = object(ObjectKind::Manifest, b"presente");
+        inner.put(&present.0, &present.1).await.unwrap();
+        let ghost = ObjectId::of(ObjectKind::Manifest, b"manifest-fantasma");
+        let last = Ordered {
+            inner: inner.clone(),
+            order: vec![present.0, ghost],
+        };
+        let first = Ordered {
+            inner,
+            order: vec![ghost, present.0],
+        };
+
+        let to_last = disk(&tmp, "destino-ausente-por-ultimo");
+        let report = replicate(&last, &to_last).await.unwrap();
+        assert_eq!(report.copied, 1);
+        assert_eq!(to_last.has(&present.0).await, Ok(true));
+        assert_eq!(to_last.has(&ghost).await, Ok(false));
+        assert_eq!(report.missing, vec![ghost]);
+        assert!(!report.manifests_withheld);
+
+        let to_first = disk(&tmp, "destino-ausente-primeiro");
+        let report = replicate(&first, &to_first).await.unwrap();
+        assert_eq!(report.copied, 1);
+        assert_eq!(to_first.has(&present.0).await, Ok(true));
+        assert_eq!(to_first.has(&ghost).await, Ok(false));
+        assert_eq!(report.missing, vec![ghost]);
+        assert!(!report.manifests_withheld);
+    }
+
     #[tokio::test]
     async fn a_blob_over_the_disk_cap_is_unreadable_not_corrupt_and_withholds_the_manifests() {
         let tmp = TempDir::new();
