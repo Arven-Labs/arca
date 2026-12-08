@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-08 — Sessão 177 (individual: P-46 (6), marcador `committed` no disco durante o desfazer, arca#400)
+
+- **Abertura:** o #399 (Sessão 176) foi mesclado pelo dono; corrigi no PENDING a frase "aguardando merge". O dono escolheu a opção C (itens pequenos do P-46) e eu recomendei começar pelo (6). O item vinha só de leitura (nunca reproduzido), então a etapa 0 foi reproduzir.
+- **Etapa 0 (`fa389c2`, run `48070891404`, passo Test):** esqueleto `demote_committed` que não faz nada, mais os testes. Caiu por asserção só `demoting_after_a_failed_mark_puts_every_journal_back_to_open`. **Caracterização, verde de primeira (não conta entre os que caíram):** `a_lingering_committed_marker_turns_a_half_undone_apply_into_a_half_finished_one` (estado de queda montado à mão: com o marcador `committed` de uma raiz no disco e `x.md` já tirado, o `recover` manda o original para `.arca-kept-*` e deixa o arquivo ausente; com as duas `open` o arquivo volta).
+- **Correção (`9274f0e`, CI verde):** quando `mark_committed` falha, `demote_committed` relê cada diário e regrava `phase = Open`, antes do `undo_all`; melhor esforço (`engine.rs`, dentro do mesmo `with_log`).
+- **Revisões (leitura, nada executado):** adversarial e `security-auditor`, sem crítico. Aplicado em `5bb45bd` (só teste e docstring, CI verde): o docstring dizia que as pastas listadas eram mantidas, e `mark_committed` já as zerava (anterior ao PR); o teste compara agora o diário inteiro, trocando só a fase (antes uma asserção era tautológica). O auditor mostrou que a recuperação de um `apply` todo `open` exige as raízes de todos os pares (`IncompleteApply` com uma classe desligada), onde o `committed` terminava as presentes: **mudança de disponibilidade nesse cenário raro, fica no PENDING**.
+- **Não verificado:** a fiação do `if marks.is_err()` em `apply` não tem teste (sem gancho para falhar o `mark`; apagar a chamada deixa tudo verde); queda real no meio do `undo_all`; `mark` e rebaixar falham pela mesma causa de disco (janela segue aberta); nenhuma mutação (padrão); fora do Linux; Warden não lido.
+- **Em aberto:** P-46 (c) e (d), e os itens restantes (1) a (11) do P-46 e o P-45.
+
 ### 2026-12-08 — Sessão 176 (individual: P-46 (a) e (b), `recover` e `list_kept` com pastas iguais ou aninhadas, arca#399)
 
 - **Abertura:** o registro da Sessão 175 dizia "aguardando merge", mas #389, #390, #392 e #398 (`serde_json` 1.0.157, que fechou o `audit` vermelho) já estavam na `main`; corrigido no P-45. O dono pediu equipe; mostrei que os itens batiam em `engine.rs` e `journal.rs` (série, 0 ou 1 tarefa em paralelo) e ele seguiu a recomendação: sessão individual.
