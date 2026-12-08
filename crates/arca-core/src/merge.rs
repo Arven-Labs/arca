@@ -1160,4 +1160,34 @@ mod tests {
             }
         }
     }
+
+    /// P-46 3: o `Debug` de um conflito `secret` não mostra o caminho (nem o do perdedor), e o de
+    /// um conflito `vault` o mostra.
+    #[test]
+    fn debug_of_a_conflict_hides_the_path_only_for_the_secret_class() {
+        let mut wrong: Vec<String> = Vec::new();
+        for (class, hidden) in [
+            (Class::Secret, true),
+            (Class::Config, false),
+            (Class::Vault, false),
+        ] {
+            let path = "oauth/token-github.json";
+            let conflict = Conflict {
+                class,
+                path: path.to_string(),
+                kind: ConflictKind::BothEdited,
+                loser: Some(e(class, path, 7)),
+                loser_device: "pa".to_string(),
+                copy_path: None,
+            };
+            let text = format!("{conflict:?}");
+            if text.contains("token-github") == hidden {
+                wrong.push(format!("{class:?}: {text}"));
+            }
+            if !text.contains("loser_device: \"pa\"") || !text.contains("BothEdited") {
+                wrong.push(format!("{class:?}: faltam campos: {text}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }

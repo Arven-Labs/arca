@@ -1358,4 +1358,52 @@ mod tests {
             }
         }
     }
+
+    // ---------- `Debug` sem o nome de arquivo `secret` (P-46 3) ----------
+
+    /// `{:?}` de uma entrada `secret` não mostra o caminho (o nome do arquivo é sensível), mas
+    /// mostra a classe e os demais campos; `vault` e `config` continuam com o caminho.
+    #[test]
+    fn debug_of_a_file_entry_hides_the_path_only_for_the_secret_class() {
+        let mut wrong: Vec<String> = Vec::new();
+        for (class, hidden) in [
+            (Class::Secret, true),
+            (Class::Vault, false),
+            (Class::Config, false),
+        ] {
+            let item = FileEntry {
+                class,
+                ..entry("oauth/token-github.json")
+            };
+            let text = format!("{item:?}");
+            if text.contains("token-github") == hidden {
+                wrong.push(format!("{class:?}: caminho {}: {text}", !hidden));
+            }
+            if hidden && !text.contains("<redacted>") {
+                wrong.push(format!("{class:?}: sem <redacted>: {text}"));
+            }
+            for must in [format!("{class:?}"), "size: 10".to_string()] {
+                if !text.contains(&must) {
+                    wrong.push(format!("{class:?}: falta {must:?}: {text}"));
+                }
+            }
+            if !text.contains("blob") || !text.contains("sha256") {
+                wrong.push(format!("{class:?}: faltam blob ou sha256: {text}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// O `Debug` do manifest herda o da entrada: o caminho `secret` some, o do vault fica.
+    #[test]
+    fn debug_of_a_manifest_hides_secret_paths_and_keeps_the_vault_ones() {
+        let mut m = manifest(1, &["notas/diario.md"]);
+        m.files.push(FileEntry {
+            class: Class::Secret,
+            ..entry("oauth/token-github.json")
+        });
+        let text = format!("{m:?}");
+        assert!(!text.contains("token-github"), "{text}");
+        assert!(text.contains("notas/diario.md"), "{text}");
+    }
 }
