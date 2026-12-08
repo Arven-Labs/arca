@@ -499,9 +499,10 @@ impl<S: BlobStore> Engine<S> {
         self
     }
 
-    /// Troca o teto de bytes que uma rodada de `pull` grava (padrão: `MAX_PULL_BYTES`, 1 GiB, valor
-    /// de palpite). Os testes não podem alocar 1 GiB, e quem repete o `pull` até acabar (o Warden,
-    /// na troca de chave) precisa prová-lo com um teto baixo.
+    /// Troca o teto de bytes que uma rodada de `pull` grava, contados com os bytes lidos de blob
+    /// corrompido (padrão: `MAX_PULL_BYTES`, 1 GiB, valor de palpite). Os testes não podem alocar
+    /// 1 GiB, e quem repete o `pull` até acabar (o Warden, na troca de chave) precisa prová-lo
+    /// com um teto baixo.
     ///
     /// Baixar o teto só traz mais rodadas incompletas (`ReplicateReport::byte_limit_reached`): `Ok`
     /// com o teto atingido continua sendo rodada incompleta, nunca um sucesso a mais. **Um teto menor
@@ -827,9 +828,16 @@ impl<S: BlobStore> Engine<S> {
     /// na memória deste `Engine`). Toma a trava do estado: ocupado é `Busy`. É o único caminho
     /// público para trazer objetos de fora; o inverso é `push`.
     ///
-    /// Uma rodada grava no máximo `MAX_PULL_BYTES` (1 GiB, valor de palpite) de objetos e, com
+    /// O teto da rodada (`MAX_PULL_BYTES`, 1 GiB, valor de palpite) conta os bytes gravados e os
+    /// de blob corrompido lido. **Sem teto de banda:** malformado, manifest forjado, manifest de
+    /// outra época, manifest corrompido e `unreadable` são lidos e descartados sem gastar o teto
+    /// (o `read_capped` do `HubStore` lê até o teto do tipo, até 256 MiB por blob, e devolve
+    /// `Unavailable(InvalidData)`, que cai em `unreadable`; lido em `hub.rs`). Um blob corrompido
+    /// persistente cuja soma passa do teto encerra a fase dos blobs: os blobs bons listados
+    /// depois dele não são copiados, e os manifests já ficavam retidos. Com
     /// os manifests retidos, lê manifests só para classificar épocas até o mesmo orçamento:
-    /// este passa dele por no máximo um manifest (até `MAX_MANIFEST_OBJECT_BYTES`). Ver
+    /// este passa dele por no máximo um manifest que conte (até `MAX_MANIFEST_OBJECT_BYTES`);
+    /// manifest ilegível ou que falha no hash não conta nessa fase (`classify_foreign`). Ver
     /// `ReplicateReport::byte_limit_reached` para o que o teto não cobre. **`Ok` com
     /// `byte_limit_reached` ou `manifests_withheld` ligado é rodada incompleta**: nenhum
     /// manifest foi gravado sem os blobs que ele cita. Repetir o `pull` neste mesmo `Engine`

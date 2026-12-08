@@ -74,10 +74,37 @@ pub async fn verified_get<S: BlobStore>(
     store: &S,
     id: &ObjectId,
 ) -> Result<Option<Vec<u8>>, StoreError> {
-    match store.get(id).await? {
-        Some(bytes) if ObjectId::of(id.kind, &bytes).hash != id.hash => Err(StoreError::Corrupt),
-        other => Ok(other),
+    match verified_fetch(store, id).await? {
+        Fetched::Bytes(bytes) => Ok(Some(bytes)),
+        Fetched::Absent => Ok(None),
+        Fetched::Corrupt { .. } => Err(StoreError::Corrupt),
     }
+}
+
+/// O que `verified_fetch` leu.
+pub(crate) enum Fetched {
+    /// Os bytes têm o hash do id.
+    Bytes(Vec<u8>),
+    /// O backend não tem o objeto.
+    Absent,
+    /// O backend entregou bytes que não têm o hash do id; `read` é quantos (já passaram pela
+    /// rede, e `verified_get` os descarta junto com o erro).
+    Corrupt { read: u64 },
+}
+
+/// `verified_get` que, no erro de hash, diz quantos bytes o backend entregou: quem limita a banda
+/// de uma rodada (`replicate_budgeted`) precisa contá-los. Mesma verificação, o mesmo `get`.
+pub(crate) async fn verified_fetch<S: BlobStore>(
+    store: &S,
+    id: &ObjectId,
+) -> Result<Fetched, StoreError> {
+    Ok(match store.get(id).await? {
+        Some(bytes) if ObjectId::of(id.kind, &bytes).hash != id.hash => Fetched::Corrupt {
+            read: bytes.len() as u64,
+        },
+        Some(bytes) => Fetched::Bytes(bytes),
+        None => Fetched::Absent,
+    })
 }
 
 #[cfg(test)]
