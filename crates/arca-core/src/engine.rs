@@ -1689,7 +1689,7 @@ impl<S: BlobStore> Engine<S> {
             let marks = mark_committed(&marked, &all, &group);
             if marks.is_err() {
                 // o marcador `committed` não pode ficar no disco enquanto o desfazer corre (P-46 6)
-                demote_committed(&marked, &all, &group);
+                demote_committed(&marked);
             }
             marks
         })
@@ -2363,9 +2363,21 @@ fn mark_committed(
     Ok(())
 }
 
-/// Esqueleto (P-46 6): ainda não rebaixa nada.
-fn demote_committed(roots: &[PathBuf], planned: &[Planned], group: &ApplyGroup) {
-    let _ = (roots, planned, group);
+/// `mark_committed` falhou numa raiz depois de gravar em outra: antes de a volta em memória
+/// começar, tira o marcador `committed` do disco (P-46 6). Com ele no disco, uma queda no meio
+/// do desfazer faria a recuperação terminar um `apply` que já voltava, e o original de um
+/// arquivo já tirado iria para `kept` em vez de voltar ao lugar. Melhor esforço: um diário que
+/// não puder ser relido ou regravado fica como está e o desfazer segue (nunca pior que antes).
+/// Relê o diário em disco (e não o refaz de `planned`) para manter id, raízes e pastas listadas.
+fn demote_committed(roots: &[PathBuf]) {
+    for root in roots {
+        if let Ok(Some(mut journal)) = Journal::load(root) {
+            if journal.phase == Phase::Committed {
+                journal.phase = Phase::Open;
+                let _ = journal.save(root);
+            }
+        }
+    }
 }
 
 /// Fecha um `apply` que já trocou tudo: apaga os originais de lado e, só então, os diários.
@@ -6702,7 +6714,7 @@ mod tests {
         assert_eq!(phase(&roots[0]), Phase::Committed);
         assert_eq!(phase(&roots[1]), Phase::Open);
 
-        demote_committed(&roots, &planned, &group);
+        demote_committed(&roots);
         let phases: Vec<Phase> = roots.iter().map(phase).collect();
         assert_eq!(phases, vec![Phase::Open, Phase::Open]);
         // o id do `apply` e o número de raízes não mudam: a recuperação ainda junta os diários
