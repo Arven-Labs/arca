@@ -364,7 +364,9 @@ pub(crate) fn commit(log: &mut Vec<Undo>, planned: &[Planned]) -> Result<(), Eng
             let tmp = new_name(p.n);
             // o mesmo para o novo: o `.arca-new-<n>` foi gravado no `stage`, e quem o trocou ou
             // apagou desde então não pode fazer entrar conteúdo que não é o do manifest. Um `link`
-            // ou `rename` logo depois ainda deixa uma janela mínima (limite, não fechado aqui).
+            // ou `rename` logo depois ainda deixa uma janela de leitura-e-troca, não fechada: quem
+            // retém um fd aberto para escrita no `.arca-new-<n>` ainda grava no destino depois do
+            // `link`, porque o hard link compartilha o inode.
             if sha_in(&folder, &tmp)? != p.to.as_ref().map(|t| t.sha256) {
                 return Err(EngineError::LocalChanges);
             }
@@ -946,14 +948,18 @@ mod tests {
         }
     }
 
+    /// O conteúdo do manifest que `planned_to` e `stage` usam nos testes do `.arca-new-<n>`: um
+    /// valor só, para o `to` e o que foi gravado não divergirem.
+    const MANIFEST: &[u8] = b"do manifest";
+
     /// Alguém criou o destino entre o `plan` e o `commit`: nunca é sobrescrito.
     #[test]
     fn a_file_created_in_the_meantime_is_never_overwritten() {
         let dir = TempDir::new();
         let root = dir.path();
-        let p = planned_to(Kind::Create, root, "novo.md", None, b"do manifest");
+        let p = planned_to(Kind::Create, root, "novo.md", None, MANIFEST);
         let mut log = Vec::new();
-        stage(&mut log, &p, b"do manifest").unwrap();
+        stage(&mut log, &p, MANIFEST).unwrap();
         fs::write(root.join("novo.md"), b"da pessoa").unwrap();
         assert_eq!(
             commit(&mut log, std::slice::from_ref(&p)),
@@ -983,10 +989,42 @@ mod tests {
         if from.is_some() {
             fs::write(root.join("a.md"), b"original").unwrap();
         }
-        let p = planned_to(kind, root, "a.md", from, b"do manifest");
+        let p = planned_to(kind, root, "a.md", from, MANIFEST);
         let mut log = Vec::new();
-        stage(&mut log, &p, b"do manifest").unwrap();
+        stage(&mut log, &p, MANIFEST).unwrap();
         (p, log)
+    }
+
+    /// Roda o `commit` de `p` esperando `LocalChanges`, confere que o destino não recebeu nada
+    /// e que, depois do desfazer, só sobra o que havia antes do `stage` (o `a.md` original num
+    /// `Update`, nada num `Create`). Acumula em `errors` o que divergir, com o nome do caso.
+    fn commit_refuses_and_undo_restores(
+        kind: Kind,
+        root: &Path,
+        p: &Planned,
+        mut log: Vec<Undo>,
+        case: &str,
+        errors: &mut Vec<String>,
+    ) {
+        let result = commit(&mut log, std::slice::from_ref(p));
+        if result != Err(EngineError::LocalChanges) {
+            errors.push(format!("{case}: commit devolveu {result:?}"));
+        }
+        // no `Update` o original está de lado; em nenhum dos dois o destino existe ainda
+        if root.join("a.md").exists() {
+            errors.push(format!("{case}: o destino existe antes do desfazer"));
+        }
+        undo_all(log);
+
+        let expected: Vec<String> = match kind {
+            Kind::Update => vec!["a.md".to_string()],
+            _ => Vec::new(),
+        };
+        if names_in(root) != expected {
+            errors.push(format!("{case}: sobras {:?}", names_in(root)));
+        } else if kind == Kind::Update && fs::read(root.join("a.md")).unwrap() != b"original" {
+            errors.push(format!("{case}: o original não voltou"));
+        }
     }
 
     /// O que alguém do mesmo usuário pode fazer com o `.arca-new-0` entre o `stage` e o
@@ -1010,7 +1048,7 @@ mod tests {
                 let case = format!("{kind:?} / {what}");
                 let dir = TempDir::new();
                 let root = dir.path();
-                let (p, mut log) = staged(kind, root);
+                let (p, log) = staged(kind, root);
                 let tmp = root.join(".arca-new-0");
                 match change {
                     Some(data) => fs::write(&tmp, data).unwrap(),
@@ -1023,27 +1061,7 @@ mod tests {
                     _ => assert!(!root.join("a.md").exists(), "{case}"),
                 }
 
-                let result = commit(&mut log, std::slice::from_ref(&p));
-                if result != Err(EngineError::LocalChanges) {
-                    errors.push(format!("{case}: commit devolveu {result:?}"));
-                }
-                // no `Update` o original está de lado; em nenhum dos dois o destino existe ainda
-                if root.join("a.md").exists() {
-                    errors.push(format!("{case}: o destino existe antes do desfazer"));
-                }
-                undo_all(log);
-
-                let expected: Vec<String> = match kind {
-                    Kind::Update => vec!["a.md".to_string()],
-                    _ => Vec::new(),
-                };
-                if names_in(root) != expected {
-                    errors.push(format!("{case}: sobras {:?}", names_in(root)));
-                } else if kind == Kind::Update
-                    && fs::read(root.join("a.md")).unwrap() != b"original"
-                {
-                    errors.push(format!("{case}: o original não voltou"));
-                }
+                commit_refuses_and_undo_restores(kind, root, &p, log, &case, &mut errors);
             }
         }
         assert!(errors.is_empty(), "{errors:#?}");
@@ -1061,7 +1079,7 @@ mod tests {
             // premissa: o conteúdo ao lado é o do manifest
             assert_eq!(
                 fs::read(root.join(".arca-new-0")).unwrap(),
-                b"do manifest",
+                MANIFEST,
                 "{kind:?}"
             );
             let result = commit(&mut log, std::slice::from_ref(&p));
@@ -1071,13 +1089,119 @@ mod tests {
             if !finish(std::slice::from_ref(&p)) {
                 errors.push(format!("{kind:?}: finish deixou sobra"));
             }
-            if fs::read(root.join("a.md")).ok().as_deref() != Some(&b"do manifest"[..]) {
+            if fs::read(root.join("a.md")).ok().as_deref() != Some(MANIFEST) {
                 errors.push(format!(
                     "{kind:?}: o destino não tem o conteúdo do manifest"
                 ));
             }
             if names_in(root) != ["a.md"] {
                 errors.push(format!("{kind:?}: sobras {:?}", names_in(root)));
+            }
+        }
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// Caracterização (a recusa vem do `sha_in`, que abre com `O_NOFOLLOW` e confere o tipo no
+    /// descritor): o `.arca-new-0` trocado por um link para um arquivo de fora com **exatamente**
+    /// o conteúdo do manifest, ou por uma pasta, é recusado com `LocalChanges`; o destino não
+    /// recebe nada e depois do desfazer não sobra nada do que a troca pôs no lugar.
+    #[cfg(unix)]
+    #[test]
+    fn commit_refuses_a_new_file_replaced_by_a_link_or_a_folder() {
+        let mut errors: Vec<String> = Vec::new();
+        for kind in [Kind::Create, Kind::Update] {
+            for (what, is_link) in [
+                ("link para fora com o conteúdo do manifest", true),
+                ("pasta", false),
+            ] {
+                let case = format!("{kind:?} / {what}");
+                let dir = TempDir::new();
+                let outside = TempDir::new();
+                let root = dir.path();
+                let (p, log) = staged(kind, root);
+                let tmp = root.join(".arca-new-0");
+                fs::remove_file(&tmp).unwrap();
+                let target = outside.path().join("alvo.md");
+                if is_link {
+                    fs::write(&target, MANIFEST).unwrap();
+                    std::os::unix::fs::symlink(&target, &tmp).unwrap();
+                    // premissas: é um link e, seguido, lê exatamente o conteúdo do manifest
+                    assert!(fs::symlink_metadata(&tmp).unwrap().is_symlink(), "{case}");
+                    assert_eq!(fs::read(&tmp).unwrap(), MANIFEST, "{case}");
+                } else {
+                    fs::create_dir(&tmp).unwrap();
+                    assert!(fs::symlink_metadata(&tmp).unwrap().is_dir(), "{case}");
+                }
+
+                commit_refuses_and_undo_restores(kind, root, &p, log, &case, &mut errors);
+
+                if is_link && fs::read(&target).ok().as_deref() != Some(MANIFEST) {
+                    errors.push(format!("{case}: o arquivo de fora foi mexido"));
+                }
+            }
+        }
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// Caracterização (a ligação entre o `commit` e o desfazer): dois `Update` em lote, o
+    /// `.arca-new-1` do **segundo** trocado depois do `stage`. O primeiro já entrou no lugar
+    /// quando o segundo é recusado; o desfazer devolve os dois originais e não sobra nenhum
+    /// `.arca-new-*` nem `.arca-old-*`.
+    #[test]
+    fn a_refusal_on_the_second_item_undoes_the_first_too() {
+        let mut errors: Vec<String> = Vec::new();
+        for (what, change) in [("outro conteúdo", Some(&b"trocado"[..])), ("sumiu", None)] {
+            let case = format!("lote de 2 Update, troca no segundo / {what}");
+            let dir = TempDir::new();
+            let root = dir.path();
+            let mut log = Vec::new();
+            let mut all = Vec::new();
+            for (n, name) in ["a.md", "b.md"].into_iter().enumerate() {
+                let original = format!("original de {name}");
+                fs::write(root.join(name), &original).unwrap();
+                let new = format!("novo de {name}");
+                let mut p = planned_to(
+                    Kind::Update,
+                    root,
+                    name,
+                    Some(original.as_bytes()),
+                    new.as_bytes(),
+                );
+                p.n = n;
+                stage(&mut log, &p, new.as_bytes()).unwrap();
+                all.push(p);
+            }
+            let tmp = root.join(".arca-new-1");
+            match change {
+                Some(data) => fs::write(&tmp, data).unwrap(),
+                None => fs::remove_file(&tmp).unwrap(),
+            }
+            // premissa: o `.arca-new-1` está como a troca o deixou
+            assert_eq!(fs::read(&tmp).ok().as_deref(), change, "{case}");
+
+            let result = commit(&mut log, &all);
+            if result != Err(EngineError::LocalChanges) {
+                errors.push(format!("{case}: commit devolveu {result:?}"));
+            }
+            // o 1º item já foi posto no lugar quando o 2º foi recusado; o 2º está de lado
+            if fs::read(root.join("a.md")).ok().as_deref() != Some(&b"novo de a.md"[..]) {
+                errors.push(format!("{case}: o destino do 1º item não foi posto antes"));
+            }
+            if root.join("b.md").exists() {
+                errors.push(format!(
+                    "{case}: o destino do 2º item existe antes do desfazer"
+                ));
+            }
+            undo_all(log);
+
+            if names_in(root) != ["a.md", "b.md"] {
+                errors.push(format!("{case}: sobras {:?}", names_in(root)));
+            }
+            for name in ["a.md", "b.md"] {
+                let back = fs::read(root.join(name)).ok();
+                if back.as_deref() != Some(format!("original de {name}").as_bytes()) {
+                    errors.push(format!("{case}: {name} não voltou ao original: {back:?}"));
+                }
             }
         }
         assert!(errors.is_empty(), "{errors:#?}");
