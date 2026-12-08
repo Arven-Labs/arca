@@ -259,6 +259,11 @@ fn copy_path(path: &str, device: &str, stamp: &str, n: Option<usize>) -> String 
     format!("{dir}{}~{hash}{tail}", &name[..cut])
 }
 
+/// Esqueleto (P-46 11): ainda não corta nada.
+pub(crate) fn fit_copy_name(path: &str, tail: &str) -> String {
+    format!("{path}{tail}")
+}
+
 /// `AAAAMMDDTHHMMSSZ` em UTC a partir de milissegundos Unix (os ms são descartados; calendário
 /// gregoriano proléptico, algoritmo `civil_from_days` de Howard Hinnant).
 fn utc_stamp(millis: u64) -> String {
