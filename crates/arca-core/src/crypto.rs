@@ -669,7 +669,9 @@ mod tests {
     /// P-46 2: o cifrador que `seal` e `open` criam apaga a chave interna ao sair de escopo. Teste
     /// de **compilação**: sem a feature `zeroize` do `chacha20poly1305` o tipo não implementa
     /// `ZeroizeOnDrop` e este arquivo deixa de compilar (a memória apagada não se observa sem
-    /// `unsafe`, e o workspace o proíbe). Não cobre as cópias por valor de `Key::from(*key)`.
+    /// `unsafe`, e o workspace o proíbe). O que se apaga é o campo `key` do cifrador e o estado do
+    /// ChaCha; o temporário `Key::from(*key)` e os do HChaCha ficam na pilha. O teste vale
+    /// enquanto só `arca-core` liga a feature (outro crate que a ligasse esconderia a remoção).
     #[test]
     fn the_cipher_wipes_its_internal_key_on_drop() {
         fn wipes_on_drop<T: zeroize::ZeroizeOnDrop>() {}
