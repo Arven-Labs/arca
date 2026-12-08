@@ -1192,6 +1192,55 @@ mod tests {
         assert!(!report.manifests_withheld);
     }
 
+    /// Caracterização: a origem não é confiável, então o id ausente repetido na lista é acusado
+    /// uma vez só (a deduplicação por `seen` vale também para o ramo `Absent`).
+    #[tokio::test]
+    async fn an_absent_manifest_repeated_in_the_list_is_reported_once() {
+        let tmp = TempDir::new();
+        let inner = disk(&tmp, "origem");
+        let present = object(ObjectKind::Manifest, b"presente");
+        inner.put(&present.0, &present.1).await.unwrap();
+        let ghost = ObjectId::of(ObjectKind::Manifest, b"manifest-fantasma");
+        let from = Ordered {
+            inner,
+            order: vec![ghost, present.0, ghost, ghost],
+        };
+        let to = disk(&tmp, "destino");
+
+        let report = replicate(&from, &to).await.unwrap();
+        // premissa: o outro manifest foi copiado, então a rodada de manifests rodou
+        assert_eq!(report.copied, 1);
+        assert_eq!(to.has(&present.0).await, Ok(true));
+        assert_eq!(report.missing, vec![ghost]);
+        assert!(!report.manifests_withheld);
+    }
+
+    /// Caracterização: com um blob listado e não entregue (`blob_gap`), os manifests não são
+    /// gravados e vão para `classify_foreign`, que ignora `Absent` sem acusar. Só o blob fica em
+    /// `missing`, e `manifests_withheld` já está ligado.
+    #[tokio::test]
+    async fn an_absent_manifest_next_to_an_absent_blob_is_not_reported_but_the_round_is_withheld() {
+        let tmp = TempDir::new();
+        let inner = disk(&tmp, "origem");
+        let present = object(ObjectKind::Manifest, b"presente");
+        inner.put(&present.0, &present.1).await.unwrap();
+        let blob_ghost = ObjectId::of(ObjectKind::Blob, b"blob-fantasma");
+        let manifest_ghost = ObjectId::of(ObjectKind::Manifest, b"manifest-fantasma");
+        let from = Ordered {
+            inner,
+            order: vec![blob_ghost, present.0, manifest_ghost],
+        };
+        let to = disk(&tmp, "destino");
+
+        let report = replicate(&from, &to).await.unwrap();
+        // premissa: o blob ausente reteve os manifests, inclusive o que a origem entrega
+        assert_eq!(report.copied, 0);
+        assert_eq!(to.has(&present.0).await, Ok(false));
+        assert!(report.manifests_withheld);
+        // o manifest ausente não é acusado nesta rodada: só o blob
+        assert_eq!(report.missing, vec![blob_ghost]);
+    }
+
     #[tokio::test]
     async fn a_blob_over_the_disk_cap_is_unreadable_not_corrupt_and_withholds_the_manifests() {
         let tmp = TempDir::new();
