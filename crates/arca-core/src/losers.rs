@@ -16,8 +16,9 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-/// Uma cópia de perdedor que existe em disco.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Uma cópia de perdedor que existe em disco. O `Debug` não mostra `path` nem `file` de cópia
+/// `secret` (os dois levam o nome do arquivo secreto; P-46 3).
+#[derive(Clone, PartialEq, Eq)]
 pub struct LoserCopy {
     pub class: Class,
     /// Caminho do arquivo em conflito **como a cópia o grava**, que nem sempre é o do manifest:
@@ -36,6 +37,30 @@ pub struct LoserCopy {
     pub file: PathBuf,
     /// O conteúdo atual não bate mais com o hash do nome: a pessoa editou. Nunca é apagada.
     pub edited: bool,
+}
+
+impl std::fmt::Debug for LoserCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secret = self.class == Class::Secret;
+        let path: &str = if secret {
+            crate::manifest::REDACTED
+        } else {
+            &self.path
+        };
+        let file: &dyn std::fmt::Debug = if secret {
+            &crate::manifest::REDACTED
+        } else {
+            &self.file
+        };
+        f.debug_struct("LoserCopy")
+            .field("class", &self.class)
+            .field("path", &path)
+            .field("device", &self.device)
+            .field("sha_prefix", &self.sha_prefix)
+            .field("file", file)
+            .field("edited", &self.edited)
+            .finish()
+    }
 }
 
 /// Por que o `clear` não apagou um item.

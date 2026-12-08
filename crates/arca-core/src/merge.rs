@@ -79,7 +79,9 @@ pub enum ConflictKind {
     DeletedVsEdited,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Um conflito. O `Debug` não mostra o caminho de conflito `secret` (P-46 3); o perdedor já
+/// esconde o dele.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Conflict {
     pub class: Class,
     /// Mesma regra de `FileEntry::path`: pode ser um nome legado com caracteres de formatação
@@ -92,6 +94,24 @@ pub struct Conflict {
     pub loser_device: String,
     /// Só na classe `vault`: caminho da cópia `.conflito-*` que entrou nos `files`.
     pub copy_path: Option<String>,
+}
+
+impl std::fmt::Debug for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let path: &str = if self.class == Class::Secret {
+            crate::manifest::REDACTED
+        } else {
+            &self.path
+        };
+        f.debug_struct("Conflict")
+            .field("class", &self.class)
+            .field("path", &path)
+            .field("kind", &self.kind)
+            .field("loser", &self.loser)
+            .field("loser_device", &self.loser_device)
+            .field("copy_path", &self.copy_path)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

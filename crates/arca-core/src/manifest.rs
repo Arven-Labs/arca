@@ -84,8 +84,13 @@ pub enum Class {
     Secret,
 }
 
-/// Um arquivo do Vault no manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// O que o `Debug` mostra no lugar do nome de um arquivo da classe `secret` (P-46 3): o nome de
+/// um arquivo secreto (`oauth/token-github.json`) é sensível e não deve cair num log por um
+/// `{:?}` esquecido. `vault` e `config` mostram o caminho, para o `Debug` seguir útil.
+pub(crate) const REDACTED: &str = "<redacted>";
+
+/// Um arquivo do Vault no manifest. O `Debug` não mostra o caminho de entrada `secret`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileEntry {
     /// Relativo à raiz da classe, separador `/`, NFC (ver `validate_path`). **Quem mostra este
@@ -101,6 +106,23 @@ pub struct FileEntry {
     pub size: u64,
     /// SHA-256 do texto claro (detecção de mudança local).
     pub sha256: Hash32,
+}
+
+impl fmt::Debug for FileEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let path: &str = if self.class == Class::Secret {
+            REDACTED
+        } else {
+            &self.path
+        };
+        f.debug_struct("FileEntry")
+            .field("path", &path)
+            .field("class", &self.class)
+            .field("blob", &self.blob)
+            .field("size", &self.size)
+            .field("sha256", &self.sha256)
+            .finish()
+    }
 }
 
 /// Estado completo do Vault num instante.
