@@ -1686,7 +1686,12 @@ impl<S: BlobStore> Engine<S> {
         let (all, marked) = (planned.clone(), journals.roots.clone());
         let (log, result) = with_log(log, move |log| {
             commit(log, &all)?;
-            mark_committed(&marked, &all, &group)
+            let marks = mark_committed(&marked, &all, &group);
+            if marks.is_err() {
+                // o marcador `committed` não pode ficar no disco enquanto o desfazer corre (P-46 6)
+                demote_committed(&marked);
+            }
+            marks
         })
         .await;
         if let Err(e) = result {
@@ -2356,6 +2361,27 @@ fn mark_committed(
         journal.save(root)?;
     }
     Ok(())
+}
+
+/// `mark_committed` falhou numa raiz depois de gravar em outra: antes de a volta em memória
+/// começar, tira o marcador `committed` do disco (P-46 6). Com ele no disco, uma queda no meio
+/// do desfazer faria a recuperação terminar um `apply` que já voltava, e o original de um
+/// arquivo já tirado iria para `kept` em vez de voltar ao lugar. Melhor esforço: um diário que
+/// não puder ser relido ou regravado fica como está e o desfazer segue (nunca pior que antes);
+/// um `mark_committed` que falhou por falta de espaço ou de permissão tende a derrubar este
+/// também, e aí a janela continua aberta. Relê o diário em disco (e não o refaz de `planned`)
+/// para manter entradas, id e número de raízes. **Não devolve as pastas listadas:**
+/// `mark_committed` regrava o diário sem elas, então uma raiz marcada já não as tem e a recuperação
+/// `open` não remove as pastas vazias que o `apply` criou (o `committed` também não removia).
+fn demote_committed(roots: &[PathBuf]) {
+    for root in roots {
+        if let Ok(Some(mut journal)) = Journal::load(root) {
+            if journal.phase == Phase::Committed {
+                journal.phase = Phase::Open;
+                let _ = journal.save(root);
+            }
+        }
+    }
 }
 
 /// Fecha um `apply` que já trocou tudo: apaga os originais de lado e, só então, os diários.
@@ -6653,6 +6679,59 @@ mod tests {
         assert_eq!(opened.len(), 32);
         // um `apply` novo tem outro id
         assert_ne!(ApplyGroup::new(2).unwrap(), group);
+    }
+
+    /// P-46 6: `mark_committed` gravou a raiz A e falhou na B; antes de desfazer, o marcador de A
+    /// tem de sair do disco, senão uma queda no meio do desfazer faz a recuperação terminar
+    /// um `apply` que já voltava.
+    #[tokio::test]
+    async fn demoting_after_a_failed_mark_puts_every_journal_back_to_open() {
+        let h = hist().await;
+        let config = h.rig.tmp.path().join("config");
+        copy_dir(&h.target, &config);
+        let roots = vec![h.target.clone(), config.clone()];
+        let items: Vec<Item> = roots
+            .iter()
+            .map(|root| {
+                let entry = |data: &[u8]| FileEntry {
+                    path: "a.md".to_string(),
+                    class: Class::Vault,
+                    blob: Hash32([0u8; 32]),
+                    size: data.len() as u64,
+                    sha256: sha(data),
+                };
+                Item {
+                    kind: Kind::Update,
+                    root: root.clone(),
+                    dest: root.join("a.md"),
+                    from: Some(entry(b"1")),
+                    to: Some(entry(b"2")),
+                }
+            })
+            .collect();
+        let (planned, _) = plan(items).unwrap();
+        let group = ApplyGroup::new(roots.len()).unwrap();
+        open_journals(&roots, &planned, &group, &mut Vec::new()).unwrap();
+        let load = |root: &PathBuf| Journal::load(root).unwrap().unwrap();
+        // só a primeira raiz foi marcada (a segunda falhou)
+        mark_committed(&roots[..1], &planned, &group).unwrap();
+        let before: Vec<Journal> = roots.iter().map(load).collect();
+        assert_eq!(before[0].phase, Phase::Committed);
+        assert_eq!(before[1].phase, Phase::Open);
+        assert_eq!(before[0].peers, Some(2));
+
+        demote_committed(&roots);
+        // só a fase muda: entradas, id do `apply` e número de raízes ficam como estavam, e a
+        // recuperação ainda junta os dois diários
+        let expected: Vec<Journal> = before
+            .into_iter()
+            .map(|j| Journal {
+                phase: Phase::Open,
+                ..j
+            })
+            .collect();
+        let after: Vec<Journal> = roots.iter().map(load).collect();
+        assert_eq!(after, expected);
     }
 
     /// Achado 9: raiz aninhada que o próprio `apply` criou (`p1/p2/raiz`) sai inteira se falhar.
