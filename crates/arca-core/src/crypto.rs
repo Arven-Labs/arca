@@ -615,9 +615,17 @@ mod tests {
     }
 
     /// Vetores do objeto inteiro, calculados fora do código (Python só com a biblioteca padrão:
-    /// HChaCha20 e ChaCha20-Poly1305 do RFC 8439, XChaCha20-Poly1305 do
-    /// draft-irtf-cfrg-xchacha, HKDF-SHA256 por `hmac`/`hashlib`; o script foi validado antes
-    /// contra o vetor A.3.1 do draft, o mesmo do teste 8). Entrada: `vault_key` = bytes
+    /// ChaCha20-Poly1305 do RFC 8439; HChaCha20 e XChaCha20-Poly1305 do
+    /// draft-irtf-cfrg-xchacha; HKDF-SHA256 por `hmac`/`hashlib`; o script foi validado antes
+    /// contra o vetor A.3.1 do draft, o mesmo do teste 8).
+    ///
+    /// Limites do que isto prova: só as primitivas (HKDF-SHA256, XChaCha20-Poly1305) vêm de
+    /// implementação independente. O layout do cabeçalho, o `info` do HKDF e a escolha do AAD
+    /// foram lidos do próprio código Rust, não de uma segunda fonte do formato (não
+    /// confrontados com o SPEC-TECNICA §5.1). O teste cobre `seal_with_nonce` e `open`, não
+    /// `getrandom` (o nonce de `seal`) nem `ObjectId::of`. O script gerador não está no repo.
+    ///
+    /// Entrada: `vault_key` = bytes
     /// 0x00..0x1f, nonce e texto claro fixos. Bytes finais = cabeçalho de 36 bytes
     /// (`Header::encode`: "ARCA", `format_version` u16 BE, `alg` u8, `kind` u8, `key_epoch` u32 BE,
     /// nonce de 24 bytes) + texto cifrado + tag de 16 bytes, cifrados com a subchave do tipo
@@ -629,7 +637,8 @@ mod tests {
     /// pedaço dele), que altera a tag; o salt ou o rótulo `arca/v1/...` do HKDF, ou o formato
     /// da época nele (decimal), que altera a subchave, o texto cifrado e a tag; a escolha da
     /// subchave por tipo (`key_for`); o algoritmo ou a tag (a tag de 16 bytes vem do crate de
-    /// cifra, não de `TAG_LEN`, que no código de produção só `open` usa). Mudar `FORMAT_VERSION` também quebra, pelo
+    /// cifra, não de `TAG_LEN`; mudar `TAG_LEN` também derruba o teste, pela asserção de
+    /// tamanho `HEADER_LEN + texto + TAG_LEN`). Mudar `FORMAT_VERSION` também quebra, pelo
     /// cabeçalho (o rótulo HKDF `arca/v1` é literal e não segue `FORMAT_VERSION`).
     ///
     /// O caso 2 usa `Blob` e a época 0x01020304 (16909060 em decimal): separa o rótulo de
