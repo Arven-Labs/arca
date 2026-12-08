@@ -79,7 +79,10 @@ pub enum ConflictKind {
     DeletedVsEdited,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Um conflito. O `Debug` não mostra o caminho de conflito `secret` (P-46 3). O do perdedor
+/// (`loser`) é escondido pelo `Debug` de `FileEntry`; com `loser: None` (remoção contra edição) o
+/// `path` deste conflito é o único que leva o nome do arquivo. `copy_path` só existe no `vault`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Conflict {
     pub class: Class,
     /// Mesma regra de `FileEntry::path`: pode ser um nome legado com caracteres de formatação
@@ -92,6 +95,28 @@ pub struct Conflict {
     pub loser_device: String,
     /// Só na classe `vault`: caminho da cópia `.conflito-*` que entrou nos `files`.
     pub copy_path: Option<String>,
+}
+
+impl std::fmt::Debug for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // sem `..`: um campo novo na struct é erro de compilação aqui, não omissão calada
+        let Conflict {
+            class,
+            path,
+            kind,
+            loser,
+            loser_device,
+            copy_path,
+        } = self;
+        f.debug_struct("Conflict")
+            .field("class", class)
+            .field("path", &crate::manifest::shown_path(*class, path))
+            .field("kind", kind)
+            .field("loser", loser)
+            .field("loser_device", loser_device)
+            .field("copy_path", copy_path)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1159,5 +1184,63 @@ mod tests {
                 assert_eq!(anc(&shuffled, a, b), got, "round {round}: ordem da lista");
             }
         }
+    }
+
+    /// P-46 3: o `Debug` de um conflito `secret` não mostra o caminho (nem o do perdedor), e o de
+    /// um conflito `vault` o mostra.
+    #[test]
+    fn debug_of_a_conflict_hides_the_path_only_for_the_secret_class() {
+        let mut wrong: Vec<String> = Vec::new();
+        for (class, hidden) in [
+            (Class::Secret, true),
+            (Class::Config, false),
+            (Class::Vault, false),
+        ] {
+            let path = "oauth/token-github.json";
+            let conflict = Conflict {
+                class,
+                path: path.to_string(),
+                kind: ConflictKind::BothEdited,
+                loser: Some(e(class, path, 7)),
+                loser_device: "pa".to_string(),
+                copy_path: None,
+            };
+            let text = format!("{conflict:?}");
+            if text.contains("token-github") == hidden {
+                wrong.push(format!("{class:?}: {text}"));
+            }
+            for must in [
+                "loser_device: \"pa\"",
+                "BothEdited",
+                &format!("class: {class:?}"),
+                "loser: Some(",
+                "copy_path: None",
+            ] {
+                if !text.contains(must) {
+                    wrong.push(format!("{class:?}: falta {must:?}: {text}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// P-46 3: conflito de remoção contra edição não tem perdedor com texto (`loser: None`): o
+    /// `path` do próprio conflito é o único que leva o nome do arquivo, e o `secret` não o mostra.
+    #[test]
+    fn debug_of_a_deleted_vs_edited_secret_conflict_hides_the_only_path_it_has() {
+        let conflict = Conflict {
+            class: Class::Secret,
+            path: "oauth/token-github.json".to_string(),
+            kind: ConflictKind::DeletedVsEdited,
+            loser: None,
+            loser_device: "pa".to_string(),
+            copy_path: None,
+        };
+        let text = format!("{conflict:?}");
+        assert!(!text.contains("token-github"), "{text}");
+        assert!(
+            text.contains("DeletedVsEdited") && text.contains("loser: None"),
+            "{text}"
+        );
     }
 }

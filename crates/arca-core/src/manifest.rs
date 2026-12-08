@@ -84,8 +84,28 @@ pub enum Class {
     Secret,
 }
 
-/// Um arquivo do Vault no manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// O que o `Debug` mostra no lugar do nome de um arquivo da classe `secret` (P-46 3): o nome de
+/// um arquivo secreto (`oauth/token-github.json`) é sensível e não deve cair num log por um
+/// `{:?}` esquecido. `vault` e `config` mostram o caminho, para o `Debug` seguir útil.
+///
+/// **Só vale para estes tipos:** `FileEntry` (e o `Manifest`), `Conflict`, `LoserCopy`,
+/// `Candidate`, `Skipped` (e o `Scan`, o `Snapshot`). Seguem mostrando caminho de arquivo
+/// `secret` por `derive(Debug)`: `KeptOriginal.file`, `ClearReport`, `Recovered.kept` (todos
+/// `PathBuf` sem a classe ao lado) e, dentro do crate, `journal::Entry`. O hash do conteúdo
+/// (`sha256`) e o do bloco cifrado continuam visíveis.
+pub(crate) const REDACTED: &str = "<redacted>";
+
+/// O caminho como o `Debug` o mostra: `<redacted>` para a classe `secret`.
+pub(crate) fn shown_path(class: Class, path: &str) -> &str {
+    if class == Class::Secret {
+        REDACTED
+    } else {
+        path
+    }
+}
+
+/// Um arquivo do Vault no manifest. O `Debug` não mostra o caminho de entrada `secret`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileEntry {
     /// Relativo à raiz da classe, separador `/`, NFC (ver `validate_path`). **Quem mostra este
@@ -101,6 +121,26 @@ pub struct FileEntry {
     pub size: u64,
     /// SHA-256 do texto claro (detecção de mudança local).
     pub sha256: Hash32,
+}
+
+impl fmt::Debug for FileEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // sem `..`: um campo novo na struct é erro de compilação aqui, não omissão calada
+        let FileEntry {
+            path,
+            class,
+            blob,
+            size,
+            sha256,
+        } = self;
+        f.debug_struct("FileEntry")
+            .field("path", &shown_path(*class, path))
+            .field("class", class)
+            .field("blob", blob)
+            .field("size", size)
+            .field("sha256", sha256)
+            .finish()
+    }
 }
 
 /// Estado completo do Vault num instante.
@@ -1357,5 +1397,53 @@ mod tests {
                 assert_eq!(Manifest::from_slice(&m.to_vec().unwrap()), Ok(m));
             }
         }
+    }
+
+    // ---------- `Debug` sem o nome de arquivo `secret` (P-46 3) ----------
+
+    /// `{:?}` de uma entrada `secret` não mostra o caminho (o nome do arquivo é sensível), mas
+    /// mostra a classe e os demais campos; `vault` e `config` continuam com o caminho.
+    #[test]
+    fn debug_of_a_file_entry_hides_the_path_only_for_the_secret_class() {
+        let mut wrong: Vec<String> = Vec::new();
+        for (class, hidden) in [
+            (Class::Secret, true),
+            (Class::Vault, false),
+            (Class::Config, false),
+        ] {
+            let item = FileEntry {
+                class,
+                ..entry("oauth/token-github.json")
+            };
+            let text = format!("{item:?}");
+            if text.contains("token-github") == hidden {
+                wrong.push(format!("{class:?}: caminho {}: {text}", !hidden));
+            }
+            if hidden && !text.contains("<redacted>") {
+                wrong.push(format!("{class:?}: sem <redacted>: {text}"));
+            }
+            for must in [format!("{class:?}"), "size: 10".to_string()] {
+                if !text.contains(&must) {
+                    wrong.push(format!("{class:?}: falta {must:?}: {text}"));
+                }
+            }
+            if !text.contains("blob") || !text.contains("sha256") {
+                wrong.push(format!("{class:?}: faltam blob ou sha256: {text}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// O `Debug` do manifest herda o da entrada: o caminho `secret` some, o do vault fica.
+    #[test]
+    fn debug_of_a_manifest_hides_secret_paths_and_keeps_the_vault_ones() {
+        let mut m = manifest(1, &["notas/diario.md"]);
+        m.files.push(FileEntry {
+            class: Class::Secret,
+            ..entry("oauth/token-github.json")
+        });
+        let text = format!("{m:?}");
+        assert!(!text.contains("token-github"), "{text}");
+        assert!(text.contains("notas/diario.md"), "{text}");
     }
 }

@@ -16,8 +16,9 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-/// Uma cópia de perdedor que existe em disco.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Uma cópia de perdedor que existe em disco. O `Debug` não mostra `path` nem `file` de cópia
+/// `secret` (os dois levam o nome do arquivo secreto; P-46 3).
+#[derive(Clone, PartialEq, Eq)]
 pub struct LoserCopy {
     pub class: Class,
     /// Caminho do arquivo em conflito **como a cópia o grava**, que nem sempre é o do manifest:
@@ -36,6 +37,33 @@ pub struct LoserCopy {
     pub file: PathBuf,
     /// O conteúdo atual não bate mais com o hash do nome: a pessoa editou. Nunca é apagada.
     pub edited: bool,
+}
+
+impl std::fmt::Debug for LoserCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // sem `..`: um campo novo na struct é erro de compilação aqui, não omissão calada
+        let LoserCopy {
+            class,
+            path,
+            device,
+            sha_prefix,
+            file,
+            edited,
+        } = self;
+        let file: &dyn std::fmt::Debug = if *class == Class::Secret {
+            &crate::manifest::REDACTED
+        } else {
+            file
+        };
+        f.debug_struct("LoserCopy")
+            .field("class", class)
+            .field("path", &crate::manifest::shown_path(*class, path))
+            .field("device", device)
+            .field("sha_prefix", sha_prefix)
+            .field("file", file)
+            .field("edited", edited)
+            .finish()
+    }
 }
 
 /// Por que o `clear` não apagou um item.
@@ -1004,5 +1032,38 @@ mod tests {
             assert_eq!(report.skipped, vec![(file.clone(), Skip::NotACopy)], "{i}");
             assert!(file.exists(), "{i}: {bad:?}");
         }
+    }
+
+    /// P-46 3: o `Debug` de uma cópia `secret` não mostra o caminho nem o nome do arquivo onde ela
+    /// está (os dois levam o nome do arquivo secreto); `config` os mostra.
+    #[test]
+    fn debug_of_a_loser_copy_hides_the_path_and_the_file_only_for_the_secret_class() {
+        let mut wrong: Vec<String> = Vec::new();
+        for (class, hidden) in [(Class::Secret, true), (Class::Config, false)] {
+            let copy = LoserCopy {
+                class,
+                path: "oauth/token-github.json".to_string(),
+                device: "pa".to_string(),
+                sha_prefix: prefix(b"x"),
+                file: PathBuf::from("/tmp/conflitos/secret/oauth/token-github.json.conflito-pa-00"),
+                edited: false,
+            };
+            let text = format!("{copy:?}");
+            if text.contains("token-github") == hidden {
+                wrong.push(format!("{class:?}: {text}"));
+            }
+            for must in [
+                "device: \"pa\"",
+                "edited: false",
+                &format!("class: {class:?}"),
+                "sha_prefix: [",
+                "file: ",
+            ] {
+                if !text.contains(must) {
+                    wrong.push(format!("{class:?}: falta {must:?}: {text}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
