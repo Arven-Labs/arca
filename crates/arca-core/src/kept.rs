@@ -13,6 +13,7 @@ use crate::engine::EngineError;
 use crate::losers::{cut_folders, remove_in, ClearReport, Skip, MAX_DEPTH};
 use crate::manifest::Class;
 use crate::scan::MAX_FILE_BYTES;
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -111,9 +112,17 @@ pub struct KeptOriginal {
 /// Os originais guardados sob as raízes ligadas, em ordem estável (por caminho).
 pub(crate) fn list(roots: &[(Class, PathBuf)]) -> Result<Vec<KeptOriginal>, EngineError> {
     let mut out = Vec::new();
-    for (class, root) in roots {
+    // pastas iguais ou aninhadas fazem a varredura alcançar o mesmo arquivo mais de uma vez
+    // (P-46 b): fica uma entrada por arquivo, a da raiz mais funda (a classe mais específica;
+    // `secret` dentro de `vault` continua `secret`). Raízes iguais: a de menor ordem, porque o
+    // `sort_by_key` é estável e `roots` vem na ordem das classes.
+    let mut deepest_first: Vec<&(Class, PathBuf)> = roots.iter().collect();
+    deepest_first.sort_by_key(|(_, root)| std::cmp::Reverse(root.components().count()));
+    for (class, root) in deepest_first {
         collect(*class, root, 0, &mut out)?;
     }
+    let mut seen = HashSet::new();
+    out.retain(|item| seen.insert(item.file.clone()));
     out.sort_by(|a, b| a.file.cmp(&b.file));
     Ok(out)
 }
