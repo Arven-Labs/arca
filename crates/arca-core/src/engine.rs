@@ -60,19 +60,17 @@ const MAX_CARRIED_BYTES: u64 = 2 * MAX_FILE_BYTES;
 /// Ficam sem a validação, de propósito, `recover`, `list_kept` e `clear_kept`, que lidam com o
 /// que um `apply` interrompido deixou, e `merge_with_losers` e as operações de perdedores, que só
 /// gravam em `dir`, fora das pastas de classe. Isso **não** quer dizer que funcionem com
-/// qualquer configuração (conferido só por leitura do código, nada executado):
-/// - `recover` com pastas **iguais** pode devolver `CorruptJournal` (um `apply` de uma raiz só,
-///   `peers == 1`, cujo diário é carregado duas vezes: `decide_phases`, em `journal.rs`, recusa
-///   mais diários do que raízes, `group.len() > peers`, quando o diário tem `apply_id`) ou
-///   recuperar o mesmo diário duas vezes (não lido). Ele passa as pastas a `recover_all` sem tirar
-///   as repetidas. Com pastas aninhadas, **não verificado**: `recover_with` não foi lido contra
-///   um diário cujas entradas caem na subpasta de outra raiz.
-/// - `list_kept` com pastas aninhadas **ou iguais** pode listar o mesmo `.arca-kept-*` duas
-///   vezes: com pastas aninhadas, uma com a classe da pasta de dentro e outra com a da pasta de
-///   fora, porque a varredura da de fora desce na de dentro (`kept::collect`); com pastas iguais,
-///   uma vez por classe. `list_kept_too_deep` tira a repetição de pastas **iguais** (`sort` e
-///   `dedup` em `kept::list_too_deep`); com pastas aninhadas, **não verificado** (a varredura da
-///   de fora desce na de dentro contando a profundidade a partir da de fora).
+/// qualquer configuração:
+/// - `recover` com pastas **iguais** tira a repetição antes de recuperar (P-46 a; sem isso um
+///   `apply` de uma raiz só dava `CorruptJournal` com `apply_id`, e sem `apply_id` recuperava a
+///   mesma raiz duas vezes, medido no CI). Com pastas aninhadas, **não verificado**:
+///   `recover_with` não foi lido contra um diário cujas entradas caem na subpasta de outra raiz.
+/// - `list_kept` com pastas aninhadas **ou iguais** lista cada `.arca-kept-*` uma vez (P-46 b),
+///   com a classe de menor ordem (vault, config, secret): com pastas aninhadas o arquivo da
+///   pasta de dentro leva a classe da de fora, se esta tiver ordem menor. `list_kept_too_deep`
+///   tira a repetição de pastas **iguais** (`sort` e `dedup` em `kept::list_too_deep`); com
+///   pastas aninhadas, **não verificado** (a varredura da de fora desce na de dentro contando a
+///   profundidade a partir da de fora).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Roots {
     pub vault: Option<PathBuf>,
@@ -1709,11 +1707,14 @@ impl<S: BlobStore> Engine<S> {
     /// `snapshot` seguem recusando com `Interrupted`, e o que já tinha ido para `kept` nesta
     /// tentativa não é reportado.
     pub async fn recover(&self, roots: &Roots) -> Result<Recovered, EngineError> {
-        let dirs: Vec<PathBuf> = roots
-            .enabled()
-            .iter()
-            .map(|(_, root)| root.to_path_buf())
-            .collect();
+        // pastas iguais em duas classes são uma raiz só: o mesmo diário não entra duas vezes
+        // (P-46 a). Mantém a ordem das classes; só tira a repetição exata.
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for (_, root) in roots.enabled() {
+            if !dirs.iter().any(|d| d == root) {
+                dirs.push(root.to_path_buf());
+            }
+        }
         run(move || {
             // um `apply` vivo (deste ou de outro processo) tem a trava: o diário dele não é de uma
             // queda, e desfazê-lo aqui quebraria o `apply` (P-33 item 7)

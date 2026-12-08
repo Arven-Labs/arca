@@ -114,6 +114,10 @@ pub(crate) fn list(roots: &[(Class, PathBuf)]) -> Result<Vec<KeptOriginal>, Engi
     for (class, root) in roots {
         collect(*class, root, 0, &mut out)?;
     }
+    // pastas iguais ou aninhadas fazem a varredura alcançar o mesmo arquivo mais de uma vez
+    // (P-46 b): fica uma entrada por arquivo, a da classe de menor ordem (a ordem de `roots`)
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|item| seen.insert(item.file.clone()));
     out.sort_by(|a, b| a.file.cmp(&b.file));
     Ok(out)
 }
