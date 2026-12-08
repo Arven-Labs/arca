@@ -6,7 +6,8 @@
 //!    origem diz (e que nenhum caminho passa por symlink);
 //! 2. `stage`: grava o conteúdo novo ao lado do destino (`.arca-new-<n>`), criando as pastas;
 //! 3. `commit`: move o original para o lado (`.arca-old-<n>`), relê-o para provar que era o
-//!    esperado e põe o novo no lugar. Qualquer falha desfaz o diário (`Undo`) ao contrário.
+//!    esperado, relê o novo (`.arca-new-<n>`) para provar que ainda é o do manifest e o põe no
+//!    lugar. Qualquer falha desfaz o diário (`Undo`) ao contrário.
 
 use crate::dirfd::{Folder, FolderLock, OpenError};
 use crate::disk::create_private_dir;
@@ -335,7 +336,8 @@ fn place(folder: &Folder, tmp: &str, name: &str) -> Result<(), EngineError> {
 }
 
 /// Fase 3: troca. O original vai para `.arca-old-<n>` (nunca é apagado de cara) e é relido
-/// para provar que era o esperado; o novo entra no lugar. Em caso de erro quem chama desfaz.
+/// para provar que era o esperado; o novo também é relido (contra o `sha256` de `to`) e entra no
+/// lugar. Em caso de erro quem chama desfaz.
 pub(crate) fn commit(log: &mut Vec<Undo>, planned: &[Planned]) -> Result<(), EngineError> {
     for p in planned {
         let parent = parent_of(&p.dest)?;
@@ -359,7 +361,14 @@ pub(crate) fn commit(log: &mut Vec<Undo>, planned: &[Planned]) -> Result<(), Eng
             }
         }
         if matches!(p.kind, Kind::Create | Kind::Update) {
-            place(&folder, &new_name(p.n), name)?;
+            let tmp = new_name(p.n);
+            // o mesmo para o novo: o `.arca-new-<n>` foi gravado no `stage`, e quem o trocou ou
+            // apagou desde então não pode fazer entrar conteúdo que não é o do manifest. Um `link`
+            // ou `rename` logo depois ainda deixa uma janela mínima (limite, não fechado aqui).
+            if sha_in(&folder, &tmp)? != p.to.as_ref().map(|t| t.sha256) {
+                return Err(EngineError::LocalChanges);
+            }
+            place(&folder, &tmp, name)?;
             log.push(Undo::RemoveFile {
                 root: p.root.clone(),
                 path: p.dest.clone(),
