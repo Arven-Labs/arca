@@ -22,7 +22,7 @@ use crate::losers::{self, ClearReport, LoserCopy};
 use crate::manifest::{
     conflict_copy_base, validate_device, validate_path, Class, FileEntry, Hash32, Manifest,
 };
-use crate::merge::{common_ancestor, merge_files, reachable, Conflict, Side};
+use crate::merge::{common_ancestor, fit_copy_name, merge_files, reachable, Conflict, Side};
 use crate::object::{ObjectId, ObjectKind};
 use crate::replicate::{
     replicate, replicate_budgeted, Budget, ReplicateReport, StartAt, Verdict, MAX_PULL_BYTES,
@@ -1785,12 +1785,17 @@ impl<S: BlobStore> Engine<S> {
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
+            // nome legado (P-42b): o disco não recebe o caractere recusado (o `list` e o `clear`
+            // só leem com `validate_path_shape` as cópias antigas que já o têm).
+            // Nome longo (P-46 11): o último componente é cortado para o sufixo caber em 255
+            // bytes; o caminho inteiro com `<classe>/` e o sufixo acima de 4096 segue recusado
+            // por `safe_join` (limite conhecido: derruba o lote).
             let relative = format!(
-                "{class_dir}/{}.conflito-{}-{hex}",
-                // nome legado (P-42b): o disco não recebe o caractere recusado (o `list` e o `clear`
-                // só leem com `validate_path_shape` as cópias antigas que já o têm)
-                conflict_copy_base(&conflict.path),
-                conflict.loser_device
+                "{class_dir}/{}",
+                fit_copy_name(
+                    &conflict_copy_base(&conflict.path),
+                    &format!(".conflito-{}-{hex}", conflict.loser_device)
+                )
             );
             to_write.push((safe_join(&conflicts_dir, &relative)?, plain));
         }
@@ -5142,6 +5147,154 @@ mod tests {
             assert_eq!(listed.len(), 1, "{legacy:?}");
             assert_eq!(listed[0].path, clean, "{legacy:?}");
         }
+    }
+
+    /// Nome da cópia como o P-26 o escreve quando o componente não cabe: `path` cortado, `~`, 8 hex
+    /// do sha256 do path completo e o sufixo inteiro (escrito aqui de novo, de propósito, para o
+    /// teste não repetir o código que prova). Só para path ASCII.
+    fn cut_copy_name(path: &str, tail: &str) -> String {
+        let (dir, name) = path
+            .rsplit_once('/')
+            .map_or(("", path), |(d, f)| (&path[..=d.len()], f));
+        if name.len() + tail.len() <= 255 {
+            return format!("{dir}{name}{tail}");
+        }
+        let hash: String = Sha256::digest(path.as_bytes())[..4]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let keep = 255 - (tail.len() + 1 + hash.len());
+        format!("{dir}{}~{hash}{tail}", &name[..keep])
+    }
+
+    /// P-46 11: o nome da cópia leva `.conflito-<dispositivo>-<16 hex>`; um componente aceito pelo
+    /// manifest (até 255 bytes) que com o sufixo passa de 255 derrubava o lote no passo de gravar,
+    /// e como a fusão grava a cópia antes do manifest (M-1) o par ficava travado. A cópia agora
+    /// leva o nome cortado (como a do `vault`, P-26): grava as duas, repetir não regrava, `list`
+    /// enxerga e `clear` apaga.
+    #[tokio::test]
+    async fn a_loser_whose_name_does_not_fit_beside_the_suffix_is_saved_under_a_cut_name() {
+        let data = b"perdedor longo";
+        let device_64 = "d".repeat(64);
+        let mut wrong: Vec<String> = Vec::new();
+        for (class, class_dir) in [(Class::Config, "config"), (Class::Secret, "secret")] {
+            for device in ["pa", device_64.as_str()] {
+                for len in [227usize, 240, 255] {
+                    // uma fixture nova por volta: a pasta de conflitos não é herdada
+                    let v = vault3();
+                    let long = format!("{}.toml", "x".repeat(len - 5));
+                    let nested = format!("sub/{}", "y".repeat(len));
+                    let eng = v.rig.engine("pc");
+                    let mut conflicts = Vec::new();
+                    for path in [long.as_str(), nested.as_str(), "curto.toml"] {
+                        let loser = stored_loser(&v.rig, class, path, data).await;
+                        conflicts.push(conflict(class, path, device, Some(loser)));
+                    }
+                    let case =
+                        format!("{class_dir} dispositivo {} bytes, nome {len}", device.len());
+
+                    let saved = eng.save_conflict_losers(&conflicts, &v.dir, &v.roots).await;
+                    if saved
+                        != Ok(SavedLosers {
+                            saved: 3,
+                            already: 0,
+                        })
+                    {
+                        wrong.push(format!("{case}: gravou {saved:?}"));
+                        continue;
+                    }
+                    let tail = format!(".conflito-{device}-{}", short_hex(data));
+                    for path in [long.as_str(), nested.as_str(), "curto.toml"] {
+                        let name = format!("{class_dir}/{}", cut_copy_name(path, &tail));
+                        match fs::read(v.dir.join(&name)) {
+                            Ok(bytes) if bytes == data => {}
+                            other => wrong.push(format!("{case}: {name:?} lido {other:?}")),
+                        }
+                    }
+                    // repetir não regrava
+                    let again = eng.save_conflict_losers(&conflicts, &v.dir, &v.roots).await;
+                    if again
+                        != Ok(SavedLosers {
+                            saved: 0,
+                            already: 3,
+                        })
+                    {
+                        wrong.push(format!("{case}: repetir deu {again:?}"));
+                    }
+                    // `list` enxerga as 3 e `clear` as apaga
+                    let listed = eng.list_conflict_losers(&v.dir, &v.roots).await.unwrap();
+                    if listed.len() != 3 || listed.iter().any(|c| c.edited || c.device != device) {
+                        wrong.push(format!("{case}: list deu {listed:?}"));
+                        continue;
+                    }
+                    // o `list` devolve o nome gravado (cortado, com `~`), não o do manifest
+                    let cut = listed.iter().filter(|c| c.path.contains('~')).count();
+                    if cut != 2 {
+                        wrong.push(format!("{case}: {cut} nomes cortados no list: {listed:?}"));
+                    }
+                    let cleared = eng.clear_conflict_losers(&v.dir, &v.roots, &listed).await;
+                    let left = tree(&v.dir).len();
+                    if cleared.is_err() || left != 0 {
+                        wrong.push(format!("{case}: clear deu {cleared:?}, sobraram {left}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// P-46 11: dois nomes longos que só diferem no trecho cortado não podem cair na mesma cópia
+    /// (o hash do nome é do path completo).
+    #[tokio::test]
+    async fn two_long_names_that_differ_only_in_the_cut_part_get_two_copies() {
+        let v = vault3();
+        let eng = v.rig.engine("pc");
+        let (a, b) = (
+            format!("{}a.toml", "x".repeat(240)),
+            format!("{}b.toml", "x".repeat(240)),
+        );
+        let mut conflicts = Vec::new();
+        // o mesmo texto nos dois: só o hash do path pode separar os nomes
+        for path in [&a, &b] {
+            let loser = stored_loser(&v.rig, Class::Config, path, b"mesmo texto").await;
+            conflicts.push(conflict(Class::Config, path, "pa", Some(loser)));
+        }
+        let saved = eng.save_conflict_losers(&conflicts, &v.dir, &v.roots).await;
+        assert_eq!(
+            saved,
+            Ok(SavedLosers {
+                saved: 2,
+                already: 0
+            })
+        );
+        assert_eq!(tree(&v.dir).len(), 2);
+    }
+
+    /// P-46 11, caracterização (verde de primeira): o nome que cabe exatamente em 255 bytes com o
+    /// sufixo fica como sempre foi, sem corte nem `~`.
+    #[tokio::test]
+    async fn a_name_that_fits_exactly_beside_the_suffix_is_not_cut() {
+        let data = b"cabe";
+        let tail = format!(".conflito-pa-{}", short_hex(data));
+        let path = "z".repeat(255 - tail.len());
+        let v = vault3();
+        let loser = stored_loser(&v.rig, Class::Config, &path, data).await;
+        let conflicts = [conflict(Class::Config, &path, "pa", Some(loser))];
+        let saved = v
+            .rig
+            .engine("pc")
+            .save_conflict_losers(&conflicts, &v.dir, &v.roots)
+            .await;
+        assert_eq!(
+            saved,
+            Ok(SavedLosers {
+                saved: 1,
+                already: 0
+            })
+        );
+        let name = format!("config/{path}{tail}");
+        assert_eq!(name.len() - "config/".len(), 255);
+        assert_eq!(fs::read(v.dir.join(name)).unwrap(), data);
     }
 
     /// P-42b (auditoria, item 1): quando o nome sem os caracteres enganosos seria inválido
