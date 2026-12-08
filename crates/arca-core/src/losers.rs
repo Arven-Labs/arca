@@ -1049,8 +1049,16 @@ mod tests {
             if text.contains("token-github") == hidden {
                 wrong.push(format!("{class:?}: {text}"));
             }
-            if !text.contains("device: \"pa\"") || !text.contains("edited: false") {
-                wrong.push(format!("{class:?}: faltam campos: {text}"));
+            for must in [
+                "device: \"pa\"",
+                "edited: false",
+                &format!("class: {class:?}"),
+                "sha_prefix: [",
+                "file: ",
+            ] {
+                if !text.contains(must) {
+                    wrong.push(format!("{class:?}: falta {must:?}: {text}"));
+                }
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");

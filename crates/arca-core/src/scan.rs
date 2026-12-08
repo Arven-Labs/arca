@@ -395,4 +395,45 @@ mod tests {
         assert_eq!(paths(&scan), ["no-limite.bin"]);
         assert_eq!(reasons(&scan), [("grande.bin", "file too large")]);
     }
+
+    /// P-46 3: o `Debug` de um arquivo `secret` varrido, ou deixado de fora, não mostra o nome
+    /// (o `Snapshot` leva `skipped`); `vault` e `config` o mostram.
+    #[test]
+    fn debug_of_a_scanned_or_skipped_file_hides_the_path_only_for_the_secret_class() {
+        let mut wrong: Vec<String> = Vec::new();
+        for (class, hidden) in [
+            (Class::Secret, true),
+            (Class::Config, false),
+            (Class::Vault, false),
+        ] {
+            let path = "oauth/token-github.json".to_string();
+            let candidate = Candidate {
+                class,
+                path: path.clone(),
+                len: 7,
+            };
+            let skipped = Skipped {
+                class,
+                path,
+                reason: "file too large",
+            };
+            let scan = Scan {
+                candidates: vec![candidate.clone()],
+                skipped: vec![skipped.clone()],
+            };
+            for (name, text, must) in [
+                ("Candidate", format!("{candidate:?}"), "len: 7"),
+                ("Skipped", format!("{skipped:?}"), "file too large"),
+                ("Scan", format!("{scan:?}"), "file too large"),
+            ] {
+                if text.contains("token-github") == hidden {
+                    wrong.push(format!("{name} {class:?}: {text}"));
+                }
+                if !text.contains(must) || !text.contains(&format!("class: {class:?}")) {
+                    wrong.push(format!("{name} {class:?}: faltam campos: {text}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }

@@ -1204,10 +1204,38 @@ mod tests {
             if text.contains("token-github") == hidden {
                 wrong.push(format!("{class:?}: {text}"));
             }
-            if !text.contains("loser_device: \"pa\"") || !text.contains("BothEdited") {
-                wrong.push(format!("{class:?}: faltam campos: {text}"));
+            for must in [
+                "loser_device: \"pa\"",
+                "BothEdited",
+                &format!("class: {class:?}"),
+                "loser: Some(",
+                "copy_path: None",
+            ] {
+                if !text.contains(must) {
+                    wrong.push(format!("{class:?}: falta {must:?}: {text}"));
+                }
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// P-46 3: conflito de remoção contra edição não tem perdedor com texto (`loser: None`): o
+    /// `path` do próprio conflito é o único que leva o nome do arquivo, e o `secret` não o mostra.
+    #[test]
+    fn debug_of_a_deleted_vs_edited_secret_conflict_hides_the_only_path_it_has() {
+        let conflict = Conflict {
+            class: Class::Secret,
+            path: "oauth/token-github.json".to_string(),
+            kind: ConflictKind::DeletedVsEdited,
+            loser: None,
+            loser_device: "pa".to_string(),
+            copy_path: None,
+        };
+        let text = format!("{conflict:?}");
+        assert!(!text.contains("token-github"), "{text}");
+        assert!(
+            text.contains("DeletedVsEdited") && text.contains("loser: None"),
+            "{text}"
+        );
     }
 }
