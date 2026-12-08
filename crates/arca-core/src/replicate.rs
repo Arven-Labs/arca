@@ -26,8 +26,12 @@ pub struct ReplicateReport {
     /// Objetos que a origem listou e não entregou (`get` devolveu "ausente"): pulados. Um blob
     /// assim retém os manifests, como `corrupt`. Um manifest assim **não** retém nada nem liga
     /// `manifests_withheld` (ele sumiu entre o `list` e o `get`, ou a origem mente na lista): só
-    /// fica acusado aqui, e a rodada seguinte o pega se a origem passar a entregá-lo. Quem decide
-    /// marcar "replicado" olha também esta lista, não só `manifests_withheld`.
+    /// fica acusado aqui. Quem decide marcar "replicado" olha também esta lista, não só
+    /// `manifests_withheld`. Limites: (1) com blob pulado (`blob_gap`) os manifests vão para
+    /// `classify_foreign`, que ignora `Absent` sem acusar, então "acusado aqui" vale só sem blob
+    /// pulado (e nesse caso `manifests_withheld` já está ligado); (2) a rodada seguinte só pega
+    /// o manifest se a ausência foi transitória: uma origem que lista e nunca entrega o deixa
+    /// acusado em toda rodada.
     pub missing: Vec<ObjectId>,
     /// Objetos que a origem listou e falharam no `get` (erro de E/S): pulados. Um blob assim
     /// retém os manifests; um manifest assim não.
@@ -284,7 +288,8 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
                 Ok(Fetched::Absent) if kind == ObjectKind::Blob => report.missing.push(id),
                 // manifest que sumiu entre o `list` e o `get` (ou que a origem só listou): fica
                 // acusado em `missing`, sem reter os outros nem ligar `manifests_withheld`; a
-                // próxima rodada o pega se a origem passar a entregá-lo
+                // próxima rodada só o pega se a ausência for transitória (origem que lista e
+                // nunca entrega o acusa em toda rodada)
                 Ok(Fetched::Absent) => report.missing.push(id),
                 // o hash não bate. Só o blob gasta o teto, e estourá-lo encerra a fase dos blobs:
                 // os blobs bons listados depois dele não são copiados (custo aceito; os manifests
