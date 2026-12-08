@@ -665,4 +665,14 @@ mod tests {
             Err(Error::EpochOverflow)
         ));
     }
+
+    /// P-46 2: o cifrador que `seal` e `open` criam apaga a chave interna ao sair de escopo. Teste
+    /// de **compilação**: sem a feature `zeroize` do `chacha20poly1305` o tipo não implementa
+    /// `ZeroizeOnDrop` e este arquivo deixa de compilar (a memória apagada não se observa sem
+    /// `unsafe`, e o workspace o proíbe). Não cobre as cópias por valor de `Key::from(*key)`.
+    #[test]
+    fn the_cipher_wipes_its_internal_key_on_drop() {
+        fn wipes_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        wipes_on_drop::<XChaCha20Poly1305>();
+    }
 }
