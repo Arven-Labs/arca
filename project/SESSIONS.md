@@ -2,6 +2,16 @@
 
 Mais recente no topo.
 
+### 2026-12-08 — Sessão 176 (individual: P-46 (a) e (b), `recover` e `list_kept` com pastas iguais ou aninhadas, arca#399)
+
+- **Abertura:** o registro da Sessão 175 dizia "aguardando merge", mas #389, #390, #392 e #398 (`serde_json` 1.0.157, que fechou o `audit` vermelho) já estavam na `main`; corrigido no P-45. O dono pediu equipe; mostrei que os itens batiam em `engine.rs` e `journal.rs` (série, 0 ou 1 tarefa em paralelo) e ele seguiu a recomendação: sessão individual.
+- **Etapa 0 (investigação, testes primeiro, `bd8fff0`):** os itens vinham só de leitura. Os 4 testes de reprodução caíram no CI por asserção (run `48055227487`, passo Test): `CorruptJournal` com `apply_id` e `peers = 1`, `rolled_back` 4 em vez de 2 sem `apply_id`, `list_kept` com 2 itens em pastas iguais e o mesmo arquivo repetido em aninhadas. A caracterização (duas pastas distintas de um `apply` de 2 raízes) passou de primeira e fica fora dessa contagem. Sem PR de controle: os testes só usam API existente, então o 1º commit do #399 é a rodada vermelha.
+- **Correção (`18e5c50`, CI verde):** `Engine::recover` tira a pasta repetida antes de `recover_all` (mantém a ordem); `kept::list` deixa uma entrada por arquivo. Docstring de `Roots` atualizada com o que foi medido.
+- **Revisão adversarial e `security-auditor` (leitura, nada executado):** sem crítico. Achados aplicados em `6569340` (CI verde): a classe em aninhado (I-1: a menor ordem rebaixava `secret` para `vault`; **decisão do dono**, a raiz mais funda vence, fora do plano original), o teste aninhado que não fixava a classe (I-2, agora nos dois sentidos), o teste do `apply` de 2 raízes com uma pasta repetida (`IncompleteApply`, S-3), comentários velhos (S-1, S-2). S-4 (`list_kept_too_deep` aninhado) e o limite de symlink ficam no PENDING.
+- **Não verificado:** o ajuste de `6569340` entrou sem rodada vermelha própria e sem segunda leitura do revisor (o delta mexe em produção, `kept::list`; a auditoria leu `18e5c50`); nenhuma mutação (padrão do plano); `recover` aninhado com diário dos dois lados; macOS e Windows; o Warden (não li quem monta `Roots` no `recover`).
+- **Estado:** arca#399 aguardando merge, CI verde em `6569340` (este registro vem num commit só de docs depois dele).
+- **Em aberto, suas:** o merge; se o delta de `6569340` (`kept::list` pela raiz mais funda) volta ao revisor antes de mesclar; P-46 (c) e (d) e os demais itens seguem como estavam.
+
 ### 2026-12-07 — Sessão 175 (equipe, rodada 16: P-45 restante em 3 PRs, #389, #390 e #392)
 
 - **Equipe:** 3 workers em paralelo (kept-fundo, restore-raiz, pull-banda), escopos de arquivo disjuntos (`git merge-tree` entre os pares sem conflito textual), 1 revisão adversarial por PR mais 1 do delta do #392, 1 `security-auditor` no #390 e no #392. Plano aprovado com A ‖ B ‖ C e padrão sem mutação (decisão do dono). O `audit` do CI está **vermelho em todos os PRs** (RUSTSEC-2026-0649 e 0650, `serde_json` 1.0.154, correção `>=1.0.157`; o `Cargo.lock` não é tocado por nenhum PR): decisão do dono, fora desta rodada.
