@@ -66,8 +66,8 @@ const MAX_CARRIED_BYTES: u64 = 2 * MAX_FILE_BYTES;
 ///   mesma raiz duas vezes, medido no CI). Com pastas aninhadas, **não verificado**:
 ///   `recover_with` não foi lido contra um diário cujas entradas caem na subpasta de outra raiz.
 /// - `list_kept` com pastas aninhadas **ou iguais** lista cada `.arca-kept-*` uma vez (P-46 b),
-///   com a classe de menor ordem (vault, config, secret): com pastas aninhadas o arquivo da
-///   pasta de dentro leva a classe da de fora, se esta tiver ordem menor. `list_kept_too_deep`
+///   com a classe da pasta mais funda que o contém (`secret` dentro de `vault` continua
+///   `secret`); em pastas iguais, a de menor ordem (vault, config, secret). `list_kept_too_deep`
 ///   tira a repetição de pastas **iguais** (`sort` e `dedup` em `kept::list_too_deep`); com
 ///   pastas aninhadas, **não verificado** (a varredura da de fora desce na de dentro contando a
 ///   profundidade a partir da de fora).
@@ -1888,7 +1888,8 @@ impl<S: BlobStore> Engine<S> {
 
     /// Os originais que a recuperação de um `apply` interrompido não pôde devolver
     /// (`.arca-kept-<hex>`) nas pastas ligadas de `roots` (P-33 item 5), em ordem estável. Um
-    /// arquivo que a pessoa editou vem com `edited: true`.
+    /// arquivo que a pessoa editou vem com `edited: true`. Cada arquivo sai uma vez só, mesmo com
+    /// pastas iguais ou aninhadas, com a classe da pasta mais funda que o contém (ver `Roots`).
     pub async fn list_kept(&self, roots: &Roots) -> Result<Vec<KeptOriginal>, EngineError> {
         let enabled = enabled_roots(roots);
         run(move || kept::list(&enabled)).await
@@ -7106,7 +7107,7 @@ mod tests {
     }
 
     /// P-46 (a), diário sem `apply_id` (formato antigo): pastas iguais não recuperam a mesma
-    /// raiz duas vezes (a contagem e o `kept` seriam os de duas raízes).
+    /// raiz duas vezes (a contagem seria a de duas raízes; nenhum cenário aqui produz `kept`).
     #[tokio::test]
     async fn recover_with_equal_folders_recovers_an_old_format_journal_once() {
         let h = hist().await;
@@ -7176,23 +7177,50 @@ mod tests {
     }
 
     /// P-46 (b): com a pasta de uma classe dentro da de outra, o `.arca-kept-*` da pasta de
-    /// dentro aparece uma vez só (a varredura da de fora também o alcança).
+    /// dentro aparece uma vez só (a varredura da de fora também o alcança) e com a classe da
+    /// pasta de dentro, qualquer que seja a ordem das classes: `secret` dentro de `vault` não
+    /// vira `vault`, e `vault` dentro de `config` não vira `config`.
     #[tokio::test]
-    async fn list_kept_with_nested_folders_lists_each_file_once() {
+    async fn list_kept_with_nested_folders_lists_each_file_once_with_the_inner_class() {
+        let mut wrong = Vec::new();
+        for (outer, inner_class) in [(Class::Vault, Class::Secret), (Class::Config, Class::Vault)] {
+            let h = hist().await;
+            let inner = h.target.join("inner");
+            let file = kept_file(&inner);
+            let mut roots = Roots::default();
+            for (class, dir) in [(outer, h.target.clone()), (inner_class, inner)] {
+                match class {
+                    Class::Vault => roots.vault = Some(dir),
+                    Class::Config => roots.config = Some(dir),
+                    Class::Secret => roots.secret = Some(dir),
+                }
+            }
+            let listed = h.rig.engine("pc").list_kept(&roots).await.unwrap();
+            let got: Vec<(&PathBuf, Class)> = listed.iter().map(|k| (&k.file, k.class)).collect();
+            if got != vec![(&file, inner_class)] {
+                wrong.push(format!("{outer:?} fora, {inner_class:?} dentro: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// P-46 (a), o que o dedup muda para um diário de `apply` de 2 raízes quando só uma pasta
+    /// (repetida) está configurada: a outra raiz não está presente, então a recuperação recusa
+    /// com `IncompleteApply` sem tocar em nada (antes, a mesma pasta contava como as duas).
+    #[tokio::test]
+    async fn recover_with_equal_folders_refuses_a_two_root_apply_it_cannot_complete() {
         let h = hist().await;
-        let inner = h.target.join("inner");
-        let file = kept_file(&inner);
-        let roots = Roots {
-            vault: Some(h.target.clone()),
-            config: Some(inner),
-            ..Roots::default()
-        };
+        interrupt_apply_in(&h.target, Some(2));
+        assert!(crate::journal::Journal::exists(&h.target));
+        let before = tree(&h.target);
         let eng = h.rig.engine("pc");
 
-        let listed = eng.list_kept(&roots).await.unwrap();
-        assert!(listed.iter().any(|k| k.file == file));
-        let files: Vec<&PathBuf> = listed.iter().map(|k| &k.file).collect();
-        assert_eq!(files, vec![&file]);
+        assert_eq!(
+            eng.recover(&equal_folders(&h.target)).await,
+            Err(EngineError::IncompleteApply)
+        );
+        assert_eq!(tree(&h.target), before);
+        assert!(crate::journal::Journal::exists(&h.target));
     }
 
     /// P-33 item 2: um diário corrompido em qualquer raiz recusa a recuperação **antes** de tocar

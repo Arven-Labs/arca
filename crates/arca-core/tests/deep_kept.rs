@@ -699,8 +699,8 @@ async fn too_deep_does_not_follow_links_and_reports_a_chain_of_empty_folders_pas
 }
 
 /// Duas classes apontando para a mesma pasta (o `Roots` não as recusa em `list_kept`): a pasta de
-/// corte aparece uma vez, não uma por classe. O `recover` roda com uma raiz só (com as duas ele
-/// pode dar `CorruptJournal`, ver o doc de `Roots`).
+/// corte aparece uma vez, não uma por classe. O `recover` roda com uma raiz só (o caso de duas
+/// pastas iguais no `recover` é coberto em `engine.rs`, P-46 a).
 #[tokio::test]
 async fn the_same_root_twice_lists_each_cut_folder_once() {
     let tmp = Tmp::new();
