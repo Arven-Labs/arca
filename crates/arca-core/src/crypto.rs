@@ -614,6 +614,85 @@ mod tests {
         assert_eq!(body.len(), 2 + TAG_LEN);
     }
 
+    /// Vetores do objeto inteiro, calculados fora do código (Python só com a biblioteca padrão:
+    /// ChaCha20-Poly1305 do RFC 8439; HChaCha20 e XChaCha20-Poly1305 do
+    /// draft-irtf-cfrg-xchacha; HKDF-SHA256 por `hmac`/`hashlib`; o script foi validado antes
+    /// contra o vetor A.3.1 do draft, o mesmo do teste 8).
+    ///
+    /// Limites do que isto prova: só as primitivas (HKDF-SHA256, XChaCha20-Poly1305) vêm de
+    /// implementação independente. O layout do cabeçalho, o `info` do HKDF e a escolha do AAD
+    /// foram lidos do próprio código Rust, não de uma segunda fonte do formato (não
+    /// confrontados com o SPEC-TECNICA §5.1). O teste cobre `seal_with_nonce` e `open`, não
+    /// `getrandom` (o nonce de `seal`) nem `ObjectId::of`. O script gerador não está no repo.
+    ///
+    /// Entrada: `vault_key` = bytes
+    /// 0x00..0x1f, nonce e texto claro fixos. Bytes finais = cabeçalho de 36 bytes
+    /// (`Header::encode`: "ARCA", `format_version` u16 BE, `alg` u8, `kind` u8, `key_epoch` u32 BE,
+    /// nonce de 24 bytes) + texto cifrado + tag de 16 bytes, cifrados com a subchave do tipo
+    /// (HKDF, salt "arca", info `arca/v1/<tipo>/<época em decimal>`) e com o cabeçalho
+    /// inteiro como AAD (`seal_with_nonce`).
+    ///
+    /// Caracterização: passa na `main`. Quebra se mudar: a ordem ou o tamanho dos campos do
+    /// cabeçalho; a ordem ou o conteúdo do AAD (o cabeçalho inteiro, não só o nonce ou um
+    /// pedaço dele), que altera a tag; o salt ou o rótulo `arca/v1/...` do HKDF, ou o formato
+    /// da época nele (decimal), que altera a subchave, o texto cifrado e a tag; a escolha da
+    /// subchave por tipo (`key_for`); o algoritmo ou a tag (a tag de 16 bytes vem do crate de
+    /// cifra, não de `TAG_LEN`; mudar `TAG_LEN` também derruba o teste, pela asserção de
+    /// tamanho `HEADER_LEN + texto + TAG_LEN`). Mudar `FORMAT_VERSION` também quebra, pelo
+    /// cabeçalho (o rótulo HKDF `arca/v1` é literal e não segue `FORMAT_VERSION`).
+    ///
+    /// O caso 2 usa `Blob` e a época 0x01020304 (16909060 em decimal): separa o rótulo de
+    /// blob do de manifest e a época em decimal (no HKDF) da época em big-endian (no cabeçalho).
+    #[test]
+    fn sealed_object_matches_an_independent_implementation() {
+        // (tipo, época, byte inicial do nonce, texto claro, subchave esperada, objeto esperado)
+        let cases = [
+            (
+                ObjectKind::Manifest,
+                0,
+                0xA0,
+                &b"arca manifest vector"[..],
+                "40e1ca4f0ca1f84ed84ced88fa5814f72fb76baa41ecb17f3369fe7f12c28612",
+                "415243410001010200000000a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7\
+                 996555fa1f49aab3635167bce16c1682b4d31b8f4fb1f9f1028d8a459a471fcd07f57d19",
+            ),
+            (
+                ObjectKind::Blob,
+                0x0102_0304,
+                0xC0,
+                &b"arca blob vector: 0123456789 and a bit more than one block of text."[..],
+                "009707cc3c49a8696939db63de13794d4b7d11631f3aa45859f82642ee7eb04c",
+                "415243410001010101020304c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7\
+                 7f3e778951c681004d54f86eba1b241602c8ab7070af52f2c200f08a07aacb4025d17188\
+                 920f55d3d2e36cbf639b00d6cf0a6a390a990e1c6dfc5ef1e356e67a9a6269c6202f88e8\
+                 0a57cd9544f7e87e3b37f6",
+            ),
+        ];
+        for (kind, epoch, first_nonce_byte, plaintext, subkey, sealed) in cases {
+            let k = keys(epoch);
+            assert_eq!(
+                &k.key_for(kind)[..],
+                &hex(subkey)[..],
+                "subkey {kind:?} {epoch}"
+            );
+
+            let nonce: [u8; NONCE_LEN] = std::array::from_fn(|i| first_nonce_byte + i as u8);
+            let bytes = seal_with_nonce(&k, kind, nonce, plaintext).unwrap();
+            let expected = hex(sealed);
+            assert_eq!(bytes.len(), HEADER_LEN + plaintext.len() + TAG_LEN);
+            assert_eq!(
+                &bytes[..HEADER_LEN],
+                &expected[..HEADER_LEN],
+                "header {kind:?} {epoch}"
+            );
+            assert_eq!(bytes, expected, "object {kind:?} {epoch}");
+
+            // `open` lê os bytes calculados fora do código, não só o que o próprio `seal` fez
+            let back = open(&k, kind, &expected).unwrap();
+            assert_eq!(&back[..], plaintext, "open {kind:?} {epoch}");
+        }
+    }
+
     // ---------- chave nova obrigatória (ADR 0018, item 4; P-48) ----------
 
     fn other_vault_key() -> VaultKey {
