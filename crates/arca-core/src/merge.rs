@@ -228,19 +228,26 @@ pub fn merge_files(base: &[FileEntry], left: Side, right: Side) -> Result<Merged
     Ok(Merged { files, conflicts })
 }
 
-/// Caminho da cópia do perdedor: `<path>.conflito-<dispositivo>-<data>[-<n>].md`.
-///
-/// Se o último componente estoura `MAX_COMPONENT_BYTES` (P-26), o nome original é cortado numa
-/// fronteira de caractere e ganha `~<8 hex do sha256 do path completo>` antes do sufixo, que
-/// fica inteiro. O hash é do caminho original (não do conteúdo) para o nome ser o mesmo em
-/// qualquer dispositivo que funda o mesmo par (ADR 0014) e para dois nomes longos que só diferem
-/// no trecho cortado não colidirem. Quando cabe, o nome é o de sempre. A pasta não muda: um
-/// caminho inteiro acima de `MAX_PATH_BYTES` segue recusado por `validate_path`.
+/// Caminho da cópia do perdedor: `<path>.conflito-<dispositivo>-<data>[-<n>].md` (corte em
+/// `fit_copy_name`).
 fn copy_path(path: &str, device: &str, stamp: &str, n: Option<usize>) -> String {
     let tail = match n {
         None => format!(".conflito-{device}-{stamp}.md"),
         Some(n) => format!(".conflito-{device}-{stamp}-{n}.md"),
     };
+    fit_copy_name(path, &tail)
+}
+
+/// `<path><tail>`, com o nome cortado se o último componente não cabe em `MAX_COMPONENT_BYTES`
+/// (P-26; também a cópia `config`/`secret` do `save_conflict_losers`, P-46 11).
+///
+/// O nome original é cortado numa fronteira de caractere e ganha `~<8 hex do sha256 do path
+/// completo>` antes do sufixo, que fica inteiro. O hash é do caminho original (não do conteúdo)
+/// para o nome ser o mesmo em qualquer dispositivo que funda o mesmo par (ADR 0014) e para dois
+/// nomes longos que só diferem no trecho cortado não colidirem. Quando cabe, o nome é o de
+/// sempre. A pasta não muda: um caminho inteiro acima de `MAX_PATH_BYTES` segue recusado por
+/// `validate_path`.
+pub(crate) fn fit_copy_name(path: &str, tail: &str) -> String {
     let (dir, name) = path
         .rsplit_once('/')
         .map_or(("", path), |(d, f)| (&path[..=d.len()], f));
@@ -257,11 +264,6 @@ fn copy_path(path: &str, device: &str, stamp: &str, n: Option<usize>) -> String 
         cut -= 1;
     }
     format!("{dir}{}~{hash}{tail}", &name[..cut])
-}
-
-/// Esqueleto (P-46 11): ainda não corta nada.
-pub(crate) fn fit_copy_name(path: &str, tail: &str) -> String {
-    format!("{path}{tail}")
 }
 
 /// `AAAAMMDDTHHMMSSZ` em UTC a partir de milissegundos Unix (os ms são descartados; calendário
