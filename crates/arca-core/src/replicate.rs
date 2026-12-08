@@ -23,7 +23,11 @@ pub struct ReplicateReport {
     pub already: usize,
     /// Objetos da origem cujo hash não bate com o id: pulados, nunca gravados.
     pub corrupt: Vec<ObjectId>,
-    /// Blobs que a origem listou e não entregou: pulados. Retêm os manifests como `corrupt`.
+    /// Objetos que a origem listou e não entregou (`get` devolveu "ausente"): pulados. Um blob
+    /// assim retém os manifests, como `corrupt`. Um manifest assim **não** retém nada nem liga
+    /// `manifests_withheld` (ele sumiu entre o `list` e o `get`, ou a origem mente na lista): só
+    /// fica acusado aqui, e a rodada seguinte o pega se a origem passar a entregá-lo. Quem decide
+    /// marcar "replicado" olha também esta lista, não só `manifests_withheld`.
     pub missing: Vec<ObjectId>,
     /// Objetos que a origem listou e falharam no `get` (erro de E/S): pulados. Um blob assim
     /// retém os manifests; um manifest assim não.
@@ -37,6 +41,8 @@ pub struct ReplicateReport {
     /// gravados, e não retêm os demais manifests. O `replicate` cru não filtra e deixa isto vazio.
     pub forged: Vec<ObjectId>,
     /// `true` se algum manifest deixou de ser gravado por causa de blob ou de teto de bytes.
+    /// **Não** liga para o manifest que a origem listou e não entregou: esse só entra em
+    /// `missing`. Por isso a flag sozinha não diz "rodada completa"; confira também `missing`.
     /// Blob pulado (corrompido ou não entregue; sem a chave não dá para saber qual manifest o
     /// cita) ou blob que não coube no teto de bytes: **todos** os manifests ficam retidos.
     /// Manifest que não coube no teto de bytes: ficam retidos só os que faltavam (os da lista
@@ -273,10 +279,13 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
                     to.put(&id, &bytes).await?;
                     report.copied += 1;
                 }
-                // listado e não entregue: um blob assim pode ser citado por algum manifest
+                // listado e não entregue: um blob assim pode ser citado por algum manifest, e
+                // `blob_gap` o lê na volta dos manifests
                 Ok(Fetched::Absent) if kind == ObjectKind::Blob => report.missing.push(id),
-                // manifest que sumiu entre o `list` e o `get`: a próxima rodada pega
-                Ok(Fetched::Absent) => {}
+                // manifest que sumiu entre o `list` e o `get` (ou que a origem só listou): fica
+                // acusado em `missing`, sem reter os outros nem ligar `manifests_withheld`; a
+                // próxima rodada o pega se a origem passar a entregá-lo
+                Ok(Fetched::Absent) => report.missing.push(id),
                 // o hash não bate. Só o blob gasta o teto, e estourá-lo encerra a fase dos blobs:
                 // os blobs bons listados depois dele não são copiados (custo aceito; os manifests
                 // já ficavam retidos por ele, `blob_gap`). Um manifest corrompido nunca reteve a
