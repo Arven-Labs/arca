@@ -41,24 +41,27 @@ pub struct LoserCopy {
 
 impl std::fmt::Debug for LoserCopy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let secret = self.class == Class::Secret;
-        let path: &str = if secret {
-            crate::manifest::REDACTED
-        } else {
-            &self.path
-        };
-        let file: &dyn std::fmt::Debug = if secret {
+        // sem `..`: um campo novo na struct é erro de compilação aqui, não omissão calada
+        let LoserCopy {
+            class,
+            path,
+            device,
+            sha_prefix,
+            file,
+            edited,
+        } = self;
+        let file: &dyn std::fmt::Debug = if *class == Class::Secret {
             &crate::manifest::REDACTED
         } else {
-            &self.file
+            file
         };
         f.debug_struct("LoserCopy")
-            .field("class", &self.class)
-            .field("path", &path)
-            .field("device", &self.device)
-            .field("sha_prefix", &self.sha_prefix)
+            .field("class", class)
+            .field("path", &crate::manifest::shown_path(*class, path))
+            .field("device", device)
+            .field("sha_prefix", sha_prefix)
             .field("file", file)
-            .field("edited", &self.edited)
+            .field("edited", edited)
             .finish()
     }
 }

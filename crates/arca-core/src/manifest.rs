@@ -87,7 +87,22 @@ pub enum Class {
 /// O que o `Debug` mostra no lugar do nome de um arquivo da classe `secret` (P-46 3): o nome de
 /// um arquivo secreto (`oauth/token-github.json`) é sensível e não deve cair num log por um
 /// `{:?}` esquecido. `vault` e `config` mostram o caminho, para o `Debug` seguir útil.
+///
+/// **Só vale para estes tipos:** `FileEntry` (e o `Manifest`), `Conflict`, `LoserCopy`,
+/// `Candidate`, `Skipped` (e o `Scan`, o `Snapshot`). Seguem mostrando caminho de arquivo
+/// `secret` por `derive(Debug)`: `KeptOriginal.file`, `ClearReport`, `Recovered.kept` (todos
+/// `PathBuf` sem a classe ao lado) e, dentro do crate, `journal::Entry`. O hash do conteúdo
+/// (`sha256`) e o do bloco cifrado continuam visíveis.
 pub(crate) const REDACTED: &str = "<redacted>";
+
+/// O caminho como o `Debug` o mostra: `<redacted>` para a classe `secret`.
+pub(crate) fn shown_path(class: Class, path: &str) -> &str {
+    if class == Class::Secret {
+        REDACTED
+    } else {
+        path
+    }
+}
 
 /// Um arquivo do Vault no manifest. O `Debug` não mostra o caminho de entrada `secret`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,17 +125,20 @@ pub struct FileEntry {
 
 impl fmt::Debug for FileEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let path: &str = if self.class == Class::Secret {
-            REDACTED
-        } else {
-            &self.path
-        };
+        // sem `..`: um campo novo na struct é erro de compilação aqui, não omissão calada
+        let FileEntry {
+            path,
+            class,
+            blob,
+            size,
+            sha256,
+        } = self;
         f.debug_struct("FileEntry")
-            .field("path", &path)
-            .field("class", &self.class)
-            .field("blob", &self.blob)
-            .field("size", &self.size)
-            .field("sha256", &self.sha256)
+            .field("path", &shown_path(*class, path))
+            .field("class", class)
+            .field("blob", blob)
+            .field("size", size)
+            .field("sha256", sha256)
             .finish()
     }
 }

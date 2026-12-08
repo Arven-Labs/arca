@@ -79,8 +79,9 @@ pub enum ConflictKind {
     DeletedVsEdited,
 }
 
-/// Um conflito. O `Debug` não mostra o caminho de conflito `secret` (P-46 3); o perdedor já
-/// esconde o dele.
+/// Um conflito. O `Debug` não mostra o caminho de conflito `secret` (P-46 3). O do perdedor
+/// (`loser`) é escondido pelo `Debug` de `FileEntry`; com `loser: None` (remoção contra edição) o
+/// `path` deste conflito é o único que leva o nome do arquivo. `copy_path` só existe no `vault`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Conflict {
     pub class: Class,
@@ -98,18 +99,22 @@ pub struct Conflict {
 
 impl std::fmt::Debug for Conflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let path: &str = if self.class == Class::Secret {
-            crate::manifest::REDACTED
-        } else {
-            &self.path
-        };
+        // sem `..`: um campo novo na struct é erro de compilação aqui, não omissão calada
+        let Conflict {
+            class,
+            path,
+            kind,
+            loser,
+            loser_device,
+            copy_path,
+        } = self;
         f.debug_struct("Conflict")
-            .field("class", &self.class)
-            .field("path", &path)
-            .field("kind", &self.kind)
-            .field("loser", &self.loser)
-            .field("loser_device", &self.loser_device)
-            .field("copy_path", &self.copy_path)
+            .field("class", class)
+            .field("path", &crate::manifest::shown_path(*class, path))
+            .field("kind", kind)
+            .field("loser", loser)
+            .field("loser_device", loser_device)
+            .field("copy_path", copy_path)
             .finish()
     }
 }
