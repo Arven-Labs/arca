@@ -23,7 +23,15 @@ pub struct ReplicateReport {
     pub already: usize,
     /// Objetos da origem cujo hash não bate com o id: pulados, nunca gravados.
     pub corrupt: Vec<ObjectId>,
-    /// Blobs que a origem listou e não entregou: pulados. Retêm os manifests como `corrupt`.
+    /// Objetos que a origem listou e não entregou (`get` devolveu "ausente"): pulados. Um blob
+    /// assim retém os manifests, como `corrupt`. Um manifest assim **não** retém nada nem liga
+    /// `manifests_withheld` (ele sumiu entre o `list` e o `get`, ou a origem mente na lista): só
+    /// fica acusado aqui. Quem decide marcar "replicado" olha também esta lista, não só
+    /// `manifests_withheld`. Limites: (1) com blob pulado (`blob_gap`) os manifests vão para
+    /// `classify_foreign`, que ignora `Absent` sem acusar, então "acusado aqui" vale só sem blob
+    /// pulado (e nesse caso `manifests_withheld` já está ligado); (2) a rodada seguinte só pega
+    /// o manifest se a ausência foi transitória: uma origem que lista e nunca entrega o deixa
+    /// acusado em toda rodada.
     pub missing: Vec<ObjectId>,
     /// Objetos que a origem listou e falharam no `get` (erro de E/S): pulados. Um blob assim
     /// retém os manifests; um manifest assim não.
@@ -37,6 +45,8 @@ pub struct ReplicateReport {
     /// gravados, e não retêm os demais manifests. O `replicate` cru não filtra e deixa isto vazio.
     pub forged: Vec<ObjectId>,
     /// `true` se algum manifest deixou de ser gravado por causa de blob ou de teto de bytes.
+    /// **Não** liga para o manifest que a origem listou e não entregou: esse só entra em
+    /// `missing`. Por isso a flag sozinha não diz "rodada completa"; confira também `missing`.
     /// Blob pulado (corrompido ou não entregue; sem a chave não dá para saber qual manifest o
     /// cita) ou blob que não coube no teto de bytes: **todos** os manifests ficam retidos.
     /// Manifest que não coube no teto de bytes: ficam retidos só os que faltavam (os da lista
@@ -273,10 +283,14 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
                     to.put(&id, &bytes).await?;
                     report.copied += 1;
                 }
-                // listado e não entregue: um blob assim pode ser citado por algum manifest
+                // listado e não entregue: um blob assim pode ser citado por algum manifest, e
+                // `blob_gap` o lê na volta dos manifests
                 Ok(Fetched::Absent) if kind == ObjectKind::Blob => report.missing.push(id),
-                // manifest que sumiu entre o `list` e o `get`: a próxima rodada pega
-                Ok(Fetched::Absent) => {}
+                // manifest que sumiu entre o `list` e o `get` (ou que a origem só listou): fica
+                // acusado em `missing`, sem reter os outros nem ligar `manifests_withheld`; a
+                // próxima rodada só o pega se a ausência for transitória (origem que lista e
+                // nunca entrega o acusa em toda rodada)
+                Ok(Fetched::Absent) => report.missing.push(id),
                 // o hash não bate. Só o blob gasta o teto, e estourá-lo encerra a fase dos blobs:
                 // os blobs bons listados depois dele não são copiados (custo aceito; os manifests
                 // já ficavam retidos por ele, `blob_gap`). Um manifest corrompido nunca reteve a
@@ -1117,6 +1131,119 @@ mod tests {
         assert_eq!((report.copied, report.byte_limit_reached), (0, true));
         assert_eq!(to.has(&small.0).await, Ok(false));
         assert_eq!(to.has(&big.0).await, Ok(false));
+    }
+
+    /// Um manifest que a origem lista e não entrega, sem nenhum blob faltando: o blob listado é
+    /// copiado (o efeito existe) e o relatório ainda acusa o id do manifest em `missing`, para o
+    /// consumidor não marcar "replicado" só pela flag `manifests_withheld`.
+    #[tokio::test]
+    async fn a_listed_manifest_that_is_not_delivered_is_reported_missing_even_with_no_blob_gap() {
+        let tmp = TempDir::new();
+        let inner = disk(&tmp, "origem");
+        let blob = object(ObjectKind::Blob, b"bom");
+        inner.put(&blob.0, &blob.1).await.unwrap();
+        let ghost = ObjectId::of(ObjectKind::Manifest, b"manifest-fantasma");
+        let from = Ordered {
+            inner,
+            order: vec![blob.0, ghost],
+        };
+        let to = disk(&tmp, "destino");
+
+        let report = replicate(&from, &to).await.unwrap();
+        // premissas: o blob foi copiado, nada de blob ficou para trás e o fantasma não foi gravado
+        assert_eq!(report.copied, 1);
+        assert_eq!(to.has(&blob.0).await, Ok(true));
+        assert_eq!(to.has(&ghost).await, Ok(false));
+        assert!(report.corrupt.is_empty() && report.unreadable.is_empty());
+        assert!(report.malformed.is_empty() && report.forged.is_empty());
+        // o manifest ausente é acusado, e só ele (um blob não é o que falta)
+        assert_eq!(report.missing, vec![ghost]);
+        // decisão: o manifest ausente não liga `manifests_withheld` (a rodada seguinte o pega)
+        assert!(!report.manifests_withheld);
+    }
+
+    /// O manifest ausente não para o laço: o outro manifest listado é copiado, venha ele antes ou
+    /// depois do ausente, e só o ausente é acusado.
+    #[tokio::test]
+    async fn an_absent_manifest_among_two_listed_does_not_stop_the_other_from_being_copied() {
+        let tmp = TempDir::new();
+        let inner = disk(&tmp, "origem");
+        let present = object(ObjectKind::Manifest, b"presente");
+        inner.put(&present.0, &present.1).await.unwrap();
+        let ghost = ObjectId::of(ObjectKind::Manifest, b"manifest-fantasma");
+        let last = Ordered {
+            inner: inner.clone(),
+            order: vec![present.0, ghost],
+        };
+        let first = Ordered {
+            inner,
+            order: vec![ghost, present.0],
+        };
+
+        let to_last = disk(&tmp, "destino-ausente-por-ultimo");
+        let report = replicate(&last, &to_last).await.unwrap();
+        assert_eq!(report.copied, 1);
+        assert_eq!(to_last.has(&present.0).await, Ok(true));
+        assert_eq!(to_last.has(&ghost).await, Ok(false));
+        assert_eq!(report.missing, vec![ghost]);
+        assert!(!report.manifests_withheld);
+
+        let to_first = disk(&tmp, "destino-ausente-primeiro");
+        let report = replicate(&first, &to_first).await.unwrap();
+        assert_eq!(report.copied, 1);
+        assert_eq!(to_first.has(&present.0).await, Ok(true));
+        assert_eq!(to_first.has(&ghost).await, Ok(false));
+        assert_eq!(report.missing, vec![ghost]);
+        assert!(!report.manifests_withheld);
+    }
+
+    /// Caracterização: a origem não é confiável, então o id ausente repetido na lista é acusado
+    /// uma vez só (a deduplicação por `seen` vale também para o ramo `Absent`).
+    #[tokio::test]
+    async fn an_absent_manifest_repeated_in_the_list_is_reported_once() {
+        let tmp = TempDir::new();
+        let inner = disk(&tmp, "origem");
+        let present = object(ObjectKind::Manifest, b"presente");
+        inner.put(&present.0, &present.1).await.unwrap();
+        let ghost = ObjectId::of(ObjectKind::Manifest, b"manifest-fantasma");
+        let from = Ordered {
+            inner,
+            order: vec![ghost, present.0, ghost, ghost],
+        };
+        let to = disk(&tmp, "destino");
+
+        let report = replicate(&from, &to).await.unwrap();
+        // premissa: o outro manifest foi copiado, então a rodada de manifests rodou
+        assert_eq!(report.copied, 1);
+        assert_eq!(to.has(&present.0).await, Ok(true));
+        assert_eq!(report.missing, vec![ghost]);
+        assert!(!report.manifests_withheld);
+    }
+
+    /// Caracterização: com um blob listado e não entregue (`blob_gap`), os manifests não são
+    /// gravados e vão para `classify_foreign`, que ignora `Absent` sem acusar. Só o blob fica em
+    /// `missing`, e `manifests_withheld` já está ligado.
+    #[tokio::test]
+    async fn an_absent_manifest_next_to_an_absent_blob_is_not_reported_but_the_round_is_withheld() {
+        let tmp = TempDir::new();
+        let inner = disk(&tmp, "origem");
+        let present = object(ObjectKind::Manifest, b"presente");
+        inner.put(&present.0, &present.1).await.unwrap();
+        let blob_ghost = ObjectId::of(ObjectKind::Blob, b"blob-fantasma");
+        let manifest_ghost = ObjectId::of(ObjectKind::Manifest, b"manifest-fantasma");
+        let from = Ordered {
+            inner,
+            order: vec![blob_ghost, present.0, manifest_ghost],
+        };
+        let to = disk(&tmp, "destino");
+
+        let report = replicate(&from, &to).await.unwrap();
+        // premissa: o blob ausente reteve os manifests, inclusive o que a origem entrega
+        assert_eq!(report.copied, 0);
+        assert_eq!(to.has(&present.0).await, Ok(false));
+        assert!(report.manifests_withheld);
+        // o manifest ausente não é acusado nesta rodada: só o blob
+        assert_eq!(report.missing, vec![blob_ghost]);
     }
 
     #[tokio::test]

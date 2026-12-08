@@ -2,6 +2,16 @@
 
 Mais recente no topo.
 
+### 2026-12-08 — Sessão 178 (equipe, rodada 17: P-46 (1), (4) só o vetor e (5); arca#405, #407 e #408)
+
+- **Modo:** o dono escolheu equipe com 3 tarefas de arquivos disjuntos (T1 `replicate.rs` ‖ T2 `crypto.rs` ‖ T3 `apply.rs`), sem mutação e registro no último PR da fila. Cada premissa vinha só de leitura, então cada tarefa começou por reproduzir. Os números de linha do PENDING estavam defasados (relidos no código).
+- **T1, arca#405 (`ea441bd`, CI verde):** vermelho em `d4ac844` (run `48164129008`, passo Test, 775 passaram e 2 falharam por asserção: `a_listed_manifest_that_is_not_delivered_is_reported_missing_even_with_no_blob_gap` e `an_absent_manifest_among_two_listed_does_not_stop_the_other_from_being_copied`); controle #406 fechado. Correção `f177436`: manifest listado e ausente vai para `report.missing`. **Decisão assumida (D1-A), depois confirmada pelo dono:** o revisor leu o Warden e achou que `ensure_complete` e `pull_to_the_end` tratam `missing` como blob ausente; o dono escolheu manter, corrigir os docstrings de `Engine::pull` e `push` (ampliação de escopo só de comentário em `engine.rs`) e registrar a pendência do Warden no P-46 (1). Ajuste `8eb68ae` (2 testes de **caracterização**, verdes de primeira) e `ea441bd` (só comentário). **O delta do ajuste (só comentário e caracterização) não voltou ao revisor.**
+- **T2, arca#407 (`78ea33e`, CI verde):** só teste, **caracterização**, sem rodada vermelha. `security-auditor` (hex conferidos por execução: nenhum achado acima de baixo) e revisor adversarial (achou texto que afirmava mais que a prova); ajuste só de docstring, **o delta não voltou ao revisor**. O script gerador **não foi versionado**.
+- **T3, arca#408 (`e65eae5`, CI verde):** vermelho em `cce9c91` (run `48164367254`: só `commit_refuses_a_new_file_changed_after_the_stage`, os 6 casos do laço); controle #409 fechado. Correção `3de8ed6`. O `security-auditor` leu o `3de8ed6` (sem achado acima de baixo); o revisor adversarial pediu os testes de tipo e de lote, e eles revelaram que o desfazer não remove pasta posta no lugar do `.arca-new-N`. **Decisão minha, fora do plano, reversível:** não ampliar o escopo para `dirfd.rs` (§4); o caso "pasta" saiu do teste e virou limite no PENDING. **O delta do ajuste (só teste e comentário) não voltou ao auditor nem ao revisor.**
+- **Não verificado:** nenhuma mutação (padrão do plano); Warden lido só por leitura (`main` local e pelo revisor), nada executado; backends reais com manifest listado e não entregue; ramo `Unsupported` do `place`; nenhum PR foi mesclado até esta entrada.
+- **Estado:** #407, #408 e #405 aguardando merge, CI verde em `78ea33e`, `e65eae5` e `ea441bd` (o commit de registro neste #405 é só docs). Ordem sugerida: #407, #408, #405.
+- **Em aberto:** P-46 (1) (pendência do Warden), (4) (rótulo HKDF `v1`, decisão do dono), (8), (9), (10), resto do (3), (c) e (d).
+
 ### 2026-12-08 — Sessão 177 (individual: P-46 (6), marcador `committed` no disco durante o desfazer, arca#400)
 
 - **Abertura:** o #399 (Sessão 176) foi mesclado pelo dono; corrigi no PENDING a frase "aguardando merge". O dono escolheu a opção C (itens pequenos do P-46) e eu recomendei começar pelo (6). O item vinha só de leitura (nunca reproduzido), então a etapa 0 foi reproduzir.
