@@ -1564,6 +1564,17 @@ impl<S: BlobStore> Engine<S> {
     /// `applied_files_are_0600_and_created_folders_0700`) e, por leitura (sem teste), ACLs e
     /// xattrs do original não passam para o novo, e os outros hardlinks do original seguem com o
     /// conteúdo antigo. Arquivo fora do diff não é tocado e mantém tudo.
+    ///
+    /// **O `plan` roda antes da trava das raízes (P-46 8):** as raízes a travar saem do resultado
+    /// do `plan` (`distinct_roots`), então ele lê o disco sem trava. O que o `plan` marca para
+    /// executar é conferido de novo no `commit` (`Update` e `Remove` contra `from_sha`, `Create`
+    /// sem sobrescrever), então uma troca no meio-tempo vira `LocalChanges`. O que ele marca como
+    /// já no estado de destino (`unchanged`) **não é relido**: se outro processo sobre as mesmas
+    /// raízes, **sem o mesmo arquivo de estado** (com `with_state` os `apply` se serializam), desfaz
+    /// o seu `apply` depois do nosso `plan`, o item segue contado como `unchanged` e o arquivo
+    /// fica no estado antigo. O `plan` também pode pegar esse outro `apply` no meio e devolver
+    /// `LocalChanges` à toa (repetir resolve). Limite lido no código, não reproduzido: não há
+    /// gancho entre o `plan` e a trava.
     pub async fn apply(
         &self,
         from: Option<&ObjectId>,
