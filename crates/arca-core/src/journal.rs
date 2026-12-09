@@ -621,7 +621,7 @@ fn keep(slot: &Slot, name: &str, kept: &mut Vec<PathBuf>) {
         match folder.link(name, &target) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if folder.sha256(&target).ok()? != sha || folder.sha256(name).ok()? != sha {
+                if folder.sha256(&target).ok()? == sha || folder.sha256(name).ok()? != sha {
                     return None;
                 }
             }
