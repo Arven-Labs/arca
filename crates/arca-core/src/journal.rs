@@ -599,12 +599,17 @@ fn remove_if_ours(
 /// colisão de 64 bits) nada é apagado e o original fica como `.arca-old-<n>`. **Limites:** a
 /// conferência e o `unlink` não são atômicos e, neste ramo, nada prende o original (no `link`
 /// que dá certo o inode fica preso por um 2º nome). Quem, do mesmo usuário, (a) trocar o
-/// conteúdo do original depois da reconferência, ou (b) editar ou substituir o `.arca-kept-*`
-/// depois de o hash dele ser lido, faz o `unlink` apagar a única cópia do conteúdo antigo. A
-/// reconferência do original logo antes do `unlink` só estreita (a); (b) não tem fechamento sem
-/// mover e conferir (como `remove_if_ours`). **O ramo "destino com outro conteúdo" não é
-/// resolvido:** o original continua como `.arca-old-<n>` sem diário e o `apply` seguinte dá
-/// `Io(AlreadyExists)` até a pessoa o mover ou apagar.
+/// conteúdo do original depois da reconferência, perde o conteúdo **novo** do original (o antigo
+/// segue no destino); quem (b) editar ou substituir o `.arca-kept-*` depois de o hash dele ser
+/// lido faz o `unlink` apagar a única cópia do conteúdo **antigo**. A reconferência do original
+/// logo antes do `unlink` só estreita (a), e **nenhum teste a prova** (só uma costura entre as
+/// duas leituras a derrubaria); (b) não tem fechamento sem mover e conferir (como
+/// `remove_if_ours`). Também **sem prova por mutação:** o braço `Err(_) => return None` do
+/// `link` (um erro que não é `AlreadyExists` não pode chegar ao `unlink`). **O ramo "destino
+/// com outro conteúdo" não é resolvido:** o original continua como `.arca-old-<n>` sem diário e
+/// um `apply` com um item de mesmo `n` naquela pasta dá `Io(AlreadyExists)` até a pessoa mover
+/// ou apagar o arquivo. **`kept` pode repetir o caminho do destino** (dois originais de mesmo
+/// conteúdo): a contagem de originais guardados não é a de `kept`.
 fn keep(slot: &Slot, name: &str, kept: &mut Vec<PathBuf>) {
     let folder = slot.folder;
     let renamed = (|| {
