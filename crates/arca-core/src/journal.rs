@@ -624,6 +624,8 @@ fn keep(slot: &Slot, name: &str, kept: &mut Vec<PathBuf>) {
                 if folder.sha256(&target).ok()? != sha || folder.sha256(name).ok()? != sha {
                     return None;
                 }
+                folder.unlink(&target).ok()?;
+                return Some(slot.dir.join(&target));
             }
             Err(_) => return None,
         }
