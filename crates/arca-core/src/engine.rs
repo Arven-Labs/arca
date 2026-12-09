@@ -1556,6 +1556,14 @@ impl<S: BlobStore> Engine<S> {
     /// (`arca_replace_key`), então o `from` seguinte é `Some(esse manifest)` e um arquivo
     /// existente vira `Update`, não `Create`. O erro não protege as remoções (quem passa `None` as perde do mesmo jeito): só obriga o
     /// chamador a escolher `None` de propósito.
+    ///
+    /// **Metadados que não sobrevivem (P-46 9):** todo arquivo criado ou atualizado é um arquivo
+    /// novo (`write_atomic`, `0600`, depois posto no lugar), e o manifest só guarda caminho,
+    /// classe, tamanho e `sha256` (`FileEntry` não tem campo de modo). Então um `Update` troca o
+    /// modo do original por `0600` (o bit de execução some; o modo fixado por teste em
+    /// `applied_files_are_0600_and_created_folders_0700`) e, por leitura (sem teste), ACLs e
+    /// xattrs do original não passam para o novo, e os outros hardlinks do original seguem com o
+    /// conteúdo antigo. Arquivo fora do diff não é tocado e mantém tudo.
     pub async fn apply(
         &self,
         from: Option<&ObjectId>,
@@ -1951,6 +1959,11 @@ impl<S: BlobStore> Engine<S> {
     }
 
     /// Restaura o manifest `id` nas pastas de `roots`, que têm de não existir ou estar vazias.
+    ///
+    /// **Metadados (P-46 9):** cada arquivo sai `0600` (fixado por teste em
+    /// `restored_files_are_0600_and_created_folders_0700`), sem bit de execução, ACLs, xattrs
+    /// nem hardlinks: o manifest não guarda nada disso (`FileEntry` só tem caminho, classe,
+    /// tamanho e `sha256`), então a restauração não tem o que devolver.
     pub async fn restore(&self, id: &ObjectId, roots: &Roots) -> Result<Restored, EngineError> {
         roots.check_disjoint()?;
         let manifest = self.read_manifest(id).await?;
