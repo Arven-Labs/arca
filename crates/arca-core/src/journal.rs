@@ -596,9 +596,15 @@ fn remove_if_ours(
 /// **Destino já existente (P-44 5):** se `.arca-kept-<16 hex>` já existe com o **mesmo** `sha256`
 /// inteiro (os 16 hex do nome são só 64 dos 256 bits), o original de lado é uma cópia idêntica e
 /// é apagado: o conteúdo continua no destino. Com outro conteúdo (a pessoa editou o destino, ou
-/// colisão de 64 bits) nada é apagado e o original fica como `.arca-old-<n>`. **Limite:** a
-/// conferência e o `unlink` não são atômicos; quem trocar o conteúdo do original entre os dois
-/// o perde (mesmo usuário, fora do alcance do diário).
+/// colisão de 64 bits) nada é apagado e o original fica como `.arca-old-<n>`. **Limites:** a
+/// conferência e o `unlink` não são atômicos e, neste ramo, nada prende o original (no `link`
+/// que dá certo o inode fica preso por um 2º nome). Quem, do mesmo usuário, (a) trocar o
+/// conteúdo do original depois da reconferência, ou (b) editar ou substituir o `.arca-kept-*`
+/// depois de o hash dele ser lido, faz o `unlink` apagar a única cópia do conteúdo antigo. A
+/// reconferência do original logo antes do `unlink` só estreita (a); (b) não tem fechamento sem
+/// mover e conferir (como `remove_if_ours`). **O ramo "destino com outro conteúdo" não é
+/// resolvido:** o original continua como `.arca-old-<n>` sem diário e o `apply` seguinte dá
+/// `Io(AlreadyExists)` até a pessoa o mover ou apagar.
 fn keep(slot: &Slot, name: &str, kept: &mut Vec<PathBuf>) {
     let folder = slot.folder;
     let renamed = (|| {
@@ -610,7 +616,7 @@ fn keep(slot: &Slot, name: &str, kept: &mut Vec<PathBuf>) {
         match folder.link(name, &target) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if folder.sha256(&target).ok()? != sha {
+                if folder.sha256(&target).ok()? != sha || folder.sha256(name).ok()? != sha {
                     return None;
                 }
             }
@@ -1296,6 +1302,60 @@ mod tests {
         assert_eq!(fs::read(&old).unwrap(), b"adulterado");
         assert_eq!(fs::read(&target).unwrap(), b"editado pela pessoa");
         assert_eq!(kept, vec![old]);
+    }
+
+    /// P-44 (5), auditor: um destino que não é arquivo regular (aqui, um link para um arquivo de
+    /// mesmo conteúdo) não conta como cópia: `sha256` o recusa e o original não é apagado.
+    #[cfg(unix)]
+    #[test]
+    fn keeping_next_to_a_link_with_the_same_content_does_not_delete_the_original() {
+        let dir = TempDir::new();
+        let folder = Folder::open_beneath(dir.path(), Path::new("")).unwrap();
+        let slot = Slot {
+            folder: &folder,
+            dir: dir.path(),
+        };
+        let (old, target) = (
+            dir.path().join(".arca-old-0"),
+            kept_at(dir.path(), b"adulterado"),
+        );
+        let real = dir.path().join("fora");
+        fs::write(&real, b"adulterado").unwrap();
+        std::os::unix::fs::symlink(&real, &target).unwrap();
+        fs::write(&old, b"adulterado").unwrap();
+        let mut kept = Vec::new();
+
+        keep(&slot, ".arca-old-0", &mut kept);
+
+        assert_eq!(fs::read(&old).unwrap(), b"adulterado");
+        assert!(fs::symlink_metadata(&target).unwrap().is_symlink());
+        assert_eq!(kept, vec![old]);
+    }
+
+    /// P-44 (5), auditor: se o destino é um 2º nome do mesmo inode do original, apagar o nome de
+    /// lado não perde nada: o conteúdo segue em `.arca-kept-*`.
+    #[cfg(unix)]
+    #[test]
+    fn keeping_next_to_a_hard_link_of_itself_keeps_the_content() {
+        let dir = TempDir::new();
+        let folder = Folder::open_beneath(dir.path(), Path::new("")).unwrap();
+        let slot = Slot {
+            folder: &folder,
+            dir: dir.path(),
+        };
+        let (old, target) = (
+            dir.path().join(".arca-old-0"),
+            kept_at(dir.path(), b"adulterado"),
+        );
+        fs::write(&old, b"adulterado").unwrap();
+        fs::hard_link(&old, &target).unwrap();
+        let mut kept = Vec::new();
+
+        keep(&slot, ".arca-old-0", &mut kept);
+
+        assert!(!old.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"adulterado");
+        assert_eq!(kept, vec![target]);
     }
 
     /// Achado 3: a conferência do hash e a remoção não são atômicas; por isso se move primeiro e
