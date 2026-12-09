@@ -592,6 +592,24 @@ fn remove_if_ours(
 /// Registra em `kept` um arquivo que a recuperação não tocou. Se for um arquivo regular, ele é
 /// renomeado para `.arca-kept-<16 hex do sha256>` (nome reservado, único pelo conteúdo): o nome
 /// `.arca-old-<n>` colidiria com o próximo `apply`. Sem sucesso, fica onde está.
+///
+/// **Destino já existente (P-44 5):** se `.arca-kept-<16 hex>` já existe com o **mesmo** `sha256`
+/// inteiro (os 16 hex do nome são só 64 dos 256 bits), o original de lado é uma cópia idêntica e
+/// é apagado: o conteúdo continua no destino. Com outro conteúdo (a pessoa editou o destino, ou
+/// colisão de 64 bits) nada é apagado e o original fica como `.arca-old-<n>`. **Limites:** a
+/// conferência e o `unlink` não são atômicos e, neste ramo, nada prende o original (no `link`
+/// que dá certo o inode fica preso por um 2º nome). Quem, do mesmo usuário, (a) trocar o
+/// conteúdo do original depois da reconferência, perde o conteúdo **novo** do original (o antigo
+/// segue no destino); quem (b) editar ou substituir o `.arca-kept-*` depois de o hash dele ser
+/// lido faz o `unlink` apagar a única cópia do conteúdo **antigo**. A reconferência do original
+/// logo antes do `unlink` só estreita (a), e **nenhum teste a prova** (só uma costura entre as
+/// duas leituras a derrubaria); (b) não tem fechamento sem mover e conferir (como
+/// `remove_if_ours`). Também **sem prova por mutação:** o braço `Err(_) => return None` do
+/// `link` (um erro que não é `AlreadyExists` não pode chegar ao `unlink`). **O ramo "destino
+/// com outro conteúdo" não é resolvido:** o original continua como `.arca-old-<n>` sem diário e
+/// um `apply` com um item de mesmo `n` naquela pasta dá `Io(AlreadyExists)` até a pessoa mover
+/// ou apagar o arquivo. **`kept` pode repetir o caminho do destino** (dois originais de mesmo
+/// conteúdo): a contagem de originais guardados não é a de `kept`.
 fn keep(slot: &Slot, name: &str, kept: &mut Vec<PathBuf>) {
     let folder = slot.folder;
     let renamed = (|| {
@@ -600,7 +618,15 @@ fn keep(slot: &Slot, name: &str, kept: &mut Vec<PathBuf>) {
         }
         let sha = folder.sha256(name).ok()?;
         let target = format!(".arca-kept-{}", &sha.to_string()[..16]);
-        folder.link(name, &target).ok()?;
+        match folder.link(name, &target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if folder.sha256(&target).ok()? != sha || folder.sha256(name).ok()? != sha {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
         folder.unlink(name).ok()?;
         Some(slot.dir.join(target))
     })();
@@ -1225,6 +1251,116 @@ mod tests {
         stage(&mut log, &planned[0], b"A2").unwrap();
         commit(&mut log, &planned).unwrap();
         assert_eq!(fs::read(c.root.join("a.md")).unwrap(), b"A2");
+    }
+
+    /// P-44 (5): um original de lado com o MESMO conteúdo de um que já está em `.arca-kept-*`
+    /// não pode ficar como `.arca-old-<n>` (o `link` para o nome reservado dá `AlreadyExists`):
+    /// sem diário, ele bloquearia todo `apply` seguinte com `Io(AlreadyExists)`.
+    #[test]
+    fn keeping_what_is_already_kept_leaves_no_old_name_behind() {
+        let dir = TempDir::new();
+        let folder = Folder::open_beneath(dir.path(), Path::new("")).unwrap();
+        let slot = Slot {
+            folder: &folder,
+            dir: dir.path(),
+        };
+        let (old, target) = (
+            dir.path().join(".arca-old-0"),
+            kept_at(dir.path(), b"adulterado"),
+        );
+        let mut kept = Vec::new();
+
+        // premissa: o 1º é movido para o nome reservado, e o `.arca-old-0` some
+        fs::write(&old, b"adulterado").unwrap();
+        keep(&slot, ".arca-old-0", &mut kept);
+        assert_eq!(kept, vec![target.clone()]);
+        assert!(!old.exists() && target.exists());
+
+        // o 2º, com o mesmo conteúdo (outro `apply` interrompido do mesmo arquivo)
+        fs::write(&old, b"adulterado").unwrap();
+        keep(&slot, ".arca-old-0", &mut kept);
+        assert!(!old.exists(), "o .arca-old-0 ficou e bloquearia o apply");
+        assert_eq!(kept.last(), Some(&target));
+        assert_eq!(fs::read(&target).unwrap(), b"adulterado");
+    }
+
+    /// P-44 (5): se o `.arca-kept-*` do mesmo nome tem OUTRO conteúdo (a pessoa o editou), o
+    /// original de lado não pode ser apagado: nenhum dos dois conteúdos se perde.
+    #[test]
+    fn keeping_next_to_an_edited_kept_file_loses_neither_content() {
+        let dir = TempDir::new();
+        let folder = Folder::open_beneath(dir.path(), Path::new("")).unwrap();
+        let slot = Slot {
+            folder: &folder,
+            dir: dir.path(),
+        };
+        let (old, target) = (
+            dir.path().join(".arca-old-0"),
+            kept_at(dir.path(), b"adulterado"),
+        );
+        fs::write(&target, b"editado pela pessoa").unwrap();
+        fs::write(&old, b"adulterado").unwrap();
+        let mut kept = Vec::new();
+
+        keep(&slot, ".arca-old-0", &mut kept);
+
+        assert_eq!(fs::read(&old).unwrap(), b"adulterado");
+        assert_eq!(fs::read(&target).unwrap(), b"editado pela pessoa");
+        assert_eq!(kept, vec![old]);
+    }
+
+    /// P-44 (5), auditor: um destino que não é arquivo regular (aqui, um link para um arquivo de
+    /// mesmo conteúdo) não conta como cópia: `sha256` o recusa e o original não é apagado.
+    #[cfg(unix)]
+    #[test]
+    fn keeping_next_to_a_link_with_the_same_content_does_not_delete_the_original() {
+        let dir = TempDir::new();
+        let folder = Folder::open_beneath(dir.path(), Path::new("")).unwrap();
+        let slot = Slot {
+            folder: &folder,
+            dir: dir.path(),
+        };
+        let (old, target) = (
+            dir.path().join(".arca-old-0"),
+            kept_at(dir.path(), b"adulterado"),
+        );
+        let real = dir.path().join("fora");
+        fs::write(&real, b"adulterado").unwrap();
+        std::os::unix::fs::symlink(&real, &target).unwrap();
+        fs::write(&old, b"adulterado").unwrap();
+        let mut kept = Vec::new();
+
+        keep(&slot, ".arca-old-0", &mut kept);
+
+        assert_eq!(fs::read(&old).unwrap(), b"adulterado");
+        assert!(fs::symlink_metadata(&target).unwrap().is_symlink());
+        assert_eq!(kept, vec![old]);
+    }
+
+    /// P-44 (5), auditor: se o destino é um 2º nome do mesmo inode do original, apagar o nome de
+    /// lado não perde nada: o conteúdo segue em `.arca-kept-*`.
+    #[cfg(unix)]
+    #[test]
+    fn keeping_next_to_a_hard_link_of_itself_keeps_the_content() {
+        let dir = TempDir::new();
+        let folder = Folder::open_beneath(dir.path(), Path::new("")).unwrap();
+        let slot = Slot {
+            folder: &folder,
+            dir: dir.path(),
+        };
+        let (old, target) = (
+            dir.path().join(".arca-old-0"),
+            kept_at(dir.path(), b"adulterado"),
+        );
+        fs::write(&old, b"adulterado").unwrap();
+        fs::hard_link(&old, &target).unwrap();
+        let mut kept = Vec::new();
+
+        keep(&slot, ".arca-old-0", &mut kept);
+
+        assert!(!old.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"adulterado");
+        assert_eq!(kept, vec![target]);
     }
 
     /// Achado 3: a conferência do hash e a remoção não são atômicas; por isso se move primeiro e
