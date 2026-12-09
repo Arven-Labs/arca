@@ -2,6 +2,12 @@
 
 Mais recente no topo.
 
+### 2026-12-09 — Sessão 179 (individual: registro defasado depois da rodada 17)
+
+- **Abertura:** a Sessão 178 dizia "#407, #408 e #405 aguardando merge". Conferido por `gh pr view`: os três estão `MERGED` (2026-12-08, 21:50 UTC). Também estão na `main`, sem entrada em nenhuma sessão: #411 (`serde` 1.0.229 -> 1.0.230; o 1.0.229 foi retirado do crates.io e o `audit` exige sem yanked) e #410 (registro do P-46 (1): a pendência do Warden está feita, warden#472 e #487).
+- **Feito:** `PENDING.md`, P-46 (1), (4) e (5): "aguardando merge" trocado por "mesclado em 2026-12-08". Só texto.
+- **Em aberto:** o mesmo da Sessão 178: P-46 (4) rótulo HKDF `v1` (decisão do dono), (8), (9), (10), resto do (3), (c) e (d); P-45; P-44.
+
 ### 2026-12-08 — Sessão 178 (equipe, rodada 17: P-46 (1), (4) só o vetor e (5); arca#405, #407 e #408)
 
 - **Modo:** o dono escolheu equipe com 3 tarefas de arquivos disjuntos (T1 `replicate.rs` ‖ T2 `crypto.rs` ‖ T3 `apply.rs`), sem mutação e registro no último PR da fila. Cada premissa vinha só de leitura, então cada tarefa começou por reproduzir. Os números de linha do PENDING estavam defasados (relidos no código).
