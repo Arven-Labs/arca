@@ -14,6 +14,8 @@ O ADR 0008 fixou a cifra (XChaCha20-Poly1305), o HKDF-SHA256 e o formato version
 
 **Atualização (2026-11-01, Fase 1, PR 3):** rótulos fechados em `salt = "arca"` e `info = "arca/v1/<tipo>/<época>"`; implementado e testado contra HKDF independente, contra o vetor A.3.1 do `draft-irtf-cfrg-xchacha` e contra os pares `(salt, info)` do `warden-sync`, do `warden-core` e do TruthID (pendência do ADR 0012 fechada). Detalhes na `SPEC-TECNICA.md` §5.2.
 
+**Atualização (2026-12-09, P-46 4, decisão do dono: opção A):** o `v1` do `info` é o rótulo de **domínio da derivação**, literal em `derive_key` (`crypto.rs`), e **não segue `FORMAT_VERSION`** (o cabeçalho, que é o AAD, leva a versão do layout). Mudar o layout sem mudar a derivação é permitido e deixa as chaves como estão; trocar o rótulo muda as chaves de todo cofre existente e só se faz como migração decidida à parte (§4), nunca como efeito de subir `FORMAT_VERSION`. **Descartado:** formatar o rótulo com `FORMAT_VERSION` (qualquer subida de versão trocaria as chaves sem aviso) e trocar o rótulo agora (quebra os cofres existentes, sem ganho visto). O salt e o rótulo estão presos pelos bytes da subchave no teste `sealed_object_matches_an_independent_implementation` (arca#407); **não há teste das strings `(salt, info)` em si**, de propósito: o vetor já cai se qualquer uma mudar. **Não verificado:** se há cofre real em uso (o estado do Warden não foi lido), o que só pesaria na opção de trocar o rótulo.
+
 ## Alternativas descartadas
 - **Id pelo hash do texto claro**: dá deduplicação, mas deixa o provedor confirmar se um arquivo conhecido está no Vault.
 - **Id por HMAC do texto claro**: dedup sem esse vazamento, mas o provedor não verifica integridade sem a chave e a rotação muda todos os ids.
