@@ -1227,6 +1227,62 @@ mod tests {
         assert_eq!(fs::read(c.root.join("a.md")).unwrap(), b"A2");
     }
 
+    /// P-44 (5): um original de lado com o MESMO conteúdo de um que já está em `.arca-kept-*`
+    /// não pode ficar como `.arca-old-<n>` (o `link` para o nome reservado dá `AlreadyExists`):
+    /// sem diário, ele bloquearia todo `apply` seguinte com `Io(AlreadyExists)`.
+    #[test]
+    fn keeping_what_is_already_kept_leaves_no_old_name_behind() {
+        let dir = TempDir::new();
+        let folder = Folder::open_beneath(dir.path(), Path::new("")).unwrap();
+        let slot = Slot {
+            folder: &folder,
+            dir: dir.path(),
+        };
+        let (old, target) = (
+            dir.path().join(".arca-old-0"),
+            kept_at(dir.path(), b"adulterado"),
+        );
+        let mut kept = Vec::new();
+
+        // premissa: o 1º é movido para o nome reservado, e o `.arca-old-0` some
+        fs::write(&old, b"adulterado").unwrap();
+        keep(&slot, ".arca-old-0", &mut kept);
+        assert_eq!(kept, vec![target.clone()]);
+        assert!(!old.exists() && target.exists());
+
+        // o 2º, com o mesmo conteúdo (outro `apply` interrompido do mesmo arquivo)
+        fs::write(&old, b"adulterado").unwrap();
+        keep(&slot, ".arca-old-0", &mut kept);
+        assert!(!old.exists(), "o .arca-old-0 ficou e bloquearia o apply");
+        assert_eq!(kept.last(), Some(&target));
+        assert_eq!(fs::read(&target).unwrap(), b"adulterado");
+    }
+
+    /// P-44 (5): se o `.arca-kept-*` do mesmo nome tem OUTRO conteúdo (a pessoa o editou), o
+    /// original de lado não pode ser apagado: nenhum dos dois conteúdos se perde.
+    #[test]
+    fn keeping_next_to_an_edited_kept_file_loses_neither_content() {
+        let dir = TempDir::new();
+        let folder = Folder::open_beneath(dir.path(), Path::new("")).unwrap();
+        let slot = Slot {
+            folder: &folder,
+            dir: dir.path(),
+        };
+        let (old, target) = (
+            dir.path().join(".arca-old-0"),
+            kept_at(dir.path(), b"adulterado"),
+        );
+        fs::write(&target, b"editado pela pessoa").unwrap();
+        fs::write(&old, b"adulterado").unwrap();
+        let mut kept = Vec::new();
+
+        keep(&slot, ".arca-old-0", &mut kept);
+
+        assert_eq!(fs::read(&old).unwrap(), b"adulterado");
+        assert_eq!(fs::read(&target).unwrap(), b"editado pela pessoa");
+        assert_eq!(kept, vec![old]);
+    }
+
     /// Achado 3: a conferência do hash e a remoção não são atômicas; por isso se move primeiro e
     /// se confere o que foi movido. O que não for o esperado volta, sem sobrescrever.
     #[test]
