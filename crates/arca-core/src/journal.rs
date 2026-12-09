@@ -201,7 +201,10 @@ impl Journal {
         };
         // P-33 item 1: o diário não é autenticado; só vale se for deste usuário e privado (a arca
         // sempre grava `0600`). Quem escreve na pasta sem ser o dono só cria arquivo de outro
-        // dono, e esse é recusado aqui, antes de o conteúdo valer qualquer coisa
+        // dono, e esse é recusado aqui, antes de o conteúdo valer qualquer coisa. **Só Unix (P-46
+        // 10):** fora dele `read_limited` devolve `private: true` fixo (não há como conferir dono
+        // nem modo), então esta recusa nunca dispara e um diário forjado vale; o ramo não-Unix
+        // de `dirfd.rs` também não é compilado pelo CI (só `ubuntu-24.04`)
         if !read.private {
             return Err(EngineError::CorruptJournal);
         }
