@@ -592,6 +592,13 @@ fn remove_if_ours(
 /// Registra em `kept` um arquivo que a recuperação não tocou. Se for um arquivo regular, ele é
 /// renomeado para `.arca-kept-<16 hex do sha256>` (nome reservado, único pelo conteúdo): o nome
 /// `.arca-old-<n>` colidiria com o próximo `apply`. Sem sucesso, fica onde está.
+///
+/// **Destino já existente (P-44 5):** se `.arca-kept-<16 hex>` já existe com o **mesmo** `sha256`
+/// inteiro (os 16 hex do nome são só 64 dos 256 bits), o original de lado é uma cópia idêntica e
+/// é apagado: o conteúdo continua no destino. Com outro conteúdo (a pessoa editou o destino, ou
+/// colisão de 64 bits) nada é apagado e o original fica como `.arca-old-<n>`. **Limite:** a
+/// conferência e o `unlink` não são atômicos; quem trocar o conteúdo do original entre os dois
+/// o perde (mesmo usuário, fora do alcance do diário).
 fn keep(slot: &Slot, name: &str, kept: &mut Vec<PathBuf>) {
     let folder = slot.folder;
     let renamed = (|| {
@@ -600,7 +607,15 @@ fn keep(slot: &Slot, name: &str, kept: &mut Vec<PathBuf>) {
         }
         let sha = folder.sha256(name).ok()?;
         let target = format!(".arca-kept-{}", &sha.to_string()[..16]);
-        folder.link(name, &target).ok()?;
+        match folder.link(name, &target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if folder.sha256(&target).ok()? != sha {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
         folder.unlink(name).ok()?;
         Some(slot.dir.join(target))
     })();
