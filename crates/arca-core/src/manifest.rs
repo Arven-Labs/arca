@@ -185,11 +185,7 @@ fn check_path(path: &str, reject_format_chars: bool) -> Result<(), Error> {
     if path.len() > MAX_PATH_BYTES {
         return Err(Error::InvalidPath("too long"));
     }
-    // Controles (inclui NUL, quebra de linha, DEL e C1), `\` e os caracteres que o Windows proíbe.
-    if path
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'))
-    {
+    if path.chars().any(is_forbidden_char) {
         return Err(Error::InvalidPath("forbidden character"));
     }
     if reject_format_chars && path.chars().any(is_spoofing_format_char) {
@@ -205,24 +201,77 @@ fn check_path(path: &str, reject_format_chars: bool) -> Result<(), Error> {
     Ok(())
 }
 
-/// ESQUELETO (P-45 3): `check` ainda não valida nada; a implementação vem depois da rodada
-/// vermelha dos testes.
+/// Controles (inclui NUL, quebra de linha, DEL e C1), `\` e os caracteres que o Windows proíbe.
+/// Uma regra só, para `check_path` e `PathPrefix` não divergirem.
+fn is_forbidden_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+}
+
+/// O que `validate_path` já sabe de uma PASTA (P-45 3): o scan valida cada componente de pasta uma
+/// vez, ao descer, e por arquivo só o nome, em vez de varrer o caminho inteiro (~3 KB em árvore
+/// funda) para cada arquivo. O resultado e o MOTIVO de `check` são os de `validate_path` sobre o
+/// caminho inteiro, e por isso o estado guarda a falha de cada FASE, não um `bool`: `check_path`
+/// devolve o motivo da primeira fase que falha (proibido, formatação, NFC, componentes), olhando o
+/// caminho todo, então uma pasta NFD com um arquivo `a:b` dá "forbidden character".
+///
+/// Separar em `/` não muda o NFC: `/` é starter (ccc 0) e não compõe com vizinho, então nenhum
+/// grupo de composição cruza a fronteira (o teste de equivalência prova, inclusive `e` + `/` +
+/// U+0301). Só vale para o scan, que nunca passa componente vazio nem `/` dentro de um nome.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
-pub(crate) struct PathPrefix;
+pub(crate) struct PathPrefix {
+    forbidden: bool,
+    format_char: bool,
+    not_nfc: bool,
+    /// Motivo do PRIMEIRO componente de pasta que `validate_component` recusa.
+    component: Option<&'static str>,
+}
 
-#[allow(dead_code)]
 impl PathPrefix {
+    /// A raiz da classe: nada a validar.
     pub(crate) fn root() -> Self {
-        Self
+        Self {
+            forbidden: false,
+            format_char: false,
+            not_nfc: false,
+            component: None,
+        }
     }
 
-    pub(crate) fn child(&self, _component: &str) -> Self {
-        Self
+    /// A pasta `component` dentro desta: herda tudo o que esta já falhava e soma só o componente.
+    pub(crate) fn child(&self, component: &str) -> Self {
+        Self {
+            forbidden: self.forbidden || component.chars().any(is_forbidden_char),
+            format_char: self.format_char || component.chars().any(is_spoofing_format_char),
+            not_nfc: self.not_nfc || !is_nfc(component),
+            component: self.component.or(match validate_component(component) {
+                Err(Error::InvalidPath(reason)) => Some(reason),
+                _ => None,
+            }),
+        }
     }
 
-    pub(crate) fn check(&self, _name: &str, _rel_len: usize) -> Result<(), Error> {
-        Ok(())
+    /// `validate_path` do arquivo `name` nesta pasta; `rel_len` é o tamanho em bytes do caminho
+    /// inteiro (pasta, `/` e nome), que o scan já tem.
+    pub(crate) fn check(&self, name: &str, rel_len: usize) -> Result<(), Error> {
+        if rel_len == 0 {
+            return Err(Error::InvalidPath("empty"));
+        }
+        if rel_len > MAX_PATH_BYTES {
+            return Err(Error::InvalidPath("too long"));
+        }
+        if self.forbidden || name.chars().any(is_forbidden_char) {
+            return Err(Error::InvalidPath("forbidden character"));
+        }
+        if self.format_char || name.chars().any(is_spoofing_format_char) {
+            return Err(Error::InvalidPath("format character"));
+        }
+        if self.not_nfc || !is_nfc(name) {
+            return Err(Error::InvalidPath("not in Unicode NFC"));
+        }
+        if let Some(reason) = self.component {
+            return Err(Error::InvalidPath(reason));
+        }
+        validate_component(name)
     }
 }
 

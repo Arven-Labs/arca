@@ -5,7 +5,7 @@
 use crate::apply::is_reserved_name;
 use crate::dirfd::{Folder, ListedKind, OpenError};
 use crate::error::Error;
-use crate::manifest::{validate_path, Class, MAX_PATH_BYTES};
+use crate::manifest::{Class, PathPrefix, MAX_PATH_BYTES};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -118,14 +118,17 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
     // cadeia e custa 1 `openat`, em vez de reabrir os ancestrais da raiz (custo pastas x
     // profundidade, 80 s para 40 mil pastas a 1.500 níveis, medido na Sessão 180). O teto de
     // comprimento do caminho **relativo** (o do manifest) limita a profundidade a ~2048 níveis.
-    let mut stack = vec![String::new()];
+    // Cada pasta pendente leva o que o manifest já recusa nos componentes dela (`PathPrefix`),
+    // calculado uma vez ao empilhar: por arquivo só o nome é validado, e não o caminho inteiro
+    // (~3 KB em árvore funda, 82 a 84% do tempo do scan, medido no arca#449).
+    let mut stack = vec![(String::new(), PathPrefix::root())];
     let mut chain: Vec<(String, Folder)> = Vec::new();
     // a raiz, fora da cadeia (que a despeja): referência dos `statat` que conferem os ancestrais
     let base = Folder::open_beneath(root, Path::new("")).map_err(|e| match e {
         OpenError::NotAFolder => io::Error::from(io::ErrorKind::NotADirectory),
         OpenError::Io(e) => e,
     })?;
-    while let Some(prefix) = stack.pop() {
+    while let Some((prefix, validated)) = stack.pop() {
         let folder = open_in_chain(root, &base, &prefix, &mut chain).map_err(|e| match e {
             // uma pasta vista na listagem virou link ou arquivo antes de abrir: nunca se segue
             OpenError::NotAFolder => io::Error::from(io::ErrorKind::NotADirectory),
@@ -155,7 +158,10 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
                 ListedKind::Folder if rel.len() + 2 > MAX_PATH_BYTES => {
                     skip(&mut scan, rel, "folder path too long");
                 }
-                ListedKind::Folder => stack.push(rel),
+                ListedKind::Folder => {
+                    let child = validated.child(name);
+                    stack.push((rel, child));
+                }
                 ListedKind::File { len } => {
                     if is_reserved_name(name) {
                         // sobra do `apply` ou do `write_atomic`: pode ter a versão antiga de um
@@ -166,7 +172,7 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
                     } else if len > MAX_FILE_BYTES {
                         skip(&mut scan, rel, "file too large");
                     } else {
-                        match validate_path(&rel) {
+                        match validated.check(name, rel.len()) {
                             Ok(()) => scan.candidates.push(Candidate {
                                 class,
                                 path: rel,
