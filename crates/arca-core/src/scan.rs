@@ -161,7 +161,7 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
                     skip(&mut scan, rel, "folder path too long");
                 }
                 ListedKind::Folder => {
-                    let child = validated.child(name);
+                    let child = PathPrefix::root().child(name);
                     stack.push((rel, child));
                 }
                 ListedKind::File { len } => {
