@@ -185,11 +185,7 @@ fn check_path(path: &str, reject_format_chars: bool) -> Result<(), Error> {
     if path.len() > MAX_PATH_BYTES {
         return Err(Error::InvalidPath("too long"));
     }
-    // Controles (inclui NUL, quebra de linha, DEL e C1), `\` e os caracteres que o Windows proíbe.
-    if path
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'))
-    {
+    if path.chars().any(is_forbidden_char) {
         return Err(Error::InvalidPath("forbidden character"));
     }
     if reject_format_chars && path.chars().any(is_spoofing_format_char) {
@@ -203,6 +199,100 @@ fn check_path(path: &str, reject_format_chars: bool) -> Result<(), Error> {
         validate_component(component)?;
     }
     Ok(())
+}
+
+/// Controles (inclui NUL, quebra de linha, DEL e C1), `\` e os caracteres que o Windows proíbe.
+/// Uma regra só, para `check_path` e `PathPrefix` não divergirem.
+fn is_forbidden_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+}
+
+/// O que `validate_path` já sabe de uma PASTA (P-45 3): o scan valida cada componente de pasta uma
+/// vez, ao descer, e por arquivo só o nome, em vez de varrer o caminho inteiro (~3 KB em árvore
+/// funda) para cada arquivo. O resultado e o MOTIVO de `check` são os de `validate_path` sobre o
+/// caminho inteiro, e por isso o estado guarda a falha de cada FASE, não um `bool`: `check_path`
+/// devolve o motivo da primeira fase que falha (proibido, formatação, NFC, componentes), olhando o
+/// caminho todo, então uma pasta NFD com um arquivo `a:b` dá "forbidden character".
+///
+/// Separar em `/` não muda o NFC: `/` é starter (ccc 0) e não compõe com vizinho, então nenhum
+/// grupo de composição cruza a fronteira. O argumento vem das tabelas Unicode (o `/` não está em
+/// nenhuma decomposição canônica); os testes o EXERCEM, não o provam: a tabela de equivalência tem
+/// pares que só compõem sem o `/`, e um teste confere todos os escalares contra `is_nfc`.
+///
+/// **Contrato (só o scan o cumpre):** `name` e `component` são UM nome de entrada de pasta, sem
+/// `/` (`debug_assert!`; o scan também nunca os passa vazios). Com um caminho no lugar, `check`
+/// aceitaria `x/CON`, que `validate_path` recusa.
+///
+/// **Acoplamento com `check_path`:** a regra existe nas duas, e nada garante que andem juntas. Uma
+/// fase nova em `check_path` tem de entrar aqui à mão. A rede é parcial: nos testes UNITÁRIOS o
+/// `scan` confere cada arquivo que varre contra `validate_path` (`cfg(test)`), então a falta só
+/// aparece se algum teste varrer um arquivo que a fase nova recusa; os testes de `tests/` compilam
+/// a lib sem `cfg(test)` e não passam por essa conferência.
+#[derive(Clone, Debug)]
+pub(crate) struct PathPrefix {
+    forbidden: bool,
+    format_char: bool,
+    not_nfc: bool,
+    /// Motivo do PRIMEIRO componente de pasta que `validate_component` recusa.
+    component: Option<&'static str>,
+}
+
+impl PathPrefix {
+    /// A raiz da classe: nada a validar.
+    pub(crate) fn root() -> Self {
+        Self {
+            forbidden: false,
+            format_char: false,
+            not_nfc: false,
+            component: None,
+        }
+    }
+
+    /// A pasta `component` dentro desta: herda tudo o que esta já falhava e soma só o componente.
+    pub(crate) fn child(&self, component: &str) -> Self {
+        debug_assert!(!component.contains('/'), "um componente, não um caminho");
+        Self {
+            forbidden: self.forbidden || component.chars().any(is_forbidden_char),
+            format_char: self.format_char || component.chars().any(is_spoofing_format_char),
+            not_nfc: self.not_nfc || !is_nfc(component),
+            component: self
+                .component
+                .or_else(|| match validate_component(component) {
+                    Err(Error::InvalidPath(reason)) => Some(reason),
+                    _ => None,
+                }),
+        }
+    }
+
+    /// `validate_path(rel)`, onde `rel` é o caminho inteiro (pasta, `/` e `name`) e `name` é o
+    /// último componente. O tamanho de `rel` vem do próprio texto, para não haver um número solto
+    /// que o chamador possa errar.
+    pub(crate) fn check(&self, rel: &str, name: &str) -> Result<(), Error> {
+        debug_assert!(!name.contains('/'), "um nome, não um caminho");
+        debug_assert!(
+            rel == name || rel.strip_suffix(name).is_some_and(|p| p.ends_with('/')),
+            "`rel` é `<pasta>/<name>` ou o próprio `name`"
+        );
+        if rel.is_empty() {
+            return Err(Error::InvalidPath("empty"));
+        }
+        if rel.len() > MAX_PATH_BYTES {
+            return Err(Error::InvalidPath("too long"));
+        }
+        if self.forbidden || name.chars().any(is_forbidden_char) {
+            return Err(Error::InvalidPath("forbidden character"));
+        }
+        if self.format_char || name.chars().any(is_spoofing_format_char) {
+            return Err(Error::InvalidPath("format character"));
+        }
+        if self.not_nfc || !is_nfc(name) {
+            return Err(Error::InvalidPath("not in Unicode NFC"));
+        }
+        if let Some(reason) = self.component {
+            return Err(Error::InvalidPath(reason));
+        }
+        validate_component(name)
+    }
 }
 
 /// Caractere de formatação Unicode (categoria Cf) que serve para enganar quem lê um nome de
@@ -503,6 +593,190 @@ mod tests {
         for s in bad {
             assert!(s.parse::<Hash32>().is_err(), "should reject {s:?}");
         }
+    }
+
+    // ---------- PathPrefix (P-45 3) ----------
+
+    /// Estado de uma pasta, montado componente a componente como o scan faz ao descer.
+    fn prefix_of(folder: &str) -> PathPrefix {
+        folder
+            .split('/')
+            .filter(|c| !c.is_empty())
+            .fold(PathPrefix::root(), |p, c| p.child(c))
+    }
+
+    fn join_rel(folder: &str, name: &str) -> String {
+        if folder.is_empty() {
+            name.to_string()
+        } else {
+            format!("{folder}/{name}")
+        }
+    }
+
+    /// Pares (pasta, nome) de que o scan precisa: o resultado e o MOTIVO de `PathPrefix` têm de ser
+    /// os de `validate_path` sobre o caminho inteiro. Cada recusa tem ao lado um irmão válido
+    /// (sentinela): sem ele, uma implementação que recusa tudo passaria.
+    fn prefix_cases() -> Vec<(String, String)> {
+        let long_folder_ok = path_of_len(MAX_PATH_BYTES - 2); // + "/x" = 4096
+        let long_folder_over = path_of_len(MAX_PATH_BYTES - 1); // + "/x" = 4097
+        let c255 = "a".repeat(MAX_COMPONENT_BYTES);
+        let c256 = "a".repeat(MAX_COMPONENT_BYTES + 1);
+        let c256_bytes = "é".repeat(MAX_COMPONENT_BYTES / 2 + 1);
+        [
+            // válidos (sentinelas)
+            ("", "a.md"),
+            ("memoria", "projeto-x.md"),
+            ("notas", "ação.md"),
+            ("a b", "c d.md"),
+            ("a/b/c/d", "ok.md"),
+            (".obsidian", "app.json"),
+            ("", "console.md"),
+            ("", "COM10.md"),
+            // fase 1 e 2
+            ("", ""),
+            // fase 3: proibido
+            ("a:b", "ok.md"),
+            ("a\u{0}b", "ok.md"),
+            ("dir", "a|b.md"),
+            ("dir", "a*b"),
+            ("dir", "a\\b"),
+            ("", "a\u{7f}b"),
+            // fase 4: formatação enganosa
+            ("a\u{202E}b", "ok.md"),
+            ("dir", "fatura-\u{202E}fdp.exe"),
+            ("x/y", "a\u{200B}b.md"),
+            // fase 5: NFC
+            ("cafe\u{301}", "ok.md"),
+            ("dir", "cafe\u{301}.md"),
+            ("\u{1112}\u{1161}\u{11ab}", "a"),
+            ("e", "\u{301}"), // marca combinante logo depois do `/`
+            ("a/e", "\u{301}b"),
+            // fase 6: componentes
+            ("CON", "ok.md"),
+            ("dir", "aux"),
+            ("a.", "ok.md"),
+            ("dir", "b "),
+            ("..", "ok.md"),
+            ("dir", ".."),
+            ("dir", "."),
+            ("dir", ""),
+            ("dir/.arca-kept-0123456789abcdef", "ok.md"),
+            ("dir", ".arca-new-1"),
+            ("COM1/x", ""),
+            // herança: a pasta ruim está 3 níveis acima do nome
+            ("CON/x/y/z", "ok.md"),
+            ("ok/x/a:b/z", "ok.md"),
+            ("ok/x/a\u{202E}b/z", "ok.md"),
+            ("ok/cafe\u{301}/y/z", "ok.md"),
+            // composição que só acontece SEM o `/` (aceitos com ele, recusados por NFC sem ele)
+            ("\u{b47}", "\u{b3e}"),
+            ("dir", "\u{b47}\u{b3e}"),
+            ("\u{ac00}", "\u{11a8}"),
+            ("dir", "\u{ac00}\u{11a8}"),
+            ("\u{1100}", "\u{1161}"),
+            ("dir", "\u{1100}\u{1161}"),
+            ("=", "\u{338}"),
+            ("dir", "=\u{338}"),
+            ("e\u{316}", "\u{301}"),
+            ("dir", "e\u{316}\u{301}"), // sem o `/` o U+0301 compõe com o `e` (`é` + U+0316): recusado
+            // duas falhas: vence a fase de menor número, e na fase 6 o componente da pasta vem antes
+            ("a\u{202E}b", "a:b"),
+            ("a:b", "x\u{200B}"),
+            ("a:\u{202E}", "ok.md"),
+            ("cafe\u{301}", "a\u{200B}b"),
+            ("a\u{200B}b", "e\u{301}"),
+            ("CON/a.", "ok.md"),
+            ("a./CON", "ok.md"),
+            ("e\u{301}", "a:b"),
+            ("CON", "a\u{200B}b"),
+            ("CON", "e\u{301}"),
+            ("a.", "CON"),
+            ("CON", "b."),
+            ("ok", "CON"),
+            // componente de 255 e de 256 bytes
+            (c255.as_str(), "ok.md"),
+            (c256.as_str(), "ok.md"),
+            (c256_bytes.as_str(), "ok.md"),
+            ("dir", c255.as_str()),
+            ("dir", c256.as_str()),
+            // caminho inteiro em 4096 e em 4097 bytes
+            (long_folder_ok.as_str(), "x"),
+            (long_folder_over.as_str(), "x"),
+            // "too long" vence as outras fases: 4094 + `/` + `x:` = 4097 bytes e um `:`
+            (long_folder_ok.as_str(), "x:"),
+        ]
+        .iter()
+        .map(|(f, n)| (f.to_string(), n.to_string()))
+        .collect()
+    }
+
+    #[test]
+    fn a_prefix_gives_the_same_result_and_reason_as_the_whole_path() {
+        let mut wrong = Vec::new();
+        let mut reasons = HashSet::new();
+        let mut accepted = 0;
+        for (folder, name) in prefix_cases() {
+            let rel = join_rel(&folder, &name);
+            let expected = validate_path(&rel);
+            let got = prefix_of(&folder).check(&rel, &name);
+            match &expected {
+                Ok(()) => accepted += 1,
+                Err(Error::InvalidPath(reason)) => {
+                    reasons.insert(*reason);
+                }
+                Err(other) => wrong.push(format!("{rel:?}: validate_path deu {other:?}")),
+            }
+            if got != expected {
+                wrong.push(format!(
+                    "{folder:?} + {name:?}: esperava {expected:?}, veio {got:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // premissa da tabela: aceitos de verdade (piso exato: 8 sentinelas, 2 com marca depois do
+        // `/`, o componente de 255 bytes em pasta e em nome, o caminho de 4096 bytes e os 5
+        // pares que só compõem sem o `/`) e todos os motivos que o scan pode dar
+        assert_eq!(accepted, 18, "aceitos");
+        for reason in [
+            "empty",
+            "too long",
+            "forbidden character",
+            "format character",
+            "not in Unicode NFC",
+            "empty component",
+            "dot component",
+            "component too long",
+            "component ends with dot or space",
+            "reserved name",
+        ] {
+            assert!(reasons.contains(reason), "a tabela não exerce {reason:?}");
+        }
+    }
+
+    /// O argumento de `PathPrefix`: um `/` ao lado de qualquer escalar não muda se ele está em NFC.
+    /// Confere todos os escalares Unicode, antes e depois do `/`.
+    #[test]
+    fn a_slash_next_to_any_scalar_never_changes_nfc() {
+        let mut wrong = Vec::new();
+        let mut buf = String::new();
+        for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            if c == '/' {
+                continue;
+            }
+            buf.clear();
+            buf.push(c);
+            let alone = is_nfc(&buf);
+            buf.clear();
+            buf.extend(['e', '/', c]);
+            let after = is_nfc(&buf);
+            buf.clear();
+            buf.extend([c, '/', 'e']);
+            let before = is_nfc(&buf);
+            if after != alone || before != alone {
+                wrong.push(format!("U+{:04X}: {alone} {after} {before}", u32::from(c)));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     // ---------- validate_path ----------

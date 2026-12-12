@@ -5,7 +5,7 @@
 use crate::apply::is_reserved_name;
 use crate::dirfd::{Folder, ListedKind, OpenError};
 use crate::error::Error;
-use crate::manifest::{validate_path, Class, MAX_PATH_BYTES};
+use crate::manifest::{Class, PathPrefix, MAX_PATH_BYTES};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -118,14 +118,19 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
     // cadeia e custa 1 `openat`, em vez de reabrir os ancestrais da raiz (custo pastas x
     // profundidade, 80 s para 40 mil pastas a 1.500 níveis, medido na Sessão 180). O teto de
     // comprimento do caminho **relativo** (o do manifest) limita a profundidade a ~2048 níveis.
-    let mut stack = vec![String::new()];
+    // Cada pasta pendente leva o que o manifest já recusa nos componentes dela (`PathPrefix`),
+    // calculado uma vez ao empilhar: por arquivo só o nome é validado, e não o caminho inteiro
+    // (~3 KB em árvore funda). No arca#449 `validate_path` rodado à parte sobre os N caminhos
+    // custou 81 a 84% do tempo do `scan_class` (build debug, runner compartilhado, 1 medição por
+    // caso, 1.500 níveis com as folhas no fundo); não é fração perfilada de dentro do scan.
+    let mut stack = vec![(String::new(), PathPrefix::root())];
     let mut chain: Vec<(String, Folder)> = Vec::new();
     // a raiz, fora da cadeia (que a despeja): referência dos `statat` que conferem os ancestrais
     let base = Folder::open_beneath(root, Path::new("")).map_err(|e| match e {
         OpenError::NotAFolder => io::Error::from(io::ErrorKind::NotADirectory),
         OpenError::Io(e) => e,
     })?;
-    while let Some(prefix) = stack.pop() {
+    while let Some((prefix, validated)) = stack.pop() {
         let folder = open_in_chain(root, &base, &prefix, &mut chain).map_err(|e| match e {
             // uma pasta vista na listagem virou link ou arquivo antes de abrir: nunca se segue
             OpenError::NotAFolder => io::Error::from(io::ErrorKind::NotADirectory),
@@ -155,7 +160,10 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
                 ListedKind::Folder if rel.len() + 2 > MAX_PATH_BYTES => {
                     skip(&mut scan, rel, "folder path too long");
                 }
-                ListedKind::Folder => stack.push(rel),
+                ListedKind::Folder => {
+                    let child = validated.child(name);
+                    stack.push((rel, child));
+                }
                 ListedKind::File { len } => {
                     if is_reserved_name(name) {
                         // sobra do `apply` ou do `write_atomic`: pode ter a versão antiga de um
@@ -166,7 +174,13 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
                     } else if len > MAX_FILE_BYTES {
                         skip(&mut scan, rel, "file too large");
                     } else {
-                        match validate_path(&rel) {
+                        let verdict = validated.check(&rel, name);
+                        // só nos testes UNITÁRIOS (os de `tests/` compilam a lib sem `cfg(test)`):
+                        // cada arquivo varrido confere com a regra do caminho inteiro. Rede
+                        // parcial: só cai se algum teste varrer um arquivo que a fase nova recusa
+                        #[cfg(test)]
+                        assert_eq!(verdict, crate::manifest::validate_path(&rel), "{rel:?}");
+                        match verdict {
                             Ok(()) => scan.candidates.push(Candidate {
                                 class,
                                 path: rel,
@@ -393,6 +407,58 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    /// P-45 (3): pastas com 4094 bytes de caminho: o arquivo `a` fica em 4096 (entra) e `ab` em
+    /// 4097 (pulado com "too long"). O que a asserção PRÓPRIA deste teste prende: a ligação do
+    /// veredito com `skipped` (o motivo e o caminho) e a borda da poda de pasta (`rel.len() + 2 >`:
+    /// uma poda a mais esvaziaria `candidates`). Uma conta errada do tamanho dentro de `check` cai
+    /// antes, no `assert_eq!` do scan contra `validate_path`, não aqui.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_one_byte_over_the_manifest_limit_is_skipped_with_its_own_reason() {
+        use rustix::fs::{mkdirat, openat, Mode, OFlags, CWD};
+        let dir = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC;
+        // componentes de até 254 bytes, `/` entre eles, 4094 bytes ao todo (nunca sobra 1 byte)
+        let mut folders = Vec::new();
+        let mut rem = 4094_usize;
+        loop {
+            let mut take = rem.min(254);
+            if rem - take == 1 {
+                take -= 1;
+            }
+            folders.push("a".repeat(take));
+            rem -= take;
+            if rem == 0 {
+                break;
+            }
+            rem -= 1;
+        }
+        let folder_rel = folders.join("/");
+        assert_eq!(folder_rel.len(), 4094, "premissa: pasta de 4094 bytes");
+
+        let tmp = TempDir::new();
+        let mut fd = openat(CWD, tmp.path(), dir, Mode::empty()).unwrap();
+        for name in &folders {
+            mkdirat(&fd, name.as_str(), Mode::RWXU).unwrap();
+            fd = openat(&fd, name.as_str(), dir, Mode::empty()).unwrap();
+        }
+        for file in ["a", "ab"] {
+            openat(
+                &fd,
+                file,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .unwrap();
+        }
+
+        let scan = scan_class(Class::Vault, tmp.path()).unwrap();
+        let at_limit = format!("{folder_rel}/a");
+        let over = format!("{folder_rel}/ab");
+        assert_eq!((at_limit.len(), over.len()), (4096, 4097), "premissa");
+        assert_eq!(paths(&scan), [at_limit.as_str()], "candidatos");
+        assert_eq!(reasons(&scan), [(over.as_str(), "too long")], "pulados");
     }
 
     const DEPTH: usize = 1500;
@@ -742,6 +808,37 @@ mod tests {
                 ("sub/a\u{200B}b.md", "format character")
             ]
         );
+    }
+
+    /// P-45 (3), caracterização: o nome inválido está na PASTA, não no arquivo. Cada arquivo de
+    /// dentro é pulado com o motivo que o caminho inteiro dava (`validate_path`), inclusive quando
+    /// a pasta e o arquivo falham em fases diferentes (vence a de menor número: proibido antes de
+    /// NFC).
+    #[test]
+    fn a_file_under_a_folder_the_manifest_refuses_is_skipped_with_the_whole_path_reason() {
+        let tmp = TempDir::new();
+        write(tmp.path(), "ok/ok.md", b"1");
+        write(tmp.path(), "CON/ok.md", b"2");
+        write(tmp.path(), "a./b.md", b"3");
+        write(tmp.path(), "cafe\u{301}/ok.md", b"4");
+        write(tmp.path(), "dir:x/ok.md", b"5");
+        write(tmp.path(), "e\u{301}/a:b", b"6");
+        write(tmp.path(), "x/CON/y/z/ok.md", b"7");
+
+        let scan = scan_class(Class::Vault, tmp.path()).unwrap();
+        assert_eq!(paths(&scan), ["ok/ok.md"]);
+        let mut got = reasons(&scan);
+        got.sort_unstable();
+        let mut expected = vec![
+            ("CON/ok.md", "reserved name"),
+            ("a./b.md", "component ends with dot or space"),
+            ("cafe\u{301}/ok.md", "not in Unicode NFC"),
+            ("dir:x/ok.md", "forbidden character"),
+            ("e\u{301}/a:b", "forbidden character"),
+            ("x/CON/y/z/ok.md", "reserved name"),
+        ];
+        expected.sort_unstable();
+        assert_eq!(got, expected);
     }
 
     #[cfg(unix)]
