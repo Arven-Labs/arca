@@ -205,6 +205,27 @@ fn check_path(path: &str, reject_format_chars: bool) -> Result<(), Error> {
     Ok(())
 }
 
+/// ESQUELETO (P-45 3): `check` ainda não valida nada; a implementação vem depois da rodada
+/// vermelha dos testes.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct PathPrefix;
+
+#[allow(dead_code)]
+impl PathPrefix {
+    pub(crate) fn root() -> Self {
+        Self
+    }
+
+    pub(crate) fn child(&self, _component: &str) -> Self {
+        Self
+    }
+
+    pub(crate) fn check(&self, _name: &str, _rel_len: usize) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 /// Caractere de formatação Unicode (categoria Cf) que serve para enganar quem lê um nome de
 /// arquivo (P-42b): controles de direção (`U+202A..=U+202E`, `U+2066..=U+2069`: um nome que termina
 /// em `.exe` aparece como `.pdf`) e os invisíveis `U+200B`, `U+2060` e `U+FEFF`. A lista é da
@@ -502,6 +523,142 @@ mod tests {
         ];
         for s in bad {
             assert!(s.parse::<Hash32>().is_err(), "should reject {s:?}");
+        }
+    }
+
+    // ---------- PathPrefix (P-45 3) ----------
+
+    /// Estado de uma pasta, montado componente a componente como o scan faz ao descer.
+    fn prefix_of(folder: &str) -> PathPrefix {
+        folder
+            .split('/')
+            .filter(|c| !c.is_empty())
+            .fold(PathPrefix::root(), |p, c| p.child(c))
+    }
+
+    fn join_rel(folder: &str, name: &str) -> String {
+        if folder.is_empty() {
+            name.to_string()
+        } else {
+            format!("{folder}/{name}")
+        }
+    }
+
+    /// Pares (pasta, nome) de que o scan precisa: o resultado e o MOTIVO de `PathPrefix` têm de ser
+    /// os de `validate_path` sobre o caminho inteiro. Cada recusa tem ao lado um irmão válido
+    /// (sentinela): sem ele, uma implementação que recusa tudo passaria.
+    fn prefix_cases() -> Vec<(String, String)> {
+        let long_folder_ok = path_of_len(MAX_PATH_BYTES - 2); // + "/x" = 4096
+        let long_folder_over = path_of_len(MAX_PATH_BYTES - 1); // + "/x" = 4097
+        let c255 = "a".repeat(MAX_COMPONENT_BYTES);
+        let c256 = "a".repeat(MAX_COMPONENT_BYTES + 1);
+        let c256_bytes = "é".repeat(MAX_COMPONENT_BYTES / 2 + 1);
+        [
+            // válidos (sentinelas)
+            ("", "a.md"),
+            ("memoria", "projeto-x.md"),
+            ("notas", "ação.md"),
+            ("a b", "c d.md"),
+            ("a/b/c/d", "ok.md"),
+            (".obsidian", "app.json"),
+            ("", "console.md"),
+            ("", "COM10.md"),
+            // fase 1 e 2
+            ("", ""),
+            // fase 3: proibido
+            ("a:b", "ok.md"),
+            ("a\u{0}b", "ok.md"),
+            ("dir", "a|b.md"),
+            ("dir", "a*b"),
+            ("dir", "a\\b"),
+            ("", "a\u{7f}b"),
+            // fase 4: formatação enganosa
+            ("a\u{202E}b", "ok.md"),
+            ("dir", "fatura-\u{202E}fdp.exe"),
+            ("x/y", "a\u{200B}b.md"),
+            // fase 5: NFC
+            ("cafe\u{301}", "ok.md"),
+            ("dir", "cafe\u{301}.md"),
+            ("\u{1112}\u{1161}\u{11ab}", "a"),
+            ("e", "\u{301}"), // marca combinante logo depois do `/`
+            ("a/e", "\u{301}b"),
+            // fase 6: componentes
+            ("CON", "ok.md"),
+            ("dir", "aux"),
+            ("a.", "ok.md"),
+            ("dir", "b "),
+            ("..", "ok.md"),
+            ("dir", ".."),
+            ("dir", "."),
+            ("dir", ""),
+            ("dir/.arca-kept-0123456789abcdef", "ok.md"),
+            ("dir", ".arca-new-1"),
+            ("COM1/x", ""),
+            // herança: a pasta ruim está 3 níveis acima do nome
+            ("CON/x/y/z", "ok.md"),
+            ("ok/x/a:b/z", "ok.md"),
+            ("ok/x/a\u{202E}b/z", "ok.md"),
+            ("ok/cafe\u{301}/y/z", "ok.md"),
+            // duas falhas: vence a fase de menor número, e na fase 6 o componente da pasta vem antes
+            ("e\u{301}", "a:b"),
+            ("CON", "a\u{200B}b"),
+            ("CON", "e\u{301}"),
+            ("a.", "CON"),
+            ("CON", "b."),
+            ("ok", "CON"),
+            // componente de 255 e de 256 bytes
+            (c255.as_str(), "ok.md"),
+            (c256.as_str(), "ok.md"),
+            (c256_bytes.as_str(), "ok.md"),
+            ("dir", c255.as_str()),
+            ("dir", c256.as_str()),
+            // caminho inteiro em 4096 e em 4097 bytes
+            (long_folder_ok.as_str(), "x"),
+            (long_folder_over.as_str(), "x"),
+        ]
+        .iter()
+        .map(|(f, n)| (f.to_string(), n.to_string()))
+        .collect()
+    }
+
+    #[test]
+    fn a_prefix_gives_the_same_result_and_reason_as_the_whole_path() {
+        let mut wrong = Vec::new();
+        let mut reasons = HashSet::new();
+        let mut accepted = 0;
+        for (folder, name) in prefix_cases() {
+            let rel = join_rel(&folder, &name);
+            let expected = validate_path(&rel);
+            let got = prefix_of(&folder).check(&name, rel.len());
+            match &expected {
+                Ok(()) => accepted += 1,
+                Err(Error::InvalidPath(reason)) => {
+                    reasons.insert(*reason);
+                }
+                Err(other) => wrong.push(format!("{rel:?}: validate_path deu {other:?}")),
+            }
+            if got != expected {
+                wrong.push(format!(
+                    "{folder:?} + {name:?}: esperava {expected:?}, veio {got:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // premissa da tabela: aceitos de verdade e todos os motivos que o scan pode dar
+        assert!(accepted >= 8, "só {accepted} aceitos");
+        for reason in [
+            "empty",
+            "too long",
+            "forbidden character",
+            "format character",
+            "not in Unicode NFC",
+            "empty component",
+            "dot component",
+            "component too long",
+            "component ends with dot or space",
+            "reserved name",
+        ] {
+            assert!(reasons.contains(reason), "a tabela não exerce {reason:?}");
         }
     }
 

@@ -744,6 +744,37 @@ mod tests {
         );
     }
 
+    /// P-45 (3), caracterização: o nome inválido está na PASTA, não no arquivo. Cada arquivo de
+    /// dentro é pulado com o motivo que o caminho inteiro dava (`validate_path`), inclusive quando
+    /// a pasta e o arquivo falham em fases diferentes (vence a de menor número: proibido antes de
+    /// NFC).
+    #[test]
+    fn a_file_under_a_folder_the_manifest_refuses_is_skipped_with_the_whole_path_reason() {
+        let tmp = TempDir::new();
+        write(tmp.path(), "ok/ok.md", b"1");
+        write(tmp.path(), "CON/ok.md", b"2");
+        write(tmp.path(), "a./b.md", b"3");
+        write(tmp.path(), "cafe\u{301}/ok.md", b"4");
+        write(tmp.path(), "dir:x/ok.md", b"5");
+        write(tmp.path(), "e\u{301}/a:b", b"6");
+        write(tmp.path(), "x/CON/y/z/ok.md", b"7");
+
+        let scan = scan_class(Class::Vault, tmp.path()).unwrap();
+        assert_eq!(paths(&scan), ["ok/ok.md"]);
+        let mut got = reasons(&scan);
+        got.sort_unstable();
+        let mut expected = vec![
+            ("CON/ok.md", "reserved name"),
+            ("a./b.md", "component ends with dot or space"),
+            ("cafe\u{301}/ok.md", "not in Unicode NFC"),
+            ("dir:x/ok.md", "forbidden character"),
+            ("e\u{301}/a:b", "forbidden character"),
+            ("x/CON/y/z/ok.md", "reserved name"),
+        ];
+        expected.sort_unstable();
+        assert_eq!(got, expected);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_name_that_is_not_utf8_is_skipped_not_fatal() {
