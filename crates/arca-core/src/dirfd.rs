@@ -327,6 +327,27 @@ mod imp {
             })
         }
 
+        /// Esta pasta (o descritor) ainda é a que está em `relative`, a partir de `base`? Compara
+        /// dispositivo e inode do descritor com o do `statat` do caminho, que o kernel resolve de
+        /// uma vez (1 syscall, sem abrir descritor): um ancestral renomeado, removido ou trocado por
+        /// outra pasta dá `false`. `relative` é relativo a `base`, então o `PATH_MAX` só o limita pelo
+        /// comprimento relativo (<= 4094 no scan). Só o ÚLTIMO componente não segue link: um
+        /// ancestral intermediário trocado por link para a mesma pasta passa (limite escrito).
+        // esqueleto (P-45 3, I-1): o scan passa a usá-la na implementação; este `allow` sai junto
+        #[allow(dead_code)]
+        pub(crate) fn is_still_at(&self, base: &Folder, relative: &Path) -> io::Result<bool> {
+            let ours = fstat(&self.fd)?;
+            match statat(&base.fd, relative, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(there) => Ok(
+                    FileType::from_raw_mode(there.st_mode) == FileType::Directory
+                        && there.st_dev == ours.st_dev
+                        && there.st_ino == ours.st_ino,
+                ),
+                Err(e) if e == Errno::NOENT || e == Errno::NOTDIR => Ok(false),
+                Err(e) => Err(e.into()),
+            }
+        }
+
         /// As entradas desta pasta (sem `.` e `..`), cada uma com o tipo visto por `statat` sem
         /// seguir link, na ordem do sistema de arquivos. Não monta caminho: `name` é só o
         /// componente, então o `PATH_MAX` não se aplica. Erro ao olhar uma entrada (inclusive uma
@@ -534,6 +555,14 @@ mod imp {
                 is_file: meta.file_type().is_file(),
                 len: meta.len(),
             })
+        }
+
+        /// Fora do Unix a pasta é um caminho, que o `open_child` e a listagem reresolvem a cada uso:
+        /// um ancestral que mudou já falha ali, então não há o que conferir.
+        // esqueleto (P-45 3, I-1): o scan passa a usá-la na implementação; este `allow` sai junto
+        #[allow(dead_code)]
+        pub(crate) fn is_still_at(&self, _base: &Folder, _relative: &Path) -> io::Result<bool> {
+            Ok(true)
         }
 
         /// Fora do Unix a listagem usa o caminho: o limite de caminho do sistema continua valendo.

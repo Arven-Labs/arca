@@ -26,6 +26,11 @@ const OPEN_CHAIN: usize = 32;
 #[cfg(test)]
 thread_local!(static CHAIN_MAX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
+// Só nos testes: chamado depois de listar cada pasta, com o caminho relativo dela. O teste o usa para
+// mudar o disco no meio do scan (renomear um ancestral cujas subpastas ainda estão pendentes).
+#[cfg(test)]
+thread_local!(static AFTER_LIST: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> = const { std::cell::RefCell::new(None) });
+
 /// Arquivo que entra no snapshot. O `Debug` não mostra o caminho de arquivo `secret` (P-46 3).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Candidate {
@@ -119,7 +124,14 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
             OpenError::NotAFolder => io::Error::from(io::ErrorKind::NotADirectory),
             OpenError::Io(e) => e,
         })?;
-        for entry in folder.list()? {
+        let listed = folder.list()?;
+        #[cfg(test)]
+        AFTER_LIST.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook(&prefix);
+            }
+        });
+        for entry in listed {
             let name = entry.name;
             let Some(name) = name.to_str() else {
                 let lossy = name.to_string_lossy();
@@ -456,6 +468,86 @@ mod tests {
             "{opens} aberturas de subpasta para {} pastas",
             PREFIX + BRANCHES * (1 + BRANCH_DEPTH)
         );
+    }
+
+    /// Liga o gancho de `AFTER_LIST` até o fim do teste (o `Drop` o desliga).
+    struct Hook;
+
+    impl Hook {
+        fn on(hook: impl FnMut(&str) + 'static) -> Hook {
+            AFTER_LIST.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+            Hook
+        }
+    }
+
+    impl Drop for Hook {
+        fn drop(&mut self) {
+            AFTER_LIST.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// Um ancestral que muda DEPOIS de listado, com subpastas ainda pendentes (P-45 item 3, I-1 do
+    /// auditor do #429): antes da cadeia de fds o scan reresolvia o caminho a cada pasta e abortava
+    /// com `NotFound`; com o descritor em cache ele seguiria na pasta movida e o snapshot sairia sem
+    /// a subárvore (o `apply` dos outros dispositivos a removeria). Cada caso monta a mudança no
+    /// gancho e afirma o erro EXATO, não só `is_err()`.
+    #[cfg(unix)]
+    #[test]
+    fn an_ancestor_that_changes_while_its_subfolders_are_pending_aborts_the_scan() {
+        // (nome do caso, árvore, pasta cujo fim de listagem dispara a mudança, a mudança)
+        type Change = fn(&Path);
+        let renamed: Change = |root| fs::rename(root.join("a"), root.join("a2")).unwrap();
+        let replaced: Change = |root| {
+            fs::rename(root.join("a"), root.join("a2")).unwrap();
+            fs::create_dir(root.join("a")).unwrap();
+        };
+        let cases: [(&str, &[&str], &str, Change); 3] = [
+            ("pai renomeado", &["a/x/f.md", "a/y/g.md"], "a", renamed),
+            (
+                "avô renomeado (o reusado é a/x)",
+                &["a/x/z/f.md", "a/x/w/g.md"],
+                "a/x",
+                renamed,
+            ),
+            (
+                "pai trocado por outra pasta",
+                &["a/x/f.md", "a/y/g.md"],
+                "a",
+                replaced,
+            ),
+        ];
+        let mut errors = Vec::new();
+        for (name, files, when, change) in cases {
+            let tmp = TempDir::new();
+            for file in files {
+                write(tmp.path(), file, b"x");
+            }
+            let root = tmp.path().to_path_buf();
+            let _hook = Hook::on(move |listed| {
+                if listed == when {
+                    change(&root);
+                }
+            });
+            match scan_class(Class::Vault, tmp.path()) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                other => errors.push(format!("{name}: {other:?}")),
+            }
+        }
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// Controle do teste acima, a mesma árvore sem mudar nada: o scan lista tudo. Caracterização.
+    #[cfg(unix)]
+    #[test]
+    fn the_same_tree_without_a_change_is_scanned_whole() {
+        let tmp = TempDir::new();
+        for file in ["a/x/f.md", "a/y/g.md", "a/x/z/h.md"] {
+            write(tmp.path(), file, b"x");
+        }
+        let _hook = Hook::on(|_| {});
+        let scan = scan_class(Class::Vault, tmp.path()).unwrap();
+        assert_eq!(paths(&scan), ["a/x/f.md", "a/x/z/h.md", "a/y/g.md"]);
+        assert!(scan.skipped.is_empty(), "{:?}", scan.skipped);
     }
 
     #[test]
