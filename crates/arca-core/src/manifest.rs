@@ -678,7 +678,7 @@ mod tests {
             ("=", "\u{338}"),
             ("dir", "=\u{338}"),
             ("e\u{316}", "\u{301}"),
-            ("dir", "e\u{316}\u{301}"), // já é NFC sem o `/` (ordem canônica): aceito também
+            ("dir", "e\u{316}\u{301}"), // sem o `/` o U+0301 compõe com o `e` (`é` + U+0316): recusado
             // duas falhas: vence a fase de menor número, e na fase 6 o componente da pasta vem antes
             ("a\u{202E}b", "a:b"),
             ("a:b", "x\u{200B}"),
@@ -734,9 +734,9 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
         // premissa da tabela: aceitos de verdade (piso exato: 8 sentinelas, 2 com marca depois do
-        // `/`, o componente de 255 bytes em pasta e em nome, o caminho de 4096 bytes, os 5 pares
-        // com `/` e o irmão `e◌̖◌́` sem `/`, que já é NFC) e todos os motivos que o scan pode dar
-        assert_eq!(accepted, 19, "aceitos");
+        // `/`, o componente de 255 bytes em pasta e em nome, o caminho de 4096 bytes e os 5
+        // pares que só compõem sem o `/`) e todos os motivos que o scan pode dar
+        assert_eq!(accepted, 18, "aceitos");
         for reason in [
             "empty",
             "too long",
