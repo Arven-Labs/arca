@@ -238,7 +238,7 @@ fn open_in_chain<'a>(
                     .is_still_at(base, Path::new(rel))
                     .map_err(OpenError::Io)?
             {
-                return Err(OpenError::Io(io::ErrorKind::NotFound.into()));
+                return Err(OpenError::Io(io::ErrorKind::InvalidInput.into()));
             }
         }
         None => {
