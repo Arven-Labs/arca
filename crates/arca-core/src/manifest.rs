@@ -276,7 +276,7 @@ impl PathPrefix {
         if rel.is_empty() {
             return Err(Error::InvalidPath("empty"));
         }
-        if rel.len() > MAX_PATH_BYTES {
+        if name.len() > MAX_PATH_BYTES {
             return Err(Error::InvalidPath("too long"));
         }
         if self.forbidden || name.chars().any(is_forbidden_char) {
