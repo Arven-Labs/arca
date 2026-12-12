@@ -279,14 +279,14 @@ impl PathPrefix {
         if rel.len() > MAX_PATH_BYTES {
             return Err(Error::InvalidPath("too long"));
         }
+        if self.not_nfc || !is_nfc(name) {
+            return Err(Error::InvalidPath("not in Unicode NFC"));
+        }
         if self.forbidden || name.chars().any(is_forbidden_char) {
             return Err(Error::InvalidPath("forbidden character"));
         }
         if self.format_char || name.chars().any(is_spoofing_format_char) {
             return Err(Error::InvalidPath("format character"));
-        }
-        if self.not_nfc || !is_nfc(name) {
-            return Err(Error::InvalidPath("not in Unicode NFC"));
         }
         if let Some(reason) = self.component {
             return Err(Error::InvalidPath(reason));
