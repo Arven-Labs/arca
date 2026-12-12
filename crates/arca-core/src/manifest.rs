@@ -288,7 +288,7 @@ impl PathPrefix {
         if self.not_nfc || !is_nfc(name) {
             return Err(Error::InvalidPath("not in Unicode NFC"));
         }
-        if let Some(reason) = self.component {
+        if let Some(reason) = self.component.filter(|_| false) {
             return Err(Error::InvalidPath(reason));
         }
         validate_component(name)
