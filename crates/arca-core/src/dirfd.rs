@@ -20,16 +20,26 @@ pub(crate) use imp::{Folder, FolderLock};
 pub(crate) mod probe {
     use std::cell::Cell;
     thread_local!(static SYNCS: Cell<usize> = const { Cell::new(0) });
+    thread_local!(static OPENS: Cell<usize> = const { Cell::new(0) });
     pub(crate) fn count_sync() {
         SYNCS.with(|c| c.set(c.get() + 1));
     }
     pub(crate) fn syncs() -> usize {
         SYNCS.with(Cell::get)
     }
+    /// Conta os `openat` de uma subpasta (P-45 item 3, custo do scan): o tempo depende da máquina,
+    /// o número de aberturas não.
+    pub(crate) fn count_open() {
+        OPENS.with(|c| c.set(c.get() + 1));
+    }
+    pub(crate) fn opens() -> usize {
+        OPENS.with(Cell::get)
+    }
 }
 #[cfg(not(test))]
 mod probe {
     pub(super) fn count_sync() {}
+    pub(super) fn count_open() {}
 }
 
 /// Por que `Folder::open_beneath` não abriu.
@@ -164,6 +174,7 @@ mod imp {
 
     /// Uma subpasta de `fd`, sem seguir link.
     fn open_subfolder(fd: &OwnedFd, name: &OsStr) -> Result<OwnedFd, OpenError> {
+        super::probe::count_open();
         match openat(fd, name, DIR.union(OFlags::NOFOLLOW), Mode::empty()) {
             Ok(next) => Ok(next),
             // `ELOOP` (link) ou `ENOTDIR` (não é pasta; algumas plataformas o dão para link)
@@ -186,6 +197,16 @@ mod imp {
                 fd = open_subfolder(&fd, name)?;
             }
             Ok(Folder { fd })
+        }
+
+        /// Uma subpasta direta desta pasta, com `O_NOFOLLOW` (um componente por chamada, como em
+        /// `open_beneath`): link ou arquivo é `NotAFolder`.
+        // esqueleto (P-45 3): o scan passa a usá-la na implementação; este `allow` sai junto
+        #[allow(dead_code)]
+        pub(crate) fn open_child(&self, name: &OsStr) -> Result<Folder, OpenError> {
+            Ok(Folder {
+                fd: open_subfolder(&self.fd, name)?,
+            })
         }
 
         /// Como `open_beneath`, mas cria o que falta (`mkdirat`, `0o700`). `base` tem de existir.
@@ -440,6 +461,19 @@ mod imp {
                 }
             }
             Ok(Folder { path: walk })
+        }
+
+        /// Uma subpasta direta desta pasta (fora do Unix, sem a garantia contra link trocado).
+        // esqueleto (P-45 3): o scan passa a usá-la na implementação; este `allow` sai junto
+        #[allow(dead_code)]
+        pub(crate) fn open_child(&self, name: &std::ffi::OsStr) -> Result<Folder, OpenError> {
+            super::probe::count_open();
+            let path = self.path.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_dir() => Ok(Folder { path }),
+                Ok(_) => Err(OpenError::NotAFolder),
+                Err(e) => Err(OpenError::Io(e)),
+            }
         }
 
         pub(crate) fn create_beneath(

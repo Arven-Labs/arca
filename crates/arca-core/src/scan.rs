@@ -14,6 +14,17 @@ use std::path::Path;
 /// revisar na Fase 3/4.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Quantas pastas do caminho atual o scan mantém abertas ao mesmo tempo (P-45 item 3). O teto
+/// protege o `ulimit -n` (1024 por padrão) da profundidade do disco, que chega a ~2048 níveis.
+// esqueleto: o scan passa a usá-la na implementação; este `allow` sai junto
+#[allow(dead_code)]
+const OPEN_CHAIN: usize = 32;
+
+/// Só nos testes: o maior número de pastas que o scan manteve abertas ao mesmo tempo, nesta
+/// thread.
+#[cfg(test)]
+thread_local!(static CHAIN_MAX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 /// Arquivo que entra no snapshot. O `Debug` não mostra o caminho de arquivo `secret` (P-46 3).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Candidate {
@@ -250,6 +261,106 @@ mod tests {
             .find(|c| c.path == "a/y/deep.md")
             .unwrap();
         assert_eq!(deep.len, 3);
+    }
+
+    /// Árvore funda e larga (P-45 item 3): `depth` pastas `d` aninhadas e, no fundo, `leaves`
+    /// pastas com um arquivo vazio cada. Montada por descritor (`mkdirat`/`openat`), porque o
+    /// caminho inteiro passaria do `PATH_MAX`. O caminho relativo mais longo tem `2*depth + 7`
+    /// bytes, dentro dos 4096 do manifest.
+    #[cfg(unix)]
+    fn deep_and_wide(root: &Path, depth: usize, leaves: usize) {
+        use rustix::fs::{mkdirat, openat, Mode, OFlags, CWD};
+        let dir = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC;
+        let enter = |fd: &std::os::fd::OwnedFd, name: &str| {
+            mkdirat(fd, name, Mode::RWXU).unwrap();
+            openat(fd, name, dir, Mode::empty()).unwrap()
+        };
+        let mut fd = openat(CWD, root, dir, Mode::empty()).unwrap();
+        for _ in 0..depth {
+            fd = enter(&fd, "d");
+        }
+        for i in 0..leaves {
+            let leaf = enter(&fd, &format!("l{i:03}"));
+            openat(
+                &leaf,
+                "f",
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .unwrap();
+        }
+    }
+
+    const DEPTH: usize = 1500;
+    const LEAVES: usize = 200;
+
+    /// Custo do scan (P-45 item 3), medido em aberturas de subpasta e não em segundos: abrir cada
+    /// pasta a partir do pai em cache custa ~DEPTH + LEAVES; reabrir da raiz custava ~1,4 milhão.
+    /// O limite é hipótese até a 1ª rodada imprimir o valor medido.
+    #[cfg(unix)]
+    #[test]
+    fn a_deep_and_wide_tree_is_scanned_without_reopening_every_ancestor() {
+        let tmp = TempDir::new();
+        deep_and_wide(tmp.path(), DEPTH, LEAVES);
+        let before = crate::dirfd::probe::opens();
+        let scan = scan_class(Class::Vault, tmp.path()).unwrap();
+        let opens = crate::dirfd::probe::opens() - before;
+        // premissas: o scan viu os arquivos do fundo e não pulou nada
+        assert_eq!(scan.candidates.len(), LEAVES, "candidatos");
+        assert!(scan.skipped.is_empty(), "{:?}", scan.skipped);
+        assert!(
+            opens <= 4_000,
+            "{opens} aberturas de subpasta para {} pastas",
+            DEPTH + LEAVES
+        );
+    }
+
+    /// O que mantém o `ulimit` a salvo: a cadeia enche até `OPEN_CHAIN` na descida e não passa
+    /// disso. `==` e não `<=`: com a cadeia ausente o máximo é 0, e `<=` passaria sobre o esqueleto.
+    #[cfg(unix)]
+    #[test]
+    fn the_open_chain_fills_to_its_cap_and_never_passes_it() {
+        let tmp = TempDir::new();
+        deep_and_wide(tmp.path(), DEPTH, 3);
+        CHAIN_MAX.with(|c| c.set(0));
+        let scan = scan_class(Class::Vault, tmp.path()).unwrap();
+        assert_eq!(scan.candidates.len(), 3, "candidatos");
+        assert_eq!(CHAIN_MAX.with(std::cell::Cell::get), OPEN_CHAIN);
+    }
+
+    /// 40 níveis (mais que a cadeia de `OPEN_CHAIN`), um ramo lateral em cada nível (volta acima da
+    /// janela) e famílias de nomes em que um é prefixo do outro (`m`, `mm`, ...): um ancestral só
+    /// vale se o caminho continua depois de `/`. Cada `mm..` tem uma subpasta `m` com arquivo
+    /// próprio, para que abrir `m/m` no lugar de `mm` dê um resultado diferente, não um erro.
+    /// Caracterização: o resultado tem de ser o mesmo de abrir cada pasta da raiz.
+    #[test]
+    fn every_file_is_found_through_backtracking_deeper_than_the_open_chain() {
+        let tmp = TempDir::new();
+        let mut expected: Vec<String> = Vec::new();
+        let mut put = |rel: String| {
+            write(tmp.path(), &rel, b"x");
+            expected.push(rel);
+        };
+        let mut dir = String::new();
+        for level in 0..40 {
+            dir = if dir.is_empty() {
+                format!("n{level}")
+            } else {
+                format!("{dir}/n{level}")
+            };
+            put(format!("{dir}/f{level}.md"));
+            put(format!("{dir}/s{level}/x.md"));
+        }
+        for len in 1..=5 {
+            let m = "m".repeat(len);
+            put(format!("{m}/own{len}.md"));
+            put(format!("{m}/m/u{len}.md"));
+        }
+        expected.sort();
+        let scan = scan_class(Class::Vault, tmp.path()).unwrap();
+        let found: Vec<String> = paths(&scan).iter().map(ToString::to_string).collect();
+        assert_eq!(found, expected);
+        assert!(scan.skipped.is_empty(), "{:?}", scan.skipped);
     }
 
     #[test]
