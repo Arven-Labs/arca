@@ -248,8 +248,7 @@ fn measure_scan_cost() {
         let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
         writeln!(file, "{out}").unwrap();
     }
-    assert!(
-        premise_errors.is_empty(),
-        "a premissa não vale: {premise_errors:#?}\n{out}"
-    );
+    // Falha de propósito: o `cargo test` captura a saída de um teste verde e o summary não chega
+    // ao log. Medição descartável, o PR nunca é mesclado.
+    panic!("MEDICAO (premissas violadas: {premise_errors:#?})\n{out}");
 }
