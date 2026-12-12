@@ -120,8 +120,9 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
     // comprimento do caminho **relativo** (o do manifest) limita a profundidade a ~2048 níveis.
     // Cada pasta pendente leva o que o manifest já recusa nos componentes dela (`PathPrefix`),
     // calculado uma vez ao empilhar: por arquivo só o nome é validado, e não o caminho inteiro
-    // (~3 KB em árvore funda; `validate_path` era 81 a 84% do tempo do scan no arca#449: build
-    // debug, runner compartilhado, 1 medição por caso, 1.500 níveis com as folhas no fundo).
+    // (~3 KB em árvore funda). No arca#449 `validate_path` rodado à parte sobre os N caminhos
+    // custou 81 a 84% do tempo do `scan_class` (build debug, runner compartilhado, 1 medição por
+    // caso, 1.500 níveis com as folhas no fundo); não é fração perfilada de dentro do scan.
     let mut stack = vec![(String::new(), PathPrefix::root())];
     let mut chain: Vec<(String, Folder)> = Vec::new();
     // a raiz, fora da cadeia (que a despeja): referência dos `statat` que conferem os ancestrais
@@ -174,8 +175,9 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
                         skip(&mut scan, rel, "file too large");
                     } else {
                         let verdict = validated.check(&rel, name);
-                        // nos testes cada arquivo do scan confere com a regra do caminho inteiro:
-                        // uma fase nova em `check_path` sem `PathPrefix` derruba a suíte aqui
+                        // só nos testes UNITÁRIOS (os de `tests/` compilam a lib sem `cfg(test)`):
+                        // cada arquivo varrido confere com a regra do caminho inteiro. Rede
+                        // parcial: só cai se algum teste varrer um arquivo que a fase nova recusa
                         #[cfg(test)]
                         assert_eq!(verdict, crate::manifest::validate_path(&rel), "{rel:?}");
                         match verdict {
@@ -407,10 +409,11 @@ mod tests {
         }
     }
 
-    /// P-45 (3): o tamanho que `PathPrefix::check` mede é o do caminho inteiro (pasta, `/` e nome).
-    /// Pastas com 4094 bytes de caminho: o arquivo `a` fica em 4096 (entra) e `ab` em 4097 (pulado
-    /// com "too long"). Sem o `/` na conta, ou só com o nome, `ab` entraria e o `seal` quebraria o
-    /// snapshot inteiro ao validar o manifest.
+    /// P-45 (3): pastas com 4094 bytes de caminho: o arquivo `a` fica em 4096 (entra) e `ab` em
+    /// 4097 (pulado com "too long"). O que a asserção PRÓPRIA deste teste prende: a ligação do
+    /// veredito com `skipped` (o motivo e o caminho) e a borda da poda de pasta (`rel.len() + 2 >`:
+    /// uma poda a mais esvaziaria `candidates`). Uma conta errada do tamanho dentro de `check` cai
+    /// antes, no `assert_eq!` do scan contra `validate_path`, não aqui.
     #[cfg(unix)]
     #[test]
     fn a_file_one_byte_over_the_manifest_limit_is_skipped_with_its_own_reason() {

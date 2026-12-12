@@ -223,10 +223,12 @@ fn is_forbidden_char(c: char) -> bool {
 /// `/` (`debug_assert!`; o scan também nunca os passa vazios). Com um caminho no lugar, `check`
 /// aceitaria `x/CON`, que `validate_path` recusa.
 ///
-/// **Acoplamento com `check_path`:** a regra existe nas duas. Uma fase nova em `check_path` tem de
-/// entrar aqui; o `scan` confere cada arquivo contra `validate_path` nos testes (`cfg(test)`), e é
-/// isso que faz a falta aparecer.
-#[derive(Clone, Copy, Debug)]
+/// **Acoplamento com `check_path`:** a regra existe nas duas, e nada garante que andem juntas. Uma
+/// fase nova em `check_path` tem de entrar aqui à mão. A rede é parcial: nos testes UNITÁRIOS o
+/// `scan` confere cada arquivo que varre contra `validate_path` (`cfg(test)`), então a falta só
+/// aparece se algum teste varrer um arquivo que a fase nova recusa; os testes de `tests/` compilam
+/// a lib sem `cfg(test)` e não passam por essa conferência.
+#[derive(Clone, Debug)]
 pub(crate) struct PathPrefix {
     forbidden: bool,
     format_char: bool,
@@ -267,7 +269,10 @@ impl PathPrefix {
     /// que o chamador possa errar.
     pub(crate) fn check(&self, rel: &str, name: &str) -> Result<(), Error> {
         debug_assert!(!name.contains('/'), "um nome, não um caminho");
-        debug_assert!(rel.ends_with(name), "`rel` termina no `name`");
+        debug_assert!(
+            rel == name || rel.strip_suffix(name).is_some_and(|p| p.ends_with('/')),
+            "`rel` é `<pasta>/<name>` ou o próprio `name`"
+        );
         if rel.is_empty() {
             return Err(Error::InvalidPath("empty"));
         }
@@ -673,6 +678,7 @@ mod tests {
             ("=", "\u{338}"),
             ("dir", "=\u{338}"),
             ("e\u{316}", "\u{301}"),
+            ("dir", "e\u{316}\u{301}"), // já é NFC sem o `/` (ordem canônica): aceito também
             // duas falhas: vence a fase de menor número, e na fase 6 o componente da pasta vem antes
             ("a\u{202E}b", "a:b"),
             ("a:b", "x\u{200B}"),
@@ -728,9 +734,9 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
         // premissa da tabela: aceitos de verdade (piso exato: 8 sentinelas, 2 com marca depois do
-        // `/`, o componente de 255 bytes em pasta e em nome, o caminho de 4096 bytes e os 5
-        // pares que só compõem sem o `/`) e todos os motivos que o scan pode dar
-        assert_eq!(accepted, 18, "aceitos");
+        // `/`, o componente de 255 bytes em pasta e em nome, o caminho de 4096 bytes, os 5 pares
+        // com `/` e o irmão `e◌̖◌́` sem `/`, que já é NFC) e todos os motivos que o scan pode dar
+        assert_eq!(accepted, 19, "aceitos");
         for reason in [
             "empty",
             "too long",

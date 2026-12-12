@@ -183,7 +183,7 @@ struct Row {
     /// O arquivo da ponta existe, é arquivo e tem 1 byte, lido pelo caminho relativo (nos casos
     /// em que o manifest recusa o caminho nem o kernel o resolve: vale "a árvore montou").
     leaf_found: bool,
-    /// O manifest aceitaria o caminho relativo (`validate_path`, o mesmo que o scan usa).
+    /// O manifest aceitaria o caminho relativo (`validate_path`, a regra do caminho inteiro; o scan a aplica por pasta e por nome, `PathPrefix`).
     manifest_accepts_path: bool,
     /// O caso quer que o manifest aceite o caminho do arquivo da ponta.
     fits_manifest: bool,
