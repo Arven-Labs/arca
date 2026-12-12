@@ -207,7 +207,12 @@ fn is_ancestor(ancestor: &str, path: &str) -> bool {
 /// disappeared") e o snapshot iria sem a subárvore (o `apply` dos outros dispositivos a removeria
 /// até o ciclo seguinte). Por isso o ancestral reusado é conferido contra o caminho por
 /// `Folder::is_still_at` (1 `statat` do caminho relativo a partir de `base`, dispositivo e inode),
-/// e a divergência é `NotFound`, como o scan antigo dava. Limite: só o ÚLTIMO componente do caminho
+/// e a divergência é `NotFound`, como o scan antigo dava. **Isso fecha só a janela DENTRO do scan:**
+/// um ancestral renomeado depois do scan (durante `read_file`, que lê e calcula o sha256 de todos os
+/// candidatos e reabre cada pasta por caminho) ou depois do último reuso dele ainda faz a subárvore
+/// virar `skipped` ("file disappeared") e sair do manifest, como já acontecia antes do #429; fechar
+/// isso é decisão do motor (aborto por muitos "file disappeared" sob uma pasta, ou carregar a
+/// entrada anterior), fora desta mudança. Limite: só o ÚLTIMO componente do caminho
 /// não segue link, então um ancestral NÃO imediato trocado por link para a mesma pasta passa; a
 /// leitura do arquivo (`NOFOLLOW`) o manda para `skipped`. A pasta que vai ser aberta é sempre
 /// aberta com `O_NOFOLLOW` a partir do pai.
@@ -556,6 +561,30 @@ mod tests {
             }
         }
         assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// LIMITE conhecido, fixado como caracterização: um ancestral NÃO imediato trocado por link para a
+    /// mesma pasta passa pela conferência (o `statat` segue link em componente intermediário; só o
+    /// último é `NOFOLLOW`), e o scan termina com o que listou pelos descritores originais. A
+    /// leitura do arquivo (`read_beneath`, `NOFOLLOW`) é quem o manda para `skipped`. Se a conferência
+    /// um dia pegar este caso (`openat2` com `RESOLVE_NO_SYMLINKS`), este teste passa a falhar de
+    /// propósito e vira o teste da melhoria.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_adjacent_ancestor_swapped_for_a_link_to_itself_is_a_known_limit() {
+        let tmp = TempDir::new();
+        for file in ["a/x/z/f.md", "a/x/w/g.md"] {
+            write(tmp.path(), file, b"x");
+        }
+        let root = tmp.path().to_path_buf();
+        let _hook = Hook::on(move |listed| {
+            if listed == "a/x" {
+                fs::rename(root.join("a"), root.join("a2")).unwrap();
+                std::os::unix::fs::symlink(root.join("a2"), root.join("a")).unwrap();
+            }
+        });
+        let scan = scan_class(Class::Vault, tmp.path()).unwrap();
+        assert_eq!(paths(&scan), ["a/x/w/g.md", "a/x/z/f.md"]);
     }
 
     /// Controle do teste acima, a mesma árvore sem mudar nada: o scan lista tudo. Caracterização.
