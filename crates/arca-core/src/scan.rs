@@ -29,7 +29,9 @@ thread_local!(static CHAIN_MAX: std::cell::Cell<usize> = const { std::cell::Cell
 // Só nos testes: chamado depois de listar cada pasta, com o caminho relativo dela. O teste o usa para
 // mudar o disco no meio do scan (renomear um ancestral cujas subpastas ainda estão pendentes).
 #[cfg(test)]
-thread_local!(static AFTER_LIST: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> = const { std::cell::RefCell::new(None) });
+type ListHook = Box<dyn FnMut(&str)>;
+#[cfg(test)]
+thread_local!(static AFTER_LIST: std::cell::RefCell<Option<ListHook>> = const { std::cell::RefCell::new(None) });
 
 /// Arquivo que entra no snapshot. O `Debug` não mostra o caminho de arquivo `secret` (P-46 3).
 #[derive(Clone, PartialEq, Eq)]
