@@ -489,6 +489,7 @@ pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
             Undo::RemoveFile { root, path } => {
                 if let (Ok(Some(folder)), Ok(name)) = (open_parent(&root, &path), name_of(&path)) {
                     let _ = folder.unlink(name);
+                    let _ = folder.rmdir(name);
                 }
             }
             Undo::RemoveDir { root, path } => {
