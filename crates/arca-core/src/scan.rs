@@ -16,7 +16,10 @@ use std::path::Path;
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Quantas pastas do caminho atual o scan mantém abertas ao mesmo tempo (P-45 item 3). O teto
-/// protege o `ulimit -n` (1024 por padrão) da profundidade do disco, que chega a ~2048 níveis.
+/// protege o `ulimit -n` (1024 por padrão) da profundidade do disco, que chega a ~2048 níveis. O
+/// scan usa até `OPEN_CHAIN` + 1 descritores (a cadeia e a listagem da pasta atual, que o
+/// `Dir::read_from` abre de novo): antes eram ~3. Um processo com menos que isso livre no `ulimit`
+/// falha o scan inteiro com `EMFILE`, a cada ciclo.
 const OPEN_CHAIN: usize = 32;
 
 // Só nos testes: o maior número de pastas que o scan manteve abertas ao mesmo tempo, nesta thread.
@@ -179,9 +182,19 @@ fn is_ancestor(ancestor: &str, path: &str) -> bool {
 /// aberto por último, no máximo `OPEN_CHAIN` pastas (as mais fundas): sem ancestral nela, reabre
 /// da raiz, como antes. A pasta aberta é a última de `chain`.
 ///
-/// Um ancestral em cache não é reaberto, então uma troca dele por link depois da listagem não é
-/// vista: o descritor continua na pasta original. A pasta que vai ser aberta é sempre aberta com
+/// Um ancestral em cache não é reaberto, então uma troca dele por link, ou um `rename` dele,
+/// depois da listagem não é visto: o descritor continua na pasta original. Antes o scan abortava
+/// (`NotFound`); agora os arquivos dessa subárvore saem do scan com o nome antigo e a leitura os
+/// manda para `skipped` ("file disappeared"), e a pasta com o nome novo não é varrida de novo
+/// (limite aberto, P-45 item 3: mesma corrida de um arquivo movido no meio do scan, mas por
+/// subárvore; não li como o merge trata `skipped`). A pasta que vai ser aberta é sempre aberta com
 /// `O_NOFOLLOW` a partir do pai.
+///
+/// Fora do Unix `open_child` abre por caminho e não tem essa garantia (nem o `open_beneath` de lá).
+///
+/// Custo: reabre da raiz (`n` aberturas) toda vez que a pasta seguinte não tem ancestral nos
+/// `OPEN_CHAIN` mais fundos, por exemplo um irmão raso depois de um ramo mais fundo que a cadeia:
+/// o ganho é ~`OPEN_CHAIN` vezes, não assintótico.
 fn open_in_chain<'a>(
     root: &Path,
     prefix: &str,
@@ -194,16 +207,20 @@ fn open_in_chain<'a>(
             chain.push((String::new(), Folder::open_beneath(root, Path::new(""))?));
         }
     }
+    // `is_ancestor` garante que o que está na cadeia é prefixo de `prefix`, por componente
+    debug_assert!(is_ancestor(&chain[chain.len() - 1].0, prefix));
     let known = chain[chain.len() - 1].0.len();
     let rest = prefix.get(known..).unwrap_or("").trim_start_matches('/');
     for part in rest.split('/').filter(|part| !part.is_empty()) {
+        // abre o lugar antes de abrir a filha: o pico é `OPEN_CHAIN` descritores, não +1 (o pai é
+        // o último, nunca o primeiro, porque `OPEN_CHAIN` > 1)
+        if chain.len() == OPEN_CHAIN {
+            chain.remove(0);
+        }
         let (rel, folder) = &chain[chain.len() - 1];
         let child = folder.open_child(OsStr::new(part))?;
         let rel = join(rel, part);
         chain.push((rel, child));
-        if chain.len() > OPEN_CHAIN {
-            chain.remove(0);
-        }
         #[cfg(test)]
         CHAIN_MAX.with(|max| max.set(max.get().max(chain.len())));
     }
@@ -409,6 +426,36 @@ mod tests {
         let found: Vec<String> = paths(&scan).iter().map(ToString::to_string).collect();
         assert_eq!(found, expected);
         assert!(scan.skipped.is_empty(), "{:?}", scan.skipped);
+    }
+
+    /// O formato que a cadeia NÃO resolve (auditoria do P-45 item 3, I-2): um prefixo fundo e,
+    /// debaixo dele, irmãos cujo ramo é mais fundo que `OPEN_CHAIN`. Depois de cada ramo a cadeia só
+    /// tem os 32 níveis do ramo, sem o pai do próximo irmão, e o scan reabre o prefixo da raiz. A
+    /// conta (hipótese até a rodada medir): descida 200 + 1ª pasta 1 + 40 do ramo, e 49 irmãos x
+    /// (201 + 40) = ~12.050; o scan antigo fazia ~473.000. O limite fixa o ganho de ~32x deste
+    /// formato e deixa dito que ele existe.
+    #[cfg(unix)]
+    #[test]
+    fn branches_deeper_than_the_open_chain_reopen_the_prefix_once_per_branch() {
+        const PREFIX: usize = 200;
+        const BRANCHES: usize = 50;
+        const BRANCH_DEPTH: usize = 40;
+        let tmp = TempDir::new();
+        let prefix = vec!["d"; PREFIX].join("/");
+        let branch = vec!["n"; BRANCH_DEPTH].join("/");
+        for i in 0..BRANCHES {
+            write(tmp.path(), &format!("{prefix}/s{i:02}/{branch}/f"), b"x");
+        }
+        let before = crate::dirfd::probe::opens();
+        let scan = scan_class(Class::Vault, tmp.path()).unwrap();
+        let opens = crate::dirfd::probe::opens() - before;
+        assert_eq!(scan.candidates.len(), BRANCHES, "candidatos");
+        assert!(scan.skipped.is_empty(), "{:?}", scan.skipped);
+        assert!(
+            opens <= 20_000,
+            "{opens} aberturas de subpasta para {} pastas",
+            PREFIX + BRANCHES * (1 + BRANCH_DEPTH)
+        );
     }
 
     #[test]
