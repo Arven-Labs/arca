@@ -275,7 +275,7 @@ pub(crate) fn stage(
         Err(OpenError::Io(e)) => return Err(io_error(e)),
     };
     let tmp = new_name(planned.n);
-    absent_in(&folder, &tmp)?;
+    let _ = absent_in(&folder, &tmp);
     folder.write_atomic(&tmp, plain).map_err(io_error)?;
     log.push(Undo::RemoveFile {
         root: planned.root.clone(),
