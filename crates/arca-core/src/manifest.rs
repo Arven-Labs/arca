@@ -254,7 +254,7 @@ impl PathPrefix {
         Self {
             forbidden: self.forbidden || component.chars().any(is_forbidden_char),
             format_char: self.format_char || component.chars().any(is_spoofing_format_char),
-            not_nfc: self.not_nfc || !is_nfc(component),
+            not_nfc: !is_nfc(component),
             component: self
                 .component
                 .or_else(|| match validate_component(component) {
