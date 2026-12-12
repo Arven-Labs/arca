@@ -252,7 +252,7 @@ impl PathPrefix {
     pub(crate) fn child(&self, component: &str) -> Self {
         debug_assert!(!component.contains('/'), "um componente, não um caminho");
         Self {
-            forbidden: self.forbidden || component.chars().any(is_forbidden_char),
+            forbidden: component.chars().any(is_forbidden_char),
             format_char: self.format_char || component.chars().any(is_spoofing_format_char),
             not_nfc: self.not_nfc || !is_nfc(component),
             component: self
