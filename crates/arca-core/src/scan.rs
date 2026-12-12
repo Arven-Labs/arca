@@ -20,8 +20,7 @@ pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 #[allow(dead_code)]
 const OPEN_CHAIN: usize = 32;
 
-/// Só nos testes: o maior número de pastas que o scan manteve abertas ao mesmo tempo, nesta
-/// thread.
+// Só nos testes: o maior número de pastas que o scan manteve abertas ao mesmo tempo, nesta thread.
 #[cfg(test)]
 thread_local!(static CHAIN_MAX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
