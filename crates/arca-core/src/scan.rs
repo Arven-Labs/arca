@@ -200,7 +200,10 @@ fn open_in_chain<'a>(
     prefix: &str,
     chain: &'a mut Vec<(String, Folder)>,
 ) -> Result<&'a Folder, OpenError> {
-    match chain.iter().rposition(|(rel, _)| is_ancestor(rel, prefix)) {
+    match chain
+        .iter()
+        .rposition(|(rel, _)| is_ancestor(rel, prefix) && rel.is_empty())
+    {
         Some(deepest) => chain.truncate(deepest + 1),
         None => {
             chain.clear();
