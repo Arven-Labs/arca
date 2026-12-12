@@ -215,9 +215,18 @@ fn is_forbidden_char(c: char) -> bool {
 /// caminho todo, então uma pasta NFD com um arquivo `a:b` dá "forbidden character".
 ///
 /// Separar em `/` não muda o NFC: `/` é starter (ccc 0) e não compõe com vizinho, então nenhum
-/// grupo de composição cruza a fronteira (o teste de equivalência prova, inclusive `e` + `/` +
-/// U+0301). Só vale para o scan, que nunca passa componente vazio nem `/` dentro de um nome.
-#[derive(Clone, Debug)]
+/// grupo de composição cruza a fronteira. O argumento vem das tabelas Unicode (o `/` não está em
+/// nenhuma decomposição canônica); os testes o EXERCEM, não o provam: a tabela de equivalência tem
+/// pares que só compõem sem o `/`, e um teste confere todos os escalares contra `is_nfc`.
+///
+/// **Contrato (só o scan o cumpre):** `name` e `component` são UM nome de entrada de pasta, sem
+/// `/` (`debug_assert!`; o scan também nunca os passa vazios). Com um caminho no lugar, `check`
+/// aceitaria `x/CON`, que `validate_path` recusa.
+///
+/// **Acoplamento com `check_path`:** a regra existe nas duas. Uma fase nova em `check_path` tem de
+/// entrar aqui; o `scan` confere cada arquivo contra `validate_path` nos testes (`cfg(test)`), e é
+/// isso que faz a falta aparecer.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct PathPrefix {
     forbidden: bool,
     format_char: bool,
@@ -239,24 +248,30 @@ impl PathPrefix {
 
     /// A pasta `component` dentro desta: herda tudo o que esta já falhava e soma só o componente.
     pub(crate) fn child(&self, component: &str) -> Self {
+        debug_assert!(!component.contains('/'), "um componente, não um caminho");
         Self {
             forbidden: self.forbidden || component.chars().any(is_forbidden_char),
             format_char: self.format_char || component.chars().any(is_spoofing_format_char),
             not_nfc: self.not_nfc || !is_nfc(component),
-            component: self.component.or(match validate_component(component) {
-                Err(Error::InvalidPath(reason)) => Some(reason),
-                _ => None,
-            }),
+            component: self
+                .component
+                .or_else(|| match validate_component(component) {
+                    Err(Error::InvalidPath(reason)) => Some(reason),
+                    _ => None,
+                }),
         }
     }
 
-    /// `validate_path` do arquivo `name` nesta pasta; `rel_len` é o tamanho em bytes do caminho
-    /// inteiro (pasta, `/` e nome), que o scan já tem.
-    pub(crate) fn check(&self, name: &str, rel_len: usize) -> Result<(), Error> {
-        if rel_len == 0 {
+    /// `validate_path(rel)`, onde `rel` é o caminho inteiro (pasta, `/` e `name`) e `name` é o
+    /// último componente. O tamanho de `rel` vem do próprio texto, para não haver um número solto
+    /// que o chamador possa errar.
+    pub(crate) fn check(&self, rel: &str, name: &str) -> Result<(), Error> {
+        debug_assert!(!name.contains('/'), "um nome, não um caminho");
+        debug_assert!(rel.ends_with(name), "`rel` termina no `name`");
+        if rel.is_empty() {
             return Err(Error::InvalidPath("empty"));
         }
-        if rel_len > MAX_PATH_BYTES {
+        if rel.len() > MAX_PATH_BYTES {
             return Err(Error::InvalidPath("too long"));
         }
         if self.forbidden || name.chars().any(is_forbidden_char) {
@@ -648,7 +663,24 @@ mod tests {
             ("ok/x/a:b/z", "ok.md"),
             ("ok/x/a\u{202E}b/z", "ok.md"),
             ("ok/cafe\u{301}/y/z", "ok.md"),
+            // composição que só acontece SEM o `/` (aceitos com ele, recusados por NFC sem ele)
+            ("\u{b47}", "\u{b3e}"),
+            ("dir", "\u{b47}\u{b3e}"),
+            ("\u{ac00}", "\u{11a8}"),
+            ("dir", "\u{ac00}\u{11a8}"),
+            ("\u{1100}", "\u{1161}"),
+            ("dir", "\u{1100}\u{1161}"),
+            ("=", "\u{338}"),
+            ("dir", "=\u{338}"),
+            ("e\u{316}", "\u{301}"),
             // duas falhas: vence a fase de menor número, e na fase 6 o componente da pasta vem antes
+            ("a\u{202E}b", "a:b"),
+            ("a:b", "x\u{200B}"),
+            ("a:\u{202E}", "ok.md"),
+            ("cafe\u{301}", "a\u{200B}b"),
+            ("a\u{200B}b", "e\u{301}"),
+            ("CON/a.", "ok.md"),
+            ("a./CON", "ok.md"),
             ("e\u{301}", "a:b"),
             ("CON", "a\u{200B}b"),
             ("CON", "e\u{301}"),
@@ -664,6 +696,8 @@ mod tests {
             // caminho inteiro em 4096 e em 4097 bytes
             (long_folder_ok.as_str(), "x"),
             (long_folder_over.as_str(), "x"),
+            // "too long" vence as outras fases: 4094 + `/` + `x:` = 4097 bytes e um `:`
+            (long_folder_ok.as_str(), "x:"),
         ]
         .iter()
         .map(|(f, n)| (f.to_string(), n.to_string()))
@@ -678,7 +712,7 @@ mod tests {
         for (folder, name) in prefix_cases() {
             let rel = join_rel(&folder, &name);
             let expected = validate_path(&rel);
-            let got = prefix_of(&folder).check(&name, rel.len());
+            let got = prefix_of(&folder).check(&rel, &name);
             match &expected {
                 Ok(()) => accepted += 1,
                 Err(Error::InvalidPath(reason)) => {
@@ -693,8 +727,10 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
-        // premissa da tabela: aceitos de verdade e todos os motivos que o scan pode dar
-        assert!(accepted >= 8, "só {accepted} aceitos");
+        // premissa da tabela: aceitos de verdade (piso exato: 8 sentinelas, 2 com marca depois do
+        // `/`, o componente de 255 bytes em pasta e em nome, o caminho de 4096 bytes e os 5
+        // pares que só compõem sem o `/`) e todos os motivos que o scan pode dar
+        assert_eq!(accepted, 18, "aceitos");
         for reason in [
             "empty",
             "too long",
@@ -709,6 +745,32 @@ mod tests {
         ] {
             assert!(reasons.contains(reason), "a tabela não exerce {reason:?}");
         }
+    }
+
+    /// O argumento de `PathPrefix`: um `/` ao lado de qualquer escalar não muda se ele está em NFC.
+    /// Confere todos os escalares Unicode, antes e depois do `/`.
+    #[test]
+    fn a_slash_next_to_any_scalar_never_changes_nfc() {
+        let mut wrong = Vec::new();
+        let mut buf = String::new();
+        for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            if c == '/' {
+                continue;
+            }
+            buf.clear();
+            buf.push(c);
+            let alone = is_nfc(&buf);
+            buf.clear();
+            buf.extend(['e', '/', c]);
+            let after = is_nfc(&buf);
+            buf.clear();
+            buf.extend([c, '/', 'e']);
+            let before = is_nfc(&buf);
+            if after != alone || before != alone {
+                wrong.push(format!("U+{:04X}: {alone} {after} {before}", u32::from(c)));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     // ---------- validate_path ----------

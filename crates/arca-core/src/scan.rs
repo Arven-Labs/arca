@@ -120,7 +120,8 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
     // comprimento do caminho **relativo** (o do manifest) limita a profundidade a ~2048 níveis.
     // Cada pasta pendente leva o que o manifest já recusa nos componentes dela (`PathPrefix`),
     // calculado uma vez ao empilhar: por arquivo só o nome é validado, e não o caminho inteiro
-    // (~3 KB em árvore funda, 82 a 84% do tempo do scan, medido no arca#449).
+    // (~3 KB em árvore funda; `validate_path` era 81 a 84% do tempo do scan no arca#449: build
+    // debug, runner compartilhado, 1 medição por caso, 1.500 níveis com as folhas no fundo).
     let mut stack = vec![(String::new(), PathPrefix::root())];
     let mut chain: Vec<(String, Folder)> = Vec::new();
     // a raiz, fora da cadeia (que a despeja): referência dos `statat` que conferem os ancestrais
@@ -172,7 +173,12 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
                     } else if len > MAX_FILE_BYTES {
                         skip(&mut scan, rel, "file too large");
                     } else {
-                        match validated.check(name, rel.len()) {
+                        let verdict = validated.check(&rel, name);
+                        // nos testes cada arquivo do scan confere com a regra do caminho inteiro:
+                        // uma fase nova em `check_path` sem `PathPrefix` derruba a suíte aqui
+                        #[cfg(test)]
+                        assert_eq!(verdict, crate::manifest::validate_path(&rel), "{rel:?}");
+                        match verdict {
                             Ok(()) => scan.candidates.push(Candidate {
                                 class,
                                 path: rel,
@@ -399,6 +405,57 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    /// P-45 (3): o tamanho que `PathPrefix::check` mede é o do caminho inteiro (pasta, `/` e nome).
+    /// Pastas com 4094 bytes de caminho: o arquivo `a` fica em 4096 (entra) e `ab` em 4097 (pulado
+    /// com "too long"). Sem o `/` na conta, ou só com o nome, `ab` entraria e o `seal` quebraria o
+    /// snapshot inteiro ao validar o manifest.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_one_byte_over_the_manifest_limit_is_skipped_with_its_own_reason() {
+        use rustix::fs::{mkdirat, openat, Mode, OFlags, CWD};
+        let dir = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC;
+        // componentes de até 254 bytes, `/` entre eles, 4094 bytes ao todo (nunca sobra 1 byte)
+        let mut folders = Vec::new();
+        let mut rem = 4094_usize;
+        loop {
+            let mut take = rem.min(254);
+            if rem - take == 1 {
+                take -= 1;
+            }
+            folders.push("a".repeat(take));
+            rem -= take;
+            if rem == 0 {
+                break;
+            }
+            rem -= 1;
+        }
+        let folder_rel = folders.join("/");
+        assert_eq!(folder_rel.len(), 4094, "premissa: pasta de 4094 bytes");
+
+        let tmp = TempDir::new();
+        let mut fd = openat(CWD, tmp.path(), dir, Mode::empty()).unwrap();
+        for name in &folders {
+            mkdirat(&fd, name.as_str(), Mode::RWXU).unwrap();
+            fd = openat(&fd, name.as_str(), dir, Mode::empty()).unwrap();
+        }
+        for file in ["a", "ab"] {
+            openat(
+                &fd,
+                file,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .unwrap();
+        }
+
+        let scan = scan_class(Class::Vault, tmp.path()).unwrap();
+        let at_limit = format!("{folder_rel}/a");
+        let over = format!("{folder_rel}/ab");
+        assert_eq!((at_limit.len(), over.len()), (4096, 4097), "premissa");
+        assert_eq!(paths(&scan), [at_limit.as_str()], "candidatos");
+        assert_eq!(reasons(&scan), [(over.as_str(), "too long")], "pulados");
     }
 
     const DEPTH: usize = 1500;
