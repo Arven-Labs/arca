@@ -201,8 +201,6 @@ mod imp {
 
         /// Uma subpasta direta desta pasta, com `O_NOFOLLOW` (um componente por chamada, como em
         /// `open_beneath`): link ou arquivo é `NotAFolder`.
-        // esqueleto (P-45 3): o scan passa a usá-la na implementação; este `allow` sai junto
-        #[allow(dead_code)]
         pub(crate) fn open_child(&self, name: &OsStr) -> Result<Folder, OpenError> {
             Ok(Folder {
                 fd: open_subfolder(&self.fd, name)?,
@@ -464,8 +462,6 @@ mod imp {
         }
 
         /// Uma subpasta direta desta pasta (fora do Unix, sem a garantia contra link trocado).
-        // esqueleto (P-45 3): o scan passa a usá-la na implementação; este `allow` sai junto
-        #[allow(dead_code)]
         pub(crate) fn open_child(&self, name: &std::ffi::OsStr) -> Result<Folder, OpenError> {
             super::probe::count_open();
             let path = self.path.join(name);

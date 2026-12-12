@@ -6,6 +6,7 @@ use crate::apply::is_reserved_name;
 use crate::dirfd::{Folder, ListedKind, OpenError};
 use crate::error::Error;
 use crate::manifest::{validate_path, Class, MAX_PATH_BYTES};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -16,8 +17,6 @@ pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Quantas pastas do caminho atual o scan mantém abertas ao mesmo tempo (P-45 item 3). O teto
 /// protege o `ulimit -n` (1024 por padrão) da profundidade do disco, que chega a ~2048 níveis.
-// esqueleto: o scan passa a usá-la na implementação; este `allow` sai junto
-#[allow(dead_code)]
 const OPEN_CHAIN: usize = 32;
 
 // Só nos testes: o maior número de pastas que o scan manteve abertas ao mesmo tempo, nesta thread.
@@ -100,15 +99,19 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
             reason,
         });
     };
-    // Pilha em vez de recursão: a profundidade vem do disco. Cada pasta é aberta a partir da raiz,
-    // um componente por vez, e lida pelo descritor: nenhum caminho absoluto chega ao kernel, então
-    // o `PATH_MAX` não limita o caminho absoluto (P-45 item 3). Guardar só o caminho relativo (e
-    // não os descritores dos pais) mantém poucos descritores abertos (a pasta, a listagem e, na
-    // descida, o pai), sem crescer com o disco; o custo é reabrir os ancestrais de cada pasta. O
-    // teto de comprimento do caminho **relativo** (o do manifest) limita isso a ~2048 níveis.
+    // Pilha em vez de recursão: a profundidade vem do disco. Cada pasta é aberta por descritor, um
+    // componente por vez (`openat` com `O_NOFOLLOW`), e lida pelo descritor: nenhum caminho
+    // absoluto chega ao kernel, então o `PATH_MAX` não limita o caminho absoluto (P-45 item 3). A
+    // pilha guarda só o caminho relativo das pastas pendentes (não cresce em descritores com o
+    // disco); os descritores abertos são os do caminho atual, `chain`, no máximo `OPEN_CHAIN`.
+    // Como a pilha é LIFO, a próxima pasta quase sempre é filha ou irmã da última: o pai está na
+    // cadeia e custa 1 `openat`, em vez de reabrir os ancestrais da raiz (custo pastas x
+    // profundidade, 80 s para 40 mil pastas a 1.500 níveis, medido na Sessão 180). O teto de
+    // comprimento do caminho **relativo** (o do manifest) limita a profundidade a ~2048 níveis.
     let mut stack = vec![String::new()];
+    let mut chain: Vec<(String, Folder)> = Vec::new();
     while let Some(prefix) = stack.pop() {
-        let folder = Folder::open_beneath(root, Path::new(&prefix)).map_err(|e| match e {
+        let folder = open_in_chain(root, &prefix, &mut chain).map_err(|e| match e {
             // uma pasta vista na listagem virou link ou arquivo antes de abrir: nunca se segue
             OpenError::NotAFolder => io::Error::from(io::ErrorKind::NotADirectory),
             OpenError::Io(e) => e,
@@ -159,6 +162,52 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
     scan.candidates.sort_by(|a, b| a.path.cmp(&b.path));
     scan.skipped.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(scan)
+}
+
+/// `ancestor` (caminho relativo, `""` é a raiz) é `path` ou uma pasta acima dele. Compara por
+/// componente: `a` não é ancestral de `ab`.
+fn is_ancestor(ancestor: &str, path: &str) -> bool {
+    ancestor.is_empty()
+        || path == ancestor
+        || path
+            .strip_prefix(ancestor)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Abre `prefix` reusando a pasta aberta mais funda de `chain` que é ancestral dele; o que falta
+/// desce com `open_child`, um componente por vez e sem seguir link. A cadeia guarda o caminho
+/// aberto por último, no máximo `OPEN_CHAIN` pastas (as mais fundas): sem ancestral nela, reabre
+/// da raiz, como antes. A pasta aberta é a última de `chain`.
+///
+/// Um ancestral em cache não é reaberto, então uma troca dele por link depois da listagem não é
+/// vista: o descritor continua na pasta original. A pasta que vai ser aberta é sempre aberta com
+/// `O_NOFOLLOW` a partir do pai.
+fn open_in_chain<'a>(
+    root: &Path,
+    prefix: &str,
+    chain: &'a mut Vec<(String, Folder)>,
+) -> Result<&'a Folder, OpenError> {
+    match chain.iter().rposition(|(rel, _)| is_ancestor(rel, prefix)) {
+        Some(deepest) => chain.truncate(deepest + 1),
+        None => {
+            chain.clear();
+            chain.push((String::new(), Folder::open_beneath(root, Path::new(""))?));
+        }
+    }
+    let known = chain[chain.len() - 1].0.len();
+    let rest = prefix.get(known..).unwrap_or("").trim_start_matches('/');
+    for part in rest.split('/').filter(|part| !part.is_empty()) {
+        let (rel, folder) = &chain[chain.len() - 1];
+        let child = folder.open_child(OsStr::new(part))?;
+        let rel = join(rel, part);
+        chain.push((rel, child));
+        if chain.len() > OPEN_CHAIN {
+            chain.remove(0);
+        }
+        #[cfg(test)]
+        CHAIN_MAX.with(|max| max.set(max.get().max(chain.len())));
+    }
+    Ok(&chain[chain.len() - 1].1)
 }
 
 fn join(prefix: &str, name: &str) -> String {
