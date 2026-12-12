@@ -205,7 +205,7 @@ pub(crate) fn plan(items: Vec<Item>) -> Result<(Vec<Planned>, usize), EngineErro
             (Kind::Update, Some(sha)) if Some(sha) == from_sha => true,
             (Kind::Update, Some(sha)) if Some(sha) == to_sha => false,
             (Kind::Remove, None) => false,
-            (Kind::Remove, Some(sha)) if Some(sha) == from_sha => true,
+            (Kind::Remove, Some(sha)) if Some(sha) == from_sha => false,
             _ => return Err(EngineError::LocalChanges),
         };
         if run {
