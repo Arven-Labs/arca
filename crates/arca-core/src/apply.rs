@@ -1109,8 +1109,9 @@ mod tests {
     /// Limite conhecido, sem teste: pasta no lugar do `.arca-new-N`. O `commit` recusa com
     /// `LocalChanges`, mas o desfazer (`Undo::RemoveFile` -> `Folder::unlink`, `unlinkat` sem
     /// `AT_REMOVEDIR`, erro ignorado em `undo_all`) não a remove; o `apply` seguinte tropeça em
-    /// `absent_in` -> `Io(AlreadyExists)` (lido no código, não reproduzido). Anterior a este PR;
-    /// fora do modelo de ameaça (mesmo usuário).
+    /// `absent_in` -> `Io(AlreadyExists)` (provado em
+    /// `a_folder_swapped_for_the_new_file_survives_the_undo_and_blocks_the_next_stage`). Anterior
+    /// a este PR; fora do modelo de ameaça (mesmo usuário).
     #[cfg(unix)]
     #[test]
     fn commit_refuses_a_new_file_replaced_by_a_link() {
@@ -1134,6 +1135,76 @@ mod tests {
 
             if fs::read(&target).ok().as_deref() != Some(MANIFEST) {
                 errors.push(format!("{case}: o arquivo de fora foi mexido"));
+            }
+        }
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// Caracterização (P-46 5, limite provado, sem rodada vermelha: descreve o código que já
+    /// existe): uma **pasta** no lugar do `.arca-new-0` depois do `stage`. O `commit` recusa com
+    /// `LocalChanges`, mas o desfazer não a remove (`Undo::RemoveFile` -> `Folder::unlink`,
+    /// `unlinkat` sem `REMOVEDIR`, erro ignorado em `undo_all`), nem toca no que há dentro dela;
+    /// o `stage` seguinte do mesmo item para em `absent_in` com `Io(AlreadyExists)`. Fora do modelo
+    /// de ameaça (mesmo usuário), sem perda de dado; a saída é remover a pasta à mão.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_for_the_new_file_survives_the_undo_and_blocks_the_next_stage() {
+        let mut errors: Vec<String> = Vec::new();
+        for kind in [Kind::Create, Kind::Update] {
+            for inside in [false, true] {
+                let case = format!(
+                    "{kind:?} / pasta {}",
+                    if inside { "com arquivo" } else { "vazia" }
+                );
+                let dir = TempDir::new();
+                let root = dir.path();
+                let (p, mut log) = staged(kind, root);
+                let tmp = root.join(".arca-new-0");
+                // premissa: o `stage` deixou o `.arca-new-0` como arquivo; a troca o põe como pasta
+                assert!(fs::symlink_metadata(&tmp).unwrap().is_file(), "{case}");
+                fs::remove_file(&tmp).unwrap();
+                fs::create_dir(&tmp).unwrap();
+                if inside {
+                    fs::write(tmp.join("da-pessoa.md"), b"da pessoa").unwrap();
+                }
+                assert!(fs::symlink_metadata(&tmp).unwrap().is_dir(), "{case}");
+
+                let result = commit(&mut log, std::slice::from_ref(&p));
+                if result != Err(EngineError::LocalChanges) {
+                    errors.push(format!("{case}: commit devolveu {result:?}"));
+                }
+                if root.join("a.md").exists() && kind == Kind::Create {
+                    errors.push(format!("{case}: o destino recebeu algo"));
+                }
+                undo_all(log);
+
+                // a pasta continua, com o que a pessoa pôs dentro
+                if !fs::symlink_metadata(&tmp).is_ok_and(|m| m.is_dir()) {
+                    errors.push(format!("{case}: a pasta não continua depois do desfazer"));
+                }
+                let inside_names: Vec<&str> = if inside { vec!["da-pessoa.md"] } else { vec![] };
+                if names_in(&tmp) != inside_names {
+                    errors.push(format!("{case}: dentro da pasta {:?}", names_in(&tmp)));
+                }
+                // fora dela só o que havia antes do `stage` (o original, no `Update`)
+                let expected: Vec<&str> = match kind {
+                    Kind::Update => vec![".arca-new-0", "a.md"],
+                    _ => vec![".arca-new-0"],
+                };
+                if names_in(root) != expected {
+                    errors.push(format!("{case}: sobras {:?}", names_in(root)));
+                }
+                if kind == Kind::Update
+                    && fs::read(root.join("a.md")).ok().as_deref() != Some(&b"original"[..])
+                {
+                    errors.push(format!("{case}: o original não voltou"));
+                }
+
+                // o `stage` seguinte do mesmo item bate no nome ocupado, em `absent_in`
+                let next = stage(&mut Vec::new(), &p, MANIFEST);
+                if next != Err(EngineError::Io(io::ErrorKind::AlreadyExists)) {
+                    errors.push(format!("{case}: o stage seguinte devolveu {next:?}"));
+                }
             }
         }
         assert!(errors.is_empty(), "{errors:#?}");
