@@ -170,11 +170,7 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
 /// `ancestor` (caminho relativo, `""` é a raiz) é `path` ou uma pasta acima dele. Compara por
 /// componente: `a` não é ancestral de `ab`.
 fn is_ancestor(ancestor: &str, path: &str) -> bool {
-    ancestor.is_empty()
-        || path == ancestor
-        || path
-            .strip_prefix(ancestor)
-            .is_some_and(|rest| rest.starts_with('/'))
+    ancestor.is_empty() || path == ancestor || path.starts_with(ancestor)
 }
 
 /// Abre `prefix` reusando a pasta aberta mais funda de `chain` que é ancestral dele; o que falta
