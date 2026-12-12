@@ -17,14 +17,21 @@ pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Quantas pastas do caminho atual o scan mantém abertas ao mesmo tempo (P-45 item 3). O teto
 /// protege o `ulimit -n` (1024 por padrão) da profundidade do disco, que chega a ~2048 níveis. O
-/// scan usa até `OPEN_CHAIN` + 1 descritores (a cadeia e a listagem da pasta atual, que o
-/// `Dir::read_from` abre de novo): antes eram ~3. Um processo com menos que isso livre no `ulimit`
+/// scan usa até `OPEN_CHAIN` + 2 descritores (a cadeia, a raiz fixa que confere os ancestrais e a
+/// listagem da pasta atual, que o `Dir::read_from` abre de novo): antes eram ~3. Um processo com menos que isso livre no `ulimit`
 /// falha o scan inteiro com `EMFILE`, a cada ciclo.
 const OPEN_CHAIN: usize = 32;
 
 // Só nos testes: o maior número de pastas que o scan manteve abertas ao mesmo tempo, nesta thread.
 #[cfg(test)]
 thread_local!(static CHAIN_MAX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+// Só nos testes: chamado depois de listar cada pasta, com o caminho relativo dela. O teste o usa para
+// mudar o disco no meio do scan (renomear um ancestral cujas subpastas ainda estão pendentes).
+#[cfg(test)]
+type ListHook = Box<dyn FnMut(&str)>;
+#[cfg(test)]
+thread_local!(static AFTER_LIST: std::cell::RefCell<Option<ListHook>> = const { std::cell::RefCell::new(None) });
 
 /// Arquivo que entra no snapshot. O `Debug` não mostra o caminho de arquivo `secret` (P-46 3).
 #[derive(Clone, PartialEq, Eq)]
@@ -113,13 +120,25 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
     // comprimento do caminho **relativo** (o do manifest) limita a profundidade a ~2048 níveis.
     let mut stack = vec![String::new()];
     let mut chain: Vec<(String, Folder)> = Vec::new();
+    // a raiz, fora da cadeia (que a despeja): referência dos `statat` que conferem os ancestrais
+    let base = Folder::open_beneath(root, Path::new("")).map_err(|e| match e {
+        OpenError::NotAFolder => io::Error::from(io::ErrorKind::NotADirectory),
+        OpenError::Io(e) => e,
+    })?;
     while let Some(prefix) = stack.pop() {
-        let folder = open_in_chain(root, &prefix, &mut chain).map_err(|e| match e {
+        let folder = open_in_chain(root, &base, &prefix, &mut chain).map_err(|e| match e {
             // uma pasta vista na listagem virou link ou arquivo antes de abrir: nunca se segue
             OpenError::NotAFolder => io::Error::from(io::ErrorKind::NotADirectory),
             OpenError::Io(e) => e,
         })?;
-        for entry in folder.list()? {
+        let listed = folder.list()?;
+        #[cfg(test)]
+        AFTER_LIST.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook(&prefix);
+            }
+        });
+        for entry in listed {
             let name = entry.name;
             let Some(name) = name.to_str() else {
                 let lossy = name.to_string_lossy();
@@ -182,26 +201,46 @@ fn is_ancestor(ancestor: &str, path: &str) -> bool {
 /// aberto por último, no máximo `OPEN_CHAIN` pastas (as mais fundas): sem ancestral nela, reabre
 /// da raiz, como antes. A pasta aberta é a última de `chain`.
 ///
-/// Um ancestral em cache não é reaberto, então uma troca dele por link, ou um `rename` dele,
-/// depois da listagem não é visto: o descritor continua na pasta original. Antes o scan abortava
-/// (`NotFound`); agora os arquivos dessa subárvore saem do scan com o nome antigo e a leitura os
-/// manda para `skipped` ("file disappeared"), e a pasta com o nome novo não é varrida de novo
-/// (limite aberto, P-45 item 3: mesma corrida de um arquivo movido no meio do scan, mas por
-/// subárvore; não li como o merge trata `skipped`). A pasta que vai ser aberta é sempre aberta com
-/// `O_NOFOLLOW` a partir do pai.
+/// Um ancestral em cache não é reaberto, e o descritor continuaria na pasta original mesmo depois
+/// de um `rename`, de uma remoção ou de uma troca por outra pasta; sem conferência, os arquivos
+/// dessa subárvore sairiam do scan com o nome antigo, a leitura os mandaria para `skipped` ("file
+/// disappeared") e o snapshot iria sem a subárvore (o `apply` dos outros dispositivos a removeria
+/// até o ciclo seguinte). Por isso o ancestral reusado é conferido contra o caminho por
+/// `Folder::is_still_at` (1 `statat` do caminho relativo a partir de `base`, dispositivo e inode),
+/// e a divergência é `NotFound`, como o scan antigo dava. **Isso fecha só a janela DENTRO do scan:**
+/// um ancestral renomeado depois do scan (durante `read_file`, que lê e calcula o sha256 de todos os
+/// candidatos e reabre cada pasta por caminho) ou depois do último reuso dele ainda faz a subárvore
+/// virar `skipped` ("file disappeared") e sair do manifest, como já acontecia antes do #429; fechar
+/// isso é decisão do motor (aborto por muitos "file disappeared" sob uma pasta, ou carregar a
+/// entrada anterior), fora desta mudança. Limite: só o ÚLTIMO componente do caminho
+/// não segue link, então um ancestral NÃO imediato trocado por link para a mesma pasta passa; a
+/// leitura do arquivo (`NOFOLLOW`) o manda para `skipped`. A pasta que vai ser aberta é sempre
+/// aberta com `O_NOFOLLOW` a partir do pai.
 ///
-/// Fora do Unix `open_child` abre por caminho e não tem essa garantia (nem o `open_beneath` de lá).
+/// Fora do Unix `open_child` e a listagem abrem por caminho e reresolvem a cada uso: já falham.
 ///
 /// Custo: reabre da raiz (`n` aberturas) toda vez que a pasta seguinte não tem ancestral nos
 /// `OPEN_CHAIN` mais fundos, por exemplo um irmão raso depois de um ramo mais fundo que a cadeia:
 /// o ganho é ~`OPEN_CHAIN` vezes, não assintótico.
 fn open_in_chain<'a>(
     root: &Path,
+    base: &Folder,
     prefix: &str,
     chain: &'a mut Vec<(String, Folder)>,
 ) -> Result<&'a Folder, OpenError> {
     match chain.iter().rposition(|(rel, _)| is_ancestor(rel, prefix)) {
-        Some(deepest) => chain.truncate(deepest + 1),
+        Some(deepest) => {
+            chain.truncate(deepest + 1);
+            let (rel, folder) = &chain[deepest];
+            // a raiz (`""`) é a escolhida pelo consumidor e pode passar por links: não se confere
+            if !rel.is_empty()
+                && !folder
+                    .is_still_at(base, Path::new(rel))
+                    .map_err(OpenError::Io)?
+            {
+                return Err(OpenError::Io(io::ErrorKind::NotFound.into()));
+            }
+        }
         None => {
             chain.clear();
             chain.push((String::new(), Folder::open_beneath(root, Path::new(""))?));
@@ -456,6 +495,110 @@ mod tests {
             "{opens} aberturas de subpasta para {} pastas",
             PREFIX + BRANCHES * (1 + BRANCH_DEPTH)
         );
+    }
+
+    /// Liga o gancho de `AFTER_LIST` até o fim do teste (o `Drop` o desliga).
+    struct Hook;
+
+    impl Hook {
+        fn on(hook: impl FnMut(&str) + 'static) -> Hook {
+            AFTER_LIST.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+            Hook
+        }
+    }
+
+    impl Drop for Hook {
+        fn drop(&mut self) {
+            AFTER_LIST.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// Um ancestral que muda DEPOIS de listado, com subpastas ainda pendentes (P-45 item 3, I-1 do
+    /// auditor do #429): antes da cadeia de fds o scan reresolvia o caminho a cada pasta e abortava
+    /// com `NotFound`; com o descritor em cache ele seguiria na pasta movida e o snapshot sairia sem
+    /// a subárvore (o `apply` dos outros dispositivos a removeria). Cada caso monta a mudança no
+    /// gancho e afirma o erro EXATO, não só `is_err()`.
+    #[cfg(unix)]
+    #[test]
+    fn an_ancestor_that_changes_while_its_subfolders_are_pending_aborts_the_scan() {
+        // (nome do caso, árvore, pasta cujo fim de listagem dispara a mudança, a mudança)
+        type Change = fn(&Path);
+        let renamed: Change = |root| fs::rename(root.join("a"), root.join("a2")).unwrap();
+        let replaced: Change = |root| {
+            fs::rename(root.join("a"), root.join("a2")).unwrap();
+            fs::create_dir(root.join("a")).unwrap();
+        };
+        let cases: [(&str, &[&str], &str, Change); 3] = [
+            ("pai renomeado", &["a/x/f.md", "a/y/g.md"], "a", renamed),
+            (
+                "avô renomeado (o reusado é a/x)",
+                &["a/x/z/f.md", "a/x/w/g.md"],
+                "a/x",
+                renamed,
+            ),
+            (
+                "pai trocado por outra pasta",
+                &["a/x/f.md", "a/y/g.md"],
+                "a",
+                replaced,
+            ),
+        ];
+        let mut errors = Vec::new();
+        for (name, files, when, change) in cases {
+            let tmp = TempDir::new();
+            for file in files {
+                write(tmp.path(), file, b"x");
+            }
+            let root = tmp.path().to_path_buf();
+            let _hook = Hook::on(move |listed| {
+                if listed == when {
+                    change(&root);
+                }
+            });
+            match scan_class(Class::Vault, tmp.path()) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                other => errors.push(format!("{name}: {other:?}")),
+            }
+        }
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// LIMITE conhecido, fixado como caracterização: um ancestral NÃO imediato trocado por link para a
+    /// mesma pasta passa pela conferência (o `statat` segue link em componente intermediário; só o
+    /// último é `NOFOLLOW`), e o scan termina com o que listou pelos descritores originais. A
+    /// leitura do arquivo (`read_beneath`, `NOFOLLOW`) é quem o manda para `skipped`. Se a conferência
+    /// um dia pegar este caso (`openat2` com `RESOLVE_NO_SYMLINKS`), este teste passa a falhar de
+    /// propósito e vira o teste da melhoria.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_adjacent_ancestor_swapped_for_a_link_to_itself_is_a_known_limit() {
+        let tmp = TempDir::new();
+        for file in ["a/x/z/f.md", "a/x/w/g.md"] {
+            write(tmp.path(), file, b"x");
+        }
+        let root = tmp.path().to_path_buf();
+        let _hook = Hook::on(move |listed| {
+            if listed == "a/x" {
+                fs::rename(root.join("a"), root.join("a2")).unwrap();
+                std::os::unix::fs::symlink(root.join("a2"), root.join("a")).unwrap();
+            }
+        });
+        let scan = scan_class(Class::Vault, tmp.path()).unwrap();
+        assert_eq!(paths(&scan), ["a/x/w/g.md", "a/x/z/f.md"]);
+    }
+
+    /// Controle do teste acima, a mesma árvore sem mudar nada: o scan lista tudo. Caracterização.
+    #[cfg(unix)]
+    #[test]
+    fn the_same_tree_without_a_change_is_scanned_whole() {
+        let tmp = TempDir::new();
+        for file in ["a/x/f.md", "a/y/g.md", "a/x/z/h.md"] {
+            write(tmp.path(), file, b"x");
+        }
+        let _hook = Hook::on(|_| {});
+        let scan = scan_class(Class::Vault, tmp.path()).unwrap();
+        assert_eq!(paths(&scan), ["a/x/f.md", "a/x/z/h.md", "a/y/g.md"]);
+        assert!(scan.skipped.is_empty(), "{:?}", scan.skipped);
     }
 
     #[test]

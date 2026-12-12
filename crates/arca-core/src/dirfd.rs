@@ -327,6 +327,31 @@ mod imp {
             })
         }
 
+        /// Esta pasta (o descritor) ainda é a que está em `relative`, a partir de `base`? Compara
+        /// dispositivo e inode do descritor com o do `statat` do caminho, que o kernel resolve de
+        /// uma vez (1 syscall, sem abrir descritor): um ancestral renomeado, removido ou trocado por
+        /// outra pasta dá `false`. `relative` é relativo a `base`, então o `PATH_MAX` só o limita pelo
+        /// comprimento relativo (<= 4094 no scan). Só o ÚLTIMO componente não segue link: um
+        /// ancestral intermediário trocado por link para a mesma pasta passa (limite escrito).
+        ///
+        /// Caminho longo demais para o sistema (`ENAMETOOLONG`: o `PATH_MAX` do Linux é 4096, o do
+        /// macOS e dos BSD é 1024, lido de memória e não conferido no SDK) é "não conferível" e
+        /// devolve `true`, como o scan era antes desta conferência. Abortar ali faria o scan falhar
+        /// TODA vez numa árvore funda, onde o #429 sem a conferência funcionava.
+        pub(crate) fn is_still_at(&self, base: &Folder, relative: &Path) -> io::Result<bool> {
+            let ours = fstat(&self.fd)?;
+            match statat(&base.fd, relative, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(there) => Ok(
+                    FileType::from_raw_mode(there.st_mode) == FileType::Directory
+                        && there.st_dev == ours.st_dev
+                        && there.st_ino == ours.st_ino,
+                ),
+                Err(e) if e == Errno::NAMETOOLONG => Ok(true),
+                Err(e) if e == Errno::NOENT || e == Errno::NOTDIR => Ok(false),
+                Err(e) => Err(e.into()),
+            }
+        }
+
         /// As entradas desta pasta (sem `.` e `..`), cada uma com o tipo visto por `statat` sem
         /// seguir link, na ordem do sistema de arquivos. Não monta caminho: `name` é só o
         /// componente, então o `PATH_MAX` não se aplica. Erro ao olhar uma entrada (inclusive uma
@@ -536,6 +561,12 @@ mod imp {
             })
         }
 
+        /// Fora do Unix a pasta é um caminho, que o `open_child` e a listagem reresolvem a cada uso:
+        /// um ancestral que mudou já falha ali, então não há o que conferir.
+        pub(crate) fn is_still_at(&self, _base: &Folder, _relative: &Path) -> io::Result<bool> {
+            Ok(true)
+        }
+
         /// Fora do Unix a listagem usa o caminho: o limite de caminho do sistema continua valendo.
         pub(crate) fn list(&self) -> io::Result<Vec<Listed>> {
             let mut listed = Vec::new();
@@ -620,6 +651,54 @@ mod tests {
         symlink(outside.path(), tmp.path().join("secret/oauth")).unwrap();
         let r = Folder::open_beneath(tmp.path(), Path::new("secret/oauth"));
         assert!(matches!(r, Err(OpenError::NotAFolder)));
+    }
+
+    /// `is_still_at` (P-45 item 3, I-1): a mesma pasta é `true`; renomeada, trocada por outra e
+    /// ausente são `false`; um caminho longo demais para o sistema não é conferível e devolve `true`
+    /// (o scan seguia assim antes da conferência), em vez de um erro que abortaria todo ciclo.
+    #[test]
+    fn is_still_at_tells_the_same_folder_from_a_moved_replaced_or_unreachable_one() {
+        let tmp = TempDir::new();
+        fs::create_dir_all(tmp.path().join("a/b")).unwrap();
+        let base = Folder::open_beneath(tmp.path(), Path::new("")).unwrap();
+        let held = Folder::open_beneath(tmp.path(), Path::new("a/b")).unwrap();
+        let mut errors = Vec::new();
+        let mut check = |case: &str, got: io::Result<bool>, want: bool| {
+            if !matches!(&got, Ok(g) if *g == want) {
+                errors.push(format!("{case}: {got:?}, esperava {want}"));
+            }
+        };
+
+        check(
+            "mesma pasta",
+            held.is_still_at(&base, Path::new("a/b")),
+            true,
+        );
+        let too_long = "d/".repeat(2100);
+        check(
+            "caminho de 4200 bytes",
+            held.is_still_at(&base, Path::new(&too_long)),
+            true,
+        );
+        fs::rename(tmp.path().join("a"), tmp.path().join("a2")).unwrap();
+        check(
+            "avô renomeado",
+            held.is_still_at(&base, Path::new("a/b")),
+            false,
+        );
+        fs::create_dir_all(tmp.path().join("a/b")).unwrap();
+        check(
+            "trocada por outra",
+            held.is_still_at(&base, Path::new("a/b")),
+            false,
+        );
+        fs::write(tmp.path().join("f"), b"x").unwrap();
+        check(
+            "arquivo no caminho",
+            held.is_still_at(&base, Path::new("f/b")),
+            false,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
     }
 
     #[test]
