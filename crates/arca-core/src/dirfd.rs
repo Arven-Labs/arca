@@ -343,7 +343,6 @@ mod imp {
             match statat(&base.fd, relative, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(there) => Ok(
                     FileType::from_raw_mode(there.st_mode) == FileType::Directory
-                        && there.st_dev == ours.st_dev
                         && there.st_ino == ours.st_ino,
                 ),
                 Err(e) if e == Errno::NAMETOOLONG => Ok(true),
