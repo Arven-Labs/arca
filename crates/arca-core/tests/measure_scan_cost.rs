@@ -76,7 +76,8 @@ fn build(root: &Path, case: &Case) {
         std::env::set_current_dir("a").unwrap();
     }
     for i in 0..case.tip_files {
-        fs::write(format!("f{i}"), b"1").unwrap();
+        // `t` não é dígito hex: `f0` colidiria com a folha `f0` (índice 240) dos casos M
+        fs::write(format!("t{i}"), b"1").unwrap();
     }
     for i in 0..case.leaves {
         let name = format!("{i:x}");
