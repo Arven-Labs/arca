@@ -214,7 +214,7 @@ fn open_in_chain<'a>(
     for part in rest.split('/').filter(|part| !part.is_empty()) {
         // abre o lugar antes de abrir a filha: o pico é `OPEN_CHAIN` descritores, não +1 (o pai é
         // o último, nunca o primeiro, porque `OPEN_CHAIN` > 1)
-        if chain.len() == OPEN_CHAIN {
+        if chain.len() > OPEN_CHAIN {
             chain.remove(0);
         }
         let (rel, folder) = &chain[chain.len() - 1];
