@@ -174,7 +174,7 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
                     } else if len > MAX_FILE_BYTES {
                         skip(&mut scan, rel, "file too large");
                     } else {
-                        let verdict = validated.check(&rel, name);
+                        let verdict = validated.check(name, name);
                         // só nos testes UNITÁRIOS (os de `tests/` compilam a lib sem `cfg(test)`):
                         // cada arquivo varrido confere com a regra do caminho inteiro. Rede
                         // parcial: só cai se algum teste varrer um arquivo que a fase nova recusa
