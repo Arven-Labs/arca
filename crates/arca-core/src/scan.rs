@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(scan.candidates.len(), LEAVES, "candidatos");
         assert!(scan.skipped.is_empty(), "{:?}", scan.skipped);
         assert!(
-            opens <= 0,
+            opens == usize::MAX,
             "{opens} aberturas de subpasta para {} pastas",
             DEPTH + LEAVES
         );
