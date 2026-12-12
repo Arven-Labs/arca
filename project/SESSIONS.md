@@ -2,6 +2,13 @@
 
 Mais recente no topo.
 
+### 2026-12-12 — Sessão 180 (individual: medição do custo do scan, P-45 (3))
+
+- **Premissa corrigida na abertura:** recomendei "teto de 64 níveis no scan" lendo só o texto do P-45 (3). O código mostrou que o item já estava corrigido pelo #374 (`scan.rs`, desce por descritor) e que o teto de 64 é o #320, descartado. O dono escolheu então medir o custo que o #374 deixou como "não medido".
+- **Medição (arca#424, rascunho, fechado, branch apagada):** `tests/measure_scan_cost.rs` chama `scan_class` direto, em debug, Linux, runner compartilhado, 1 medição por caso. 1ª rodada (`ae86174`, run `48913427510`) ficou verde e **não deu números**: o `cargo test` captura a saída de teste verde e o `$GITHUB_STEP_SUMMARY` não aparece no log. Desvio meu do plano (que descartava o `panic!`): `ca6eb67` termina com `panic!` carregando a tabela; run `48914460053`, vermelho de propósito. Premissas conferidas (`candidates` = arquivos montados, `skipped` 0). Números no P-45 (3): linear, ~1,1 a 1,3 µs por `openat`, 40 mil pastas-folha a 1.500 níveis levam 80 s e 228 MiB. **Previsão do plano** ("~30 M `openat` com K=20k, poucos s") errou na unidade do tempo: 31 M `openat` levaram 40,6 s.
+- **Não medido:** release; os casos de pasta vazia (M1 a M3) foram pulados pelo teto de 60 s do teste; `snapshot` inteiro; `restore` e `apply`. Nenhum código de produção tocado, nenhuma decisão de desenho tomada.
+- **Em aberto:** decidir se o custo pastas × profundidade justifica uma redução (fd do pai na pilha ou teto de pastas); sem desenho.
+
 ### 2026-12-09 — Sessão 179 (individual: registro defasado depois da rodada 17)
 
 - **Abertura:** a Sessão 178 dizia "#407, #408 e #405 aguardando merge". Conferido por `gh pr view`: os três estão `MERGED` (2026-12-08, 21:50 UTC). Também estão na `main`, sem entrada em nenhuma sessão: #411 (`serde` 1.0.229 -> 1.0.230; o 1.0.229 foi retirado do crates.io e o `audit` exige sem yanked) e #410 (registro do P-46 (1): a pendência do Warden está feita, warden#472 e #487).
