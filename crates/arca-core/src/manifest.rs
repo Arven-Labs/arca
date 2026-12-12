@@ -282,7 +282,7 @@ impl PathPrefix {
         if self.forbidden || name.chars().any(is_forbidden_char) {
             return Err(Error::InvalidPath("forbidden character"));
         }
-        if self.format_char || name.chars().any(is_spoofing_format_char) {
+        if name.chars().any(is_spoofing_format_char) {
             return Err(Error::InvalidPath("format character"));
         }
         if self.not_nfc || !is_nfc(name) {
