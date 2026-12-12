@@ -346,7 +346,6 @@ mod imp {
                         && there.st_dev == ours.st_dev
                         && there.st_ino == ours.st_ino,
                 ),
-                Err(e) if e == Errno::NAMETOOLONG => Ok(true),
                 Err(e) if e == Errno::NOENT || e == Errno::NOTDIR => Ok(false),
                 Err(e) => Err(e.into()),
             }
