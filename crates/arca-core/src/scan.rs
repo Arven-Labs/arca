@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(scan.candidates.len(), LEAVES, "candidatos");
         assert!(scan.skipped.is_empty(), "{:?}", scan.skipped);
         assert!(
-            opens <= 4_000,
+            opens <= 0,
             "{opens} aberturas de subpasta para {} pastas",
             DEPTH + LEAVES
         );
