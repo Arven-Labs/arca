@@ -233,10 +233,9 @@ fn open_in_chain<'a>(
             chain.truncate(deepest + 1);
             let (rel, folder) = &chain[deepest];
             // a raiz (`""`) é a escolhida pelo consumidor e pode passar por links: não se confere
-            if !rel.is_empty()
-                && !folder
-                    .is_still_at(base, Path::new(rel))
-                    .map_err(OpenError::Io)?
+            if !folder
+                .is_still_at(base, Path::new(rel))
+                .map_err(OpenError::Io)?
             {
                 return Err(OpenError::Io(io::ErrorKind::NotFound.into()));
             }
