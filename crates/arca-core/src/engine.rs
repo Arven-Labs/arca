@@ -2479,7 +2479,7 @@ async fn read_file(
         .map_err(|_| EngineError::Io(io::ErrorKind::Other))?;
     let reason = match read {
         Ok(data) => return Ok(Some(Zeroizing::new(data))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => "file disappeared",
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(io_error(e)),
         Err(e) if e.kind() == io::ErrorKind::InvalidInput => NOT_REGULAR,
         Err(e) => return Err(io_error(e)),
     };
