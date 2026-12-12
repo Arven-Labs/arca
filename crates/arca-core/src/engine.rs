@@ -7897,6 +7897,172 @@ mod tests {
         assert_eq!(rig.engine("pc").heads().await.unwrap().tips[0].id, id);
     }
 
+    // ---------- pasta renomeada entre o scan e a leitura (P-45 item 3, a1) ----------
+
+    /// `(arquivo-gatilho, de, para)`: renomeação a fazer no meio do scan.
+    #[cfg(unix)]
+    type Rename = (String, PathBuf, PathBuf);
+
+    /// Renomeações pendentes. O `ScanFilter` é um ponteiro de função sem captura e roda numa thread
+    /// de `spawn_blocking`, então o estado vai num `static` chaveado pelo gatilho: cada teste usa
+    /// uma pasta de nome próprio, e os testes em paralelo não se atropelam.
+    #[cfg(unix)]
+    static RENAMES: std::sync::Mutex<Vec<Rename>> = std::sync::Mutex::new(Vec::new());
+
+    /// Aceita tudo, mas na 1ª vez que vê o gatilho de uma renomeação registrada a executa: o scan
+    /// já listou a pasta do gatilho e não tem subpasta pendente (a conferência do I-1 não
+    /// aborta), então só a leitura percebe. A renomeação roda fora do `lock`, para um `unwrap`
+    /// que falhe não envenená-lo para os outros testes.
+    #[cfg(unix)]
+    fn rename_on_trigger(rel: &str) -> bool {
+        let hit = {
+            let mut renames = RENAMES.lock().unwrap();
+            let at = renames.iter().position(|(trigger, ..)| trigger == rel);
+            at.map(|i| renames.remove(i))
+        };
+        if let Some((_, from, to)) = hit {
+            fs::rename(from, to).unwrap();
+        }
+        true
+    }
+
+    /// Um dispositivo que já sincronizou o v1 e, no v2, tem a pasta `<dir>` renomeada para
+    /// `<dir>_novo` entre o scan e a leitura. `keep.md` fica de fora da pasta.
+    #[cfg(unix)]
+    struct Raced {
+        rig: Rig,
+        eng: Engine<Backend>,
+        work: PathBuf,
+        /// O outro dispositivo, com a cópia do que o v1 tinha.
+        other: PathBuf,
+        v1: ObjectId,
+        v2: ObjectId,
+        v2_manifest: Manifest,
+        v2_skipped: Vec<Skipped>,
+    }
+
+    #[cfg(unix)]
+    async fn raced(dir: &str) -> Raced {
+        let rig = Rig::new();
+        let work = rig.dir("work");
+        let (x, y) = (format!("{dir}/x.md"), format!("{dir}/y.md"));
+        for (path, data) in [
+            ("keep.md", b"k" as &[u8]),
+            (x.as_str(), b"x"),
+            (y.as_str(), b"y"),
+        ] {
+            write(&work, path, data);
+        }
+        let eng = rig
+            .engine("pc")
+            .with_scan_filter(Class::Vault, rename_on_trigger);
+        let (v1, first, ..) = created(eng.snapshot(&vault_only(&work), 1).await.unwrap());
+        // premissa: o v1 tem os 3 arquivos, e o outro dispositivo tem a cópia deles
+        assert_eq!(first.files.len(), 3);
+        let other = rig.tmp.path().join("other");
+        copy_dir(&work, &other);
+        assert!(other.join(&x).exists());
+
+        RENAMES
+            .lock()
+            .unwrap()
+            .push((x, work.join(dir), work.join(format!("{dir}_novo"))));
+        let (v2, v2_manifest, _, v2_skipped) =
+            created(eng.snapshot(&vault_only(&work), 2).await.unwrap());
+        // o efeito existe: a pasta mudou de nome no meio do scan, com os arquivos dentro
+        assert!(!work.join(dir).exists());
+        assert!(work.join(format!("{dir}_novo/x.md")).exists());
+        Raced {
+            rig,
+            eng,
+            work,
+            other,
+            v1,
+            v2,
+            v2_manifest,
+            v2_skipped,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_renamed_between_the_scan_and_the_read_leaves_the_snapshot_without_its_files()
+    {
+        let r = raced("r1").await;
+        // sem erro, sem `r1/*` e sem `r1_novo/*` (o scan nunca viu o nome novo): só `keep.md`
+        assert_eq!(file_paths(&r.v2_manifest), ["keep.md"]);
+        let skipped: Vec<_> = r.v2_skipped.iter().map(|s| (&*s.path, s.reason)).collect();
+        assert_eq!(
+            skipped,
+            [
+                ("r1/x.md", "file disappeared"),
+                ("r1/y.md", "file disappeared")
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_other_device_loses_the_files_for_one_cycle_and_gets_them_back_on_the_next() {
+        let r = raced("r2").await;
+        let device_b = r.rig.engine("laptop");
+        let applied = device_b
+            .apply(Some(&r.v1), &r.v2, &vault_only(&r.other))
+            .await
+            .unwrap();
+        // o outro dispositivo apaga `r2/*` (o nome antigo sumiu do v2) e não tem `r2_novo/*`
+        assert_eq!(applied.removed, 2);
+        assert_eq!(
+            tree(&r.other),
+            BTreeMap::from([("keep.md".to_string(), b"k".to_vec())])
+        );
+        // o ciclo seguinte, sem corrida, traz os arquivos de volta
+        let (v3, ..) = created(r.eng.snapshot(&vault_only(&r.work), 3).await.unwrap());
+        device_b
+            .apply(Some(&r.v2), &v3, &vault_only(&r.other))
+            .await
+            .unwrap();
+        assert_eq!(tree(&r.other), tree(&r.work));
+        assert!(tree(&r.other).contains_key("r2_novo/x.md"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_device_with_a_local_edit_refuses_that_snapshot_and_touches_nothing() {
+        let r = raced("r3").await;
+        write(&r.other, "r3/x.md", b"editado aqui");
+        let before = tree(&r.other);
+        let device_b = r.rig.engine("laptop");
+        assert_eq!(
+            device_b
+                .apply(Some(&r.v1), &r.v2, &vault_only(&r.other))
+                .await
+                .map(|_| ()),
+            Err(EngineError::LocalChanges)
+        );
+        assert_eq!(tree(&r.other), before);
+    }
+
+    /// Controle: o mesmo filtro e o mesmo fluxo, sem renomeação registrada. Caracterização.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_same_scan_filter_without_the_rename_keeps_every_file() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        for path in ["keep.md", "r4/x.md", "r4/y.md"] {
+            write(&vault, path, b"1");
+        }
+        let eng = rig
+            .engine("pc")
+            .with_scan_filter(Class::Vault, rename_on_trigger);
+        created(eng.snapshot(&vault_only(&vault), 1).await.unwrap());
+        write(&vault, "keep.md", b"2");
+        let (_, manifest, _, skipped) =
+            created(eng.snapshot(&vault_only(&vault), 2).await.unwrap());
+        assert_eq!(file_paths(&manifest), ["keep.md", "r4/x.md", "r4/y.md"]);
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
     // ---------- restore ----------
 
     async fn snapshot_tree(rig: &Rig, vault: &Path) -> ObjectId {
