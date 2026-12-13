@@ -1316,7 +1316,7 @@ impl<S: BlobStore> Engine<S> {
         // gravado antes do `seal` (um blob novo, ou o `carried` recifrado da época nova): sem
         // isso o `seal` recusa sozinho sem deixar órfão, e o caso comum do Warden (nada mudou)
         // não paga a serialização nem a falsa recusa de uma ponta de outro dispositivo.
-        if old_tip.is_some() || survivors.iter().any(|s| s.existing.is_none()) {
+        if old_tip.is_some() || survivors.iter().any(|s| s.existing.is_some()) {
             self.snapshot_manifest(
                 prev.as_ref(),
                 now_ms,
