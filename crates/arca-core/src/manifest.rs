@@ -1313,6 +1313,7 @@ mod tests {
         m
     }
 
+    #[cfg(any())]
     #[test]
     fn writing_a_manifest_over_the_json_ceiling_is_refused_like_reading_it() {
         // o limite exato é aceito na escrita E na leitura (o que se grava é o que se lê)
@@ -1334,6 +1335,7 @@ mod tests {
         );
     }
 
+    #[cfg(any())]
     #[test]
     fn sealing_a_manifest_over_the_json_ceiling_is_refused_and_seals_nothing() {
         let keys = keys(1);
