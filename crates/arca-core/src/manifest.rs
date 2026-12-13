@@ -532,7 +532,7 @@ impl Manifest {
         serde_json::to_writer(out, self).map_err(|e| {
             // o único erro de E/S possível é o do `CappedWriter`: passou do teto
             if e.is_io() {
-                Error::ManifestTooLarge
+                Error::MergedManifestTooLarge
             } else {
                 Error::InvalidManifest("serialization failed")
             }
