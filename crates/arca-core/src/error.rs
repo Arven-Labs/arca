@@ -56,7 +56,7 @@ pub enum Error {
     /// diverge da lista final (um tamanho que cruzou uma casa decimal entre as passadas), do
     /// `seal` final, depois dos blobs. **Não cobre a leitura:** um manifest grande demais LIDO do
     /// armazenamento (`Manifest::from_slice`) continua `InvalidManifest("too large")`.
-    #[error("invalid manifest: {}", crate::manifest::MANIFEST_TOO_LARGE_TO_WRITE)]
+    #[error("{}", crate::manifest::MANIFEST_TOO_LARGE_TO_WRITE)]
     ManifestTooLarge,
     /// O mesmo erro quando quem estoura é a FUSÃO de duas pontas (`merge`): o texto não promete a
     /// saída de apagar arquivos, que o `merge` não tem.
