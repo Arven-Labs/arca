@@ -1151,6 +1151,29 @@ impl<S: BlobStore> Engine<S> {
             .await
     }
 
+    /// O manifest de um `snapshot` com `files`: cabeçalho derivado de `prev` (a ponta que ele
+    /// continua; sem ela é o 1º, `counter` 1 e `base_version` nulo). É o construtor ÚNICO do
+    /// manifest final e da projeção que confere o teto antes de gravar blobs (`build_snapshot`,
+    /// passo 3b): se os dois montassem o cabeçalho por conta própria, a projeção podia sair
+    /// menor que o final (`base_version` nulo custa 62 bytes a menos que um hash).
+    fn snapshot_manifest(
+        &self,
+        prev: Option<&Head>,
+        now_ms: u64,
+        files: Vec<FileEntry>,
+    ) -> Manifest {
+        Manifest {
+            format_version: FORMAT_VERSION as u16,
+            key_epoch: self.keys.epoch(),
+            base_version: prev.map(|h| Hash32(h.id.hash)),
+            merged_from: vec![],
+            counter: prev.map_or(1, |h| h.manifest.counter.saturating_add(1)),
+            device: self.device.clone(),
+            created_at: now_ms,
+            files,
+        }
+    }
+
     /// O miolo do `snapshot`: varre as pastas, envia os blobs que mudaram em relação a `prev` e
     /// grava o manifest novo (com as chaves deste `Engine`), por último. Quem chama já tem a
     /// trava do estado e já checou as pré-condições (`ensure_not_interrupted`, `guard`,
@@ -1284,31 +1307,34 @@ impl<S: BlobStore> Engine<S> {
         // tentativa) e só o `seal` do fim recusava, a cada ciclo do Warden: blobs órfãos sem fim
         // (arca#470). A projeção usa o que a 1ª passada já sabe (caminho, classe, sha256, tamanho)
         // e um blob de 64 hex fixos no lugar do que ainda não existe, mais as entradas das classes
-        // desligadas, que o manifest final também leva. O `to_vec` do `seal` continua sendo a regra
-        // que vale: a projeção só diverge se um arquivo cruzar uma casa decimal entre as passadas.
-        let projected = Manifest {
-            format_version: FORMAT_VERSION as u16,
-            key_epoch: self.keys.epoch(),
-            base_version: None,
-            merged_from: vec![],
-            counter: 0,
-            device: self.device.clone(),
-            created_at: now_ms,
-            files: carried
-                .iter()
-                .copied()
-                .cloned()
-                .chain(survivors.iter().map(|s| FileEntry {
-                    path: s.candidate.path.clone(),
-                    class: s.candidate.class,
-                    blob: Hash32([0; 32]),
-                    size: s.size,
-                    sha256: s.sha256,
-                }))
-                .collect(),
-        };
-        projected.ensure_fits()?;
-        drop(projected);
+        // desligadas, que o manifest final também leva. O cabeçalho vem do MESMO construtor do
+        // manifest final (`snapshot_manifest`): com `base_version` nulo e `counter` 0 a projeção
+        // saía até ~81 bytes menor que o final em todo snapshot com ponta, e a faixa logo acima do
+        // teto reabria o laço de órfãos (auditor, arca#470). O `to_vec` do `seal` continua sendo a
+        // regra que vale: a projeção só diverge se um arquivo cruzar uma casa decimal entre as
+        // passadas, ou se o `created_at`/`device` mudarem (não mudam). Só roda se algo vai ser
+        // gravado antes do `seal` (um blob novo, ou o `carried` recifrado da época nova): sem
+        // isso o `seal` recusa sozinho sem deixar órfão, e o caso comum do Warden (nada mudou)
+        // não paga a serialização nem a falsa recusa de uma ponta de outro dispositivo.
+        if old_tip.is_some() || survivors.iter().any(|s| s.existing.is_none()) {
+            self.snapshot_manifest(
+                prev.as_ref(),
+                now_ms,
+                carried
+                    .iter()
+                    .copied()
+                    .cloned()
+                    .chain(survivors.iter().map(|s| FileEntry {
+                        path: s.candidate.path.clone(),
+                        class: s.candidate.class,
+                        blob: Hash32([0; 32]),
+                        size: s.size,
+                        sha256: s.sha256,
+                    }))
+                    .collect(),
+            )
+            .ensure_fits()?;
+        }
 
         // 4. segunda passada: só relê o que precisa de `put`. Os que a 1ª passada achou idênticos
         // à ponta reaproveitam o blob existente com o sha256 e o tamanho da 1ª leitura (o blob
@@ -1380,18 +1406,7 @@ impl<S: BlobStore> Engine<S> {
         }
 
         // 5. o manifest vai por último: sem ele, os blobs são lixo inofensivo
-        let manifest = Manifest {
-            format_version: FORMAT_VERSION as u16,
-            key_epoch: self.keys.epoch(),
-            base_version: prev.as_ref().map(|h| Hash32(h.id.hash)),
-            merged_from: vec![],
-            counter: prev
-                .as_ref()
-                .map_or(1, |h| h.manifest.counter.saturating_add(1)),
-            device: self.device.clone(),
-            created_at: now_ms,
-            files,
-        };
+        let manifest = self.snapshot_manifest(prev.as_ref(), now_ms, files);
         let sealed = manifest.seal(&self.keys)?;
         self.store.put(&sealed.id, &sealed.bytes).await?;
         self.remember_after(&sealed.id).await?;
