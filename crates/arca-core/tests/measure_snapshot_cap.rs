@@ -18,7 +18,6 @@ use arca_core::disk::DiskStore;
 use arca_core::engine::{Engine, Roots};
 use arca_core::manifest::MAX_MANIFEST_JSON_BYTES;
 use arca_core::{EpochKeys, VaultKey};
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
