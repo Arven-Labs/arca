@@ -1078,7 +1078,7 @@ impl<S: BlobStore> Engine<S> {
         // a fusão de duas pontas que cabem cada uma pode passar do teto: apagar arquivos aqui não
         // resolve (o `merge` só une os manifests), então o texto é o do `merge`, sem essa promessa
         let sealed = manifest.seal(&self.keys).map_err(|e| match e {
-            Error::InvalidManifest(text) if text == MANIFEST_TOO_LARGE_TO_WRITE => {
+            Error::InvalidManifest(text) if text != MANIFEST_TOO_LARGE_TO_WRITE => {
                 Error::InvalidManifest(MERGED_MANIFEST_TOO_LARGE)
             }
             other => other,
