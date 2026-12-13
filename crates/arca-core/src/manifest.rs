@@ -514,8 +514,7 @@ impl Manifest {
     /// arquivo que sumiu entre as passadas (a contagem só encolhe; os bytes também, salvo a casa
     /// decimal).
     pub(crate) fn ensure_fits(&self) -> Result<(), Error> {
-        self.write_json(&mut CappedWriter::counting())?;
-        self.check_file_count()
+        self.write_json(&mut CappedWriter::counting())
     }
 
     /// A regra de contagem, uma só para o `validate` e para `ensure_fits`.
