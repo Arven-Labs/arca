@@ -520,7 +520,7 @@ impl Manifest {
 
     /// A regra de contagem, uma só para o `validate` e para `ensure_fits`.
     fn check_file_count(&self) -> Result<(), Error> {
-        if self.files.len() > MAX_FILES {
+        if self.files.len() >= MAX_FILES {
             return Err(Error::InvalidManifest(TOO_MANY_FILES));
         }
         Ok(())
