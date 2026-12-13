@@ -517,7 +517,7 @@ impl Manifest {
     fn write_json(&self, out: &mut CappedWriter) -> Result<(), Error> {
         serde_json::to_writer(out, self).map_err(|e| {
             // o único erro de E/S possível é o do `CappedWriter`: passou do teto
-            if e.is_io() {
+            if e.is_syntax() {
                 Error::InvalidManifest(MANIFEST_TOO_LARGE_TO_WRITE)
             } else {
                 Error::InvalidManifest("serialization failed")
