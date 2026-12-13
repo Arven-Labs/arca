@@ -1314,8 +1314,8 @@ impl<S: BlobStore> Engine<S> {
         // saía até ~81 bytes menor que o final em todo snapshot com ponta, e a faixa logo acima do
         // teto reabria o laço de órfãos (auditor, arca#470). O `to_vec` do `seal` continua sendo a
         // regra que vale: a projeção só diverge se um arquivo cruzar uma casa decimal entre as
-        // passadas, se um arquivo sumir entre elas (a final só encolhe: a recusa daqui nunca é
-        // mais frouxa que a do `seal`, só pode ser mais dura por um ciclo), ou se o
+        // passadas, se um arquivo sumir entre elas (neste caso a final só encolhe: a recusa
+        // daqui nunca é mais frouxa que a do `seal`, só pode ser mais dura por um ciclo), ou se o
         // `created_at`/`device` mudarem (não mudam). Só roda se algo vai ser
         // gravado antes do `seal` (um blob novo, ou o `carried` recifrado da época nova): sem
         // isso o `seal` recusa sozinho sem deixar órfão, e o caso comum do Warden (nada mudou)

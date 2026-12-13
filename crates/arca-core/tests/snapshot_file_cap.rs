@@ -184,7 +184,7 @@ async fn the_count_includes_the_entries_of_disabled_classes_carried_from_the_tip
 }
 
 /// Controle do anterior: com a entrada carregada e um arquivo a menos (100.000 no total) o
-/// `snapshot` chega ao `put`; a recusa acima não vem de a ponta forjada recusar tudo.
+/// `snapshot` chega ao `put`; a recusa acima não vem de a ponta de outro dispositivo recusar tudo.
 #[tokio::test(flavor = "current_thread")]
 async fn with_the_carried_entry_included_exactly_max_files_still_reaches_the_put() {
     let (outcome, puts) = snapshot_of(MAX_FILES - 1, true).await;
