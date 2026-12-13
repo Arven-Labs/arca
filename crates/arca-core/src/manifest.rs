@@ -433,7 +433,7 @@ impl CappedWriter {
 
 impl std::io::Write for CappedWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.written.saturating_add(buf.len()) > MAX_MANIFEST_JSON_BYTES {
+        if self.written.saturating_add(buf.len()) > MAX_MANIFEST_JSON_BYTES + 1 {
             return Err(std::io::Error::other("manifest JSON over the ceiling"));
         }
         self.written += buf.len();
