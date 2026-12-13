@@ -2,6 +2,13 @@
 
 Mais recente no topo.
 
+### 2026-12-13 — Sessão 182 (individual: P-45 (3), medição de `Manifest::validate`; só medição, nenhum código de produção)
+
+- **Escolha:** a recomendação da Sessão 181 ("medir `Manifest::validate`"). Plano aprovado em plan mode. Etapa 0 por leitura: `validate` roda `validate_path_shape` por arquivo (`manifest.rs:426`), `from_slice` (`:410`) e `to_vec` (`:444`) o chamam, e `Engine::load` (`engine.rs:622`) abre todos os manifests do histórico; só `from_slice` confere `MAX_MANIFEST_JSON_BYTES` (`:404`).
+- **Medição (arca#466 `f763ab6`, run `49043526531`, debug; arca#467 `344ee89`, run `49043544380`, `opt-level = 3` só na branch; ambos fechados, `headSha` conferido):** L4 `validate` 17,77 s em debug e 1,78 s em release; linear em N; raso 0,06 s e 0,01 s. Previsão "~30 s em debug" errada (deu ~18 s). Tabela e limites no P-45 (3).
+- **Achado:** `to_vec` devolveu `Ok` com 127,7 MB no L4 e `from_slice` do mesmo JSON recusou (`too large`, teto 64 MiB). Medido só no tipo `Manifest`; se o `snapshot` chega a gravá-lo é hipótese (não li outro teto no caminho; ver P-45 (3)).
+- **Não feito / em aberto, seu:** (a) plano para reproduzir no `snapshot` o manifest gravado e ilegível (recomendo: é dado do usuário, §4, e é mais grave que o tempo); (b) corrigir o custo de `validate` (release 1,8 s no L4, então baixa prioridade; a candidata, reaproveitar a ordem estrita com um `PathPrefix` de forma `shape`, não foi desenhada); (c) unificar `check_path` e `PathPrefix`; P-46 (3) (c) e (d); P-44.
+
 ### 2026-12-12 — Sessão 181 (individual: P-45 (3), o scan valida a pasta uma vez, arca#450)
 
 - **Etapa 0 (medição, arca#449, fechado, run `49031926187`, `bfe07bb`):** a hipótese do P-45 (3) (`validate_path` sobre caminho de ~3 KB) estava certa: 81 a 84% do `scan_class` (L4: 18,55 s de 22,14 s). **Erro meu no plano, corrigido na leitura:** escrevi que o custo do #436 era desconhecido; a Sessão 180 já o tinha medido (#444 e #445: L4 19,71 → 29,11 s). O dono escolheu a opção 1 (validar a pasta uma vez e só o nome por arquivo).
