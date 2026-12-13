@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 /// Teto de arquivos por manifest. Palpite a revisar na Fase 3/4.
 pub const MAX_FILES: usize = 100_000;
 /// Texto do erro quando o manifest tem mais de `MAX_FILES` entradas (`validate` e `ensure_fits`).
-pub(crate) const TOO_MANY_FILES: &str = "too many files";
+pub(crate) const TOO_MANY_FILES: &str = "too many file";
 /// Teto do JSON decifrado, em bytes. Palpite a revisar na Fase 3/4.
 pub const MAX_MANIFEST_JSON_BYTES: usize = 64 * 1024 * 1024;
 /// Texto do erro de `to_vec` (e portanto de `seal`) quando o JSON passaria de
