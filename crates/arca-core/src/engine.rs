@@ -21,6 +21,7 @@ use crate::kept::{self, KeptOriginal};
 use crate::losers::{self, ClearReport, LoserCopy};
 use crate::manifest::{
     conflict_copy_base, validate_device, validate_path, Class, FileEntry, Hash32, Manifest,
+    MANIFEST_TOO_LARGE_TO_WRITE, MERGED_MANIFEST_TOO_LARGE,
 };
 use crate::merge::{common_ancestor, fit_copy_name, merge_files, reachable, Conflict, Side};
 use crate::object::{ObjectId, ObjectKind};
@@ -1074,7 +1075,14 @@ impl<S: BlobStore> Engine<S> {
             created_at: now_ms,
             files: merged.files,
         };
-        let sealed = manifest.seal(&self.keys)?;
+        // a fusão de duas pontas que cabem cada uma pode passar do teto: apagar arquivos aqui não
+        // resolve (o `merge` só une os manifests), então o texto é o do `merge`, sem essa promessa
+        let sealed = manifest.seal(&self.keys).map_err(|e| match e {
+            Error::InvalidManifest(text) if text == MANIFEST_TOO_LARGE_TO_WRITE => {
+                Error::InvalidManifest(MERGED_MANIFEST_TOO_LARGE)
+            }
+            other => other,
+        })?;
         self.store.put(&sealed.id, &sealed.bytes).await?;
         // o estado só avança: `guard` aceitou porque ALGUMA ponta continua o aceito, mas o par
         // fundido são as duas primeiras por (counter, hash) e pode não incluí-la. Gravar uma
@@ -1270,6 +1278,37 @@ impl<S: BlobStore> Engine<S> {
             });
         }
         check_floor(&|class| survivors.iter().any(|s| s.candidate.class == class))?;
+
+        // 3b. teto do manifest ANTES de gravar qualquer blob: sem isto, um vault cujo JSON passa
+        // de `MAX_MANIFEST_JSON_BYTES` cifrava e gravava cada arquivo novo (id novo a cada
+        // tentativa) e só o `seal` do fim recusava, a cada ciclo do Warden: blobs órfãos sem fim
+        // (arca#470). A projeção usa o que a 1ª passada já sabe (caminho, classe, sha256, tamanho)
+        // e um blob de 64 hex fixos no lugar do que ainda não existe, mais as entradas das classes
+        // desligadas, que o manifest final também leva. O `to_vec` do `seal` continua sendo a regra
+        // que vale: a projeção só diverge se um arquivo cruzar uma casa decimal entre as passadas.
+        let projected = Manifest {
+            format_version: FORMAT_VERSION as u16,
+            key_epoch: self.keys.epoch(),
+            base_version: None,
+            merged_from: vec![],
+            counter: 0,
+            device: self.device.clone(),
+            created_at: now_ms,
+            files: carried
+                .iter()
+                .copied()
+                .cloned()
+                .chain(survivors.iter().map(|s| FileEntry {
+                    path: s.candidate.path.clone(),
+                    class: s.candidate.class,
+                    blob: Hash32([0; 32]),
+                    size: s.size,
+                    sha256: s.sha256,
+                }))
+                .collect(),
+        };
+        projected.ensure_fits()?;
+        drop(projected);
 
         // 4. segunda passada: só relê o que precisa de `put`. Os que a 1ª passada achou idênticos
         // à ponta reaproveitam o blob existente com o sha256 e o tamanho da 1ª leitura (o blob

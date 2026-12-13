@@ -22,13 +22,11 @@ pub const MAX_MANIFEST_JSON_BYTES: usize = 64 * 1024 * 1024;
 /// Texto do erro de `to_vec` (e portanto de `seal`) quando o JSON passaria de
 /// `MAX_MANIFEST_JSON_BYTES`. O erro é fixo e não repete o caminho de nenhum arquivo. Diz a causa
 /// e o que a pessoa pode fazer, porque o Warden mostra este texto a cada ciclo até ela agir.
-pub(crate) const MANIFEST_TOO_LARGE_TO_WRITE: &str = "too large: this vault has more files or longer paths than one manifest can hold; remove files or shorten folder paths";
+pub(crate) const MANIFEST_TOO_LARGE_TO_WRITE: &str = "too large: this vault has more files or longer relative paths than one manifest can hold; remove files or use shorter relative paths";
 /// Texto do mesmo erro quando quem estoura é a FUSÃO de duas pontas (`merge`): apagar arquivos
 /// aqui não resolve (o `merge` só une os manifests das pontas e o Warden não tira snapshot com
 /// 2 pontas), então o texto não promete essa saída. Arca#470, achado do auditor e do revisor.
-// esqueleto: texto provisório, a implementação o troca e este `allow` sai
-#[allow(dead_code)]
-pub(crate) const MERGED_MANIFEST_TOO_LARGE: &str = "todo";
+pub(crate) const MERGED_MANIFEST_TOO_LARGE: &str = "too large: the merged manifest would exceed what one manifest can hold; this needs a smaller vault on one of the devices";
 /// Teto do caminho inteiro, em bytes.
 pub const MAX_PATH_BYTES: usize = 4096;
 /// Teto de um componente do caminho, em bytes.
@@ -407,6 +405,49 @@ fn required_option<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Hash32>, D:
     Option::<Hash32>::deserialize(d)
 }
 
+/// Destino da serialização: recusa (erro de E/S) o byte que passaria de `MAX_MANIFEST_JSON_BYTES`.
+/// `keeping` guarda os bytes (`to_vec`); `counting` só conta (`ensure_fits`).
+struct CappedWriter {
+    bytes: Vec<u8>,
+    written: usize,
+    keep: bool,
+}
+
+impl CappedWriter {
+    fn keeping() -> CappedWriter {
+        CappedWriter {
+            bytes: Vec::new(),
+            written: 0,
+            keep: true,
+        }
+    }
+
+    fn counting() -> CappedWriter {
+        CappedWriter {
+            bytes: Vec::new(),
+            written: 0,
+            keep: false,
+        }
+    }
+}
+
+impl std::io::Write for CappedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.written.saturating_add(buf.len()) > MAX_MANIFEST_JSON_BYTES {
+            return Err(std::io::Error::other("manifest JSON over the ceiling"));
+        }
+        self.written += buf.len();
+        if self.keep {
+            self.bytes.extend_from_slice(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Manifest {
     /// Interpreta o JSON decifrado: confere tamanho, JSON estrito (campo desconhecido,
     /// classe desconhecida, lixo no fim e tipos errados são erro) e todas as regras de `validate`.
@@ -457,20 +498,31 @@ impl Manifest {
     /// caminhos, e o texto (`MANIFEST_TOO_LARGE_TO_WRITE`) diz isso.
     pub fn to_vec(&self) -> Result<Vec<u8>, Error> {
         self.validate()?;
-        let json =
-            serde_json::to_vec(self).map_err(|_| Error::InvalidManifest("serialization failed"))?;
-        if json.len() > MAX_MANIFEST_JSON_BYTES {
-            return Err(Error::InvalidManifest(MANIFEST_TOO_LARGE_TO_WRITE));
-        }
-        Ok(json)
+        let mut out = CappedWriter::keeping();
+        self.write_json(&mut out)?;
+        Ok(out.bytes)
     }
 
-    /// Só confere o tamanho do JSON, sem `validate` e sem guardar o texto (o `snapshot` o usa
-    /// ANTES de gravar blobs, com uma projeção da lista final).
-    // esqueleto: ainda não confere nada, e este `allow` sai na implementação
-    #[allow(dead_code)]
+    /// Só confere o tamanho do JSON, sem `validate` e sem guardar o texto: o `snapshot` o usa
+    /// ANTES de gravar blobs, com uma projeção da lista final (blob de 64 hex fixos no lugar do
+    /// que ainda não existe), para a recusa não deixar blobs órfãos. A regra que vale é a do
+    /// `to_vec`; esta só a antecipa, e a projeção pode divergir da final por um tamanho que
+    /// cruzou uma casa decimal entre as duas leituras do arquivo.
     pub(crate) fn ensure_fits(&self) -> Result<(), Error> {
-        Ok(())
+        self.write_json(&mut CappedWriter::counting())
+    }
+
+    /// Serializa em `out`, que para de aceitar bytes acima do teto (o JSON de um vault enorme não
+    /// chega a ficar inteiro na memória só para ser recusado).
+    fn write_json(&self, out: &mut CappedWriter) -> Result<(), Error> {
+        serde_json::to_writer(out, self).map_err(|e| {
+            // o único erro de E/S possível é o do `CappedWriter`: passou do teto
+            if e.is_io() {
+                Error::InvalidManifest(MANIFEST_TOO_LARGE_TO_WRITE)
+            } else {
+                Error::InvalidManifest("serialization failed")
+            }
+        })
     }
 
     /// Valida, confere que `key_epoch` é o das chaves e cifra como objeto `manifest`.
