@@ -22,7 +22,7 @@ pub const MAX_MANIFEST_JSON_BYTES: usize = 64 * 1024 * 1024;
 /// Texto do erro de `to_vec` (e portanto de `seal`) quando o JSON passaria de
 /// `MAX_MANIFEST_JSON_BYTES`. O erro é fixo e não repete o caminho de nenhum arquivo. Diz a causa
 /// e o que a pessoa pode fazer, porque o Warden mostra este texto a cada ciclo até ela agir.
-pub(crate) const MANIFEST_TOO_LARGE_TO_WRITE: &str = "too large: this vault has more files or longer relative paths than one manifest can hold; remove files or use shorter relative paths";
+pub(crate) const MANIFEST_TOO_LARGE_TO_WRITE: &str = "too large: this vault has more files or longer relative paths than one manifest can hold; remove files or use shorter paths";
 /// Texto do mesmo erro quando quem estoura é a FUSÃO de duas pontas (`merge`): apagar arquivos
 /// aqui não resolve (o `merge` só une os manifests das pontas e o Warden não tira snapshot com
 /// 2 pontas), então o texto não promete essa saída. Arca#470, achado do auditor e do revisor.
