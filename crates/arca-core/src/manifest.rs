@@ -1337,9 +1337,9 @@ mod tests {
     #[test]
     fn sealing_a_manifest_over_the_json_ceiling_is_refused_and_seals_nothing() {
         let keys = keys(1);
-        assert!(manifest_with_json_len(MAX_MANIFEST_JSON_BYTES)
-            .seal(&keys)
-            .is_ok());
+        // um manifest pequeno sela (a recusa de baixo não é "sela nunca"); o limite exato já é
+        // coberto pelo teste de `to_vec`, sem cifrar 64 MiB em build de teste (~10 s) à toa
+        assert!(manifest(1, &["a.md"]).seal(&keys).is_ok());
         let over = manifest_with_json_len(MAX_MANIFEST_JSON_BYTES + 1);
         assert_eq!(
             over.seal(&keys).map(|s| s.id),

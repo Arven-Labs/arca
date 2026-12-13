@@ -11,7 +11,7 @@ use arca_core::disk::DiskStore;
 use arca_core::engine::{Engine, EngineError};
 use arca_core::manifest::{Class, FileEntry, Hash32, Manifest, MAX_MANIFEST_JSON_BYTES};
 use arca_core::store::BlobStore;
-use arca_core::{EpochKeys, Error, VaultKey, FORMAT_VERSION};
+use arca_core::{seal, EpochKeys, Error, ObjectKind, VaultKey, FORMAT_VERSION};
 use std::fs;
 use std::path::PathBuf;
 
@@ -38,7 +38,7 @@ impl Drop for Tmp {
 
 /// Manifest de `device` com `FILES_PER_DEVICE` arquivos de caminho ~3.850 bytes (15 componentes
 /// de 255 bytes e um nome de 8 caracteres), em ordem estrita. `tag` separa os dois dispositivos.
-fn manifest_of(device: &str, tag: char, counter: u64) -> Manifest {
+fn manifest_of(device: &str, tag: char, counter: u64, blob: Hash32) -> Manifest {
     let dir = vec!["a".repeat(255); 15].join("/");
     Manifest {
         format_version: FORMAT_VERSION as u16,
@@ -52,7 +52,7 @@ fn manifest_of(device: &str, tag: char, counter: u64) -> Manifest {
             .map(|i| FileEntry {
                 path: format!("{dir}/{tag}{i:07}"),
                 class: Class::Vault,
-                blob: Hash32([0xAA; 32]),
+                blob,
                 size: 1,
                 sha256: Hash32([0xBB; 32]),
             })
@@ -65,7 +65,15 @@ async fn a_merge_that_would_pass_the_json_ceiling_refuses_and_writes_nothing() {
     let tmp = Tmp::new();
     let store = DiskStore::open(tmp.0.join("store")).unwrap();
     let keys = EpochKeys::derive(&VaultKey::from_bytes([3u8; 32]), 1);
-    let (a, b) = (manifest_of("disp-a", 'a', 1), manifest_of("disp-b", 'b', 1));
+    // o `merge` confere que cada blob citado existe (`engine.rs:1048`): um blob real, citado por
+    // todas as entradas, evita que a recusa venha de `MissingObject` e não do tamanho
+    let blob = seal(&keys, ObjectKind::Blob, b"x").unwrap();
+    store.put(&blob.id, &blob.bytes).await.unwrap();
+    let blob = Hash32(blob.id.hash);
+    let (a, b) = (
+        manifest_of("disp-a", 'a', 1, blob),
+        manifest_of("disp-b", 'b', 1, blob),
+    );
     let (json_a, json_b) = (a.to_vec().unwrap(), b.to_vec().unwrap());
     // premissas: cada um cabe, a união (a soma menos um pouco de moldura) não, com folga de 1 MB
     assert!(json_a.len() < MAX_MANIFEST_JSON_BYTES && json_b.len() < MAX_MANIFEST_JSON_BYTES);
