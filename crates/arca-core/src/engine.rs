@@ -1328,6 +1328,7 @@ impl<S: BlobStore> Engine<S> {
                     .iter()
                     .copied()
                     .cloned()
+                    .chain(carried.iter().copied().cloned())
                     .chain(survivors.iter().map(|s| FileEntry {
                         path: s.candidate.path.clone(),
                         class: s.candidate.class,
