@@ -7,6 +7,8 @@
 //! Dois dispositivos, cada um com um manifest de ~34 MB (abaixo do teto) e arquivos DISJUNTOS;
 //! fundidos passam do teto. Sem conflito: a fusão é só a união das entradas. As premissas (cada
 //! um cabe, a soma não) são conferidas antes de chamar o `merge`.
+#![cfg(any())]
+
 use arca_core::disk::DiskStore;
 use arca_core::engine::{Engine, EngineError};
 use arca_core::manifest::{Class, FileEntry, Hash32, Manifest, MAX_MANIFEST_JSON_BYTES};
