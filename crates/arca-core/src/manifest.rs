@@ -22,8 +22,6 @@ pub const MAX_MANIFEST_JSON_BYTES: usize = 64 * 1024 * 1024;
 /// Texto do erro de `to_vec` (e portanto de `seal`) quando o JSON passaria de
 /// `MAX_MANIFEST_JSON_BYTES`. O erro é fixo e não repete o caminho de nenhum arquivo. Diz a causa
 /// e o que a pessoa pode fazer, porque o Warden mostra este texto a cada ciclo até ela agir.
-// esqueleto: a implementação passa a usá-la e este `allow` sai
-#[allow(dead_code)]
 pub(crate) const MANIFEST_TOO_LARGE_TO_WRITE: &str = "too large: this vault has more files or longer paths than one manifest can hold; remove files or shorten folder paths";
 /// Teto do caminho inteiro, em bytes.
 pub const MAX_PATH_BYTES: usize = 4096;
@@ -445,10 +443,20 @@ impl Manifest {
         Ok(())
     }
 
-    /// Valida e serializa em JSON compacto, com a ordem de campos fixa.
+    /// Valida e serializa em JSON compacto, com a ordem de campos fixa. Recusa JSON acima de
+    /// `MAX_MANIFEST_JSON_BYTES`, o mesmo teto de `from_slice`: o que se grava é o que se lê. Sem
+    /// isso o `snapshot` gravava um manifest que o `DiskStore::get` recusava depois, e o vault
+    /// ficava em `Diverged` (P-45 (3), medido no arca#469). `seal`, `snapshot`, `merge` e
+    /// `begin_epoch` passam por aqui. O erro não some sozinho: só a pessoa reduz arquivos ou
+    /// caminhos, e o texto (`MANIFEST_TOO_LARGE_TO_WRITE`) diz isso.
     pub fn to_vec(&self) -> Result<Vec<u8>, Error> {
         self.validate()?;
-        serde_json::to_vec(self).map_err(|_| Error::InvalidManifest("serialization failed"))
+        let json =
+            serde_json::to_vec(self).map_err(|_| Error::InvalidManifest("serialization failed"))?;
+        if json.len() > MAX_MANIFEST_JSON_BYTES {
+            return Err(Error::InvalidManifest(MANIFEST_TOO_LARGE_TO_WRITE));
+        }
+        Ok(json)
     }
 
     /// Valida, confere que `key_epoch` é o das chaves e cifra como objeto `manifest`.
