@@ -92,8 +92,13 @@ async fn a_snapshot_over_the_json_ceiling_refuses_before_writing_any_blob() {
 
     assert_eq!(
         outcome.as_ref().err(),
-        Some(&EngineError::Object(Error::InvalidManifest(SNAPSHOT_TEXT))),
+        Some(&EngineError::Object(Error::ManifestTooLarge)),
         "o snapshot deveria recusar por tamanho"
+    );
+    // o texto que a pessoa vê (o Warden o mostra a cada ciclo) é o de antes da variante tipada
+    assert_eq!(
+        outcome.as_ref().err().map(ToString::to_string),
+        Some(format!("invalid object: invalid manifest: {SNAPSHOT_TEXT}"))
     );
     // nada foi gravado: nem blob (o que a pré-checagem evita), nem manifest
     assert_eq!(objects(&store_dir, "blob"), 0, "blobs gravados");

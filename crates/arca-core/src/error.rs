@@ -48,6 +48,20 @@ pub enum Error {
     /// trecho da entrada (que pode ter nomes de arquivo).
     #[error("invalid manifest: {0}")]
     InvalidManifest(&'static str),
+    /// O JSON do manifest passaria de `MAX_MANIFEST_JSON_BYTES`: a escrita (`to_vec`, `seal`) e a
+    /// pré-checagem do `snapshot` (`ensure_fits`) recusam. O texto diz o que a pessoa pode fazer.
+    /// Tipada (e não um `InvalidManifest` com frase fixa) para quem trata o erro não comparar
+    /// texto (arca, P-45 (3), itens 4 e 5). **Não diz que nada foi gravado:** ela sai da
+    /// pré-checagem do passo 3b (antes de qualquer `put`) e, no caso raro em que a projeção
+    /// diverge da lista final (um tamanho que cruzou uma casa decimal entre as passadas), do
+    /// `seal` final, depois dos blobs. **Não cobre a leitura:** um manifest grande demais LIDO do
+    /// armazenamento (`Manifest::from_slice`) continua `InvalidManifest("too large")`.
+    #[error("invalid manifest: {}", crate::manifest::MANIFEST_TOO_LARGE_TO_WRITE)]
+    ManifestTooLarge,
+    /// O mesmo erro quando quem estoura é a FUSÃO de duas pontas (`merge`): o texto não promete a
+    /// saída de apagar arquivos, que o `merge` não tem.
+    #[error("invalid manifest: {}", crate::manifest::MERGED_MANIFEST_TOO_LARGE)]
+    MergedManifestTooLarge,
     /// Caminho de arquivo recusado. O motivo é fixo e nunca repete o caminho.
     #[error("invalid path: {0}")]
     InvalidPath(&'static str),

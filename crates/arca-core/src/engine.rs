@@ -21,7 +21,6 @@ use crate::kept::{self, KeptOriginal};
 use crate::losers::{self, ClearReport, LoserCopy};
 use crate::manifest::{
     conflict_copy_base, validate_device, validate_path, Class, FileEntry, Hash32, Manifest,
-    MANIFEST_TOO_LARGE_TO_WRITE, MERGED_MANIFEST_TOO_LARGE,
 };
 use crate::merge::{common_ancestor, fit_copy_name, merge_files, reachable, Conflict, Side};
 use crate::object::{ObjectId, ObjectKind};
@@ -1078,9 +1077,7 @@ impl<S: BlobStore> Engine<S> {
         // a fusão de duas pontas que cabem cada uma pode passar do teto: apagar arquivos aqui não
         // resolve (o `merge` só une os manifests), então o texto é o do `merge`, sem essa promessa
         let sealed = manifest.seal(&self.keys).map_err(|e| match e {
-            Error::InvalidManifest(text) if text == MANIFEST_TOO_LARGE_TO_WRITE => {
-                Error::InvalidManifest(MERGED_MANIFEST_TOO_LARGE)
-            }
+            Error::ManifestTooLarge => Error::MergedManifestTooLarge,
             other => other,
         })?;
         self.store.put(&sealed.id, &sealed.bytes).await?;
