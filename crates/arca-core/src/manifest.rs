@@ -1455,6 +1455,25 @@ mod tests {
         );
     }
 
+    /// Decisão do dono (Sessão 184): quando a contagem E os bytes estouram, a pré-checagem do
+    /// `snapshot` mostra a frase com ação (`MANIFEST_TOO_LARGE_TO_WRITE`), como no #470, e não
+    /// "too many files". Só a contagem estourada (JSON pequeno) continua dando "too many files".
+    #[test]
+    fn ensure_fits_with_count_and_bytes_both_over_gives_the_sentence_with_the_action() {
+        let long = "a".repeat(600);
+        let mut m = manifest(1, &[]);
+        m.files = (0..=MAX_FILES)
+            .map(|i| entry(&format!("{i:06}{long}")))
+            .collect();
+        // premissas: os dois tetos estão mesmo estourados
+        assert!(m.files.len() > MAX_FILES);
+        assert!(serde_json::to_vec(&m).unwrap().len() > MAX_MANIFEST_JSON_BYTES);
+        assert_eq!(
+            m.ensure_fits(),
+            Err(Error::InvalidManifest(MANIFEST_TOO_LARGE_TO_WRITE))
+        );
+    }
+
     #[test]
     fn the_too_large_texts_are_the_approved_sentences() {
         assert_eq!(
