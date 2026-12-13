@@ -1304,8 +1304,9 @@ impl<S: BlobStore> Engine<S> {
 
         // 3b. teto do manifest ANTES de gravar qualquer blob (`ensure_fits`: contagem acima de
         // `MAX_FILES` e JSON acima de `MAX_MANIFEST_JSON_BYTES`): sem isto, um vault cujo JSON
-        // passa do teto, ou com mais de `MAX_FILES` arquivos, cifrava e gravava cada arquivo novo (id novo a cada
-        // tentativa) e só o `seal` do fim recusava, a cada ciclo do Warden: blobs órfãos sem fim
+        // passa do teto, ou com mais de `MAX_FILES` arquivos, cifrava e gravava cada arquivo
+        // novo (id novo a cada tentativa) e só o `seal` do fim recusava, a cada ciclo do Warden:
+        // blobs órfãos sem fim
         // (arca#470). A projeção usa o que a 1ª passada já sabe (caminho, classe, sha256, tamanho)
         // e um blob de 64 hex fixos no lugar do que ainda não existe, mais as entradas das classes
         // desligadas, que o manifest final também leva. O cabeçalho vem do MESMO construtor do
@@ -1313,7 +1314,9 @@ impl<S: BlobStore> Engine<S> {
         // saía até ~81 bytes menor que o final em todo snapshot com ponta, e a faixa logo acima do
         // teto reabria o laço de órfãos (auditor, arca#470). O `to_vec` do `seal` continua sendo a
         // regra que vale: a projeção só diverge se um arquivo cruzar uma casa decimal entre as
-        // passadas, ou se o `created_at`/`device` mudarem (não mudam). Só roda se algo vai ser
+        // passadas, se um arquivo sumir entre elas (a final só encolhe: a recusa daqui nunca é
+        // mais frouxa que a do `seal`, só pode ser mais dura por um ciclo), ou se o
+        // `created_at`/`device` mudarem (não mudam). Só roda se algo vai ser
         // gravado antes do `seal` (um blob novo, ou o `carried` recifrado da época nova): sem
         // isso o `seal` recusa sozinho sem deixar órfão, e o caso comum do Warden (nada mudou)
         // não paga a serialização nem a falsa recusa de uma ponta de outro dispositivo.
