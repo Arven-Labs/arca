@@ -503,12 +503,17 @@ impl Manifest {
         Ok(out.bytes)
     }
 
-    /// Só confere o tamanho do JSON, sem `validate` e sem guardar o texto: o `snapshot` o usa
-    /// ANTES de gravar blobs, com uma projeção da lista final (blob de 64 hex fixos no lugar do
-    /// que ainda não existe), para a recusa não deixar blobs órfãos. A regra que vale é a do
-    /// `to_vec`; esta só a antecipa, e a projeção pode divergir da final por um tamanho que
-    /// cruzou uma casa decimal entre as duas leituras do arquivo.
+    /// Confere só a contagem de arquivos (`MAX_FILES`) e o tamanho do JSON, sem o resto do
+    /// `validate` e sem guardar o texto: o `snapshot` o usa ANTES de gravar blobs, com uma
+    /// projeção da lista final (blob de 64 hex fixos no lugar do que ainda não existe), para a
+    /// recusa não deixar blobs órfãos. A regra que vale é a do `to_vec` (`validate` e depois o
+    /// teto de bytes, na mesma ordem); esta só a antecipa, e a projeção pode divergir da final
+    /// por um tamanho que cruzou uma casa decimal entre as duas leituras do arquivo, ou por um
+    /// arquivo que sumiu entre as passadas (a final só encolhe).
     pub(crate) fn ensure_fits(&self) -> Result<(), Error> {
+        if self.files.len() > MAX_FILES {
+            return Err(Error::InvalidManifest("too many files"));
+        }
         self.write_json(&mut CappedWriter::counting())
     }
 
@@ -1430,6 +1435,23 @@ mod tests {
         assert_eq!(
             manifest_with_json_len(MAX_MANIFEST_JSON_BYTES + 1).ensure_fits(),
             Err(Error::InvalidManifest(MANIFEST_TOO_LARGE_TO_WRITE))
+        );
+    }
+
+    /// P-45 (3), limite 3: a pré-checagem do `snapshot` também recusa a contagem acima de
+    /// `MAX_FILES`, com o mesmo erro do `validate` (que o `seal` aplicaria no fim).
+    #[test]
+    fn ensure_fits_accepts_max_files_and_refuses_one_more() {
+        let paths: Vec<String> = (0..=MAX_FILES).map(|i| format!("{i:06}.md")).collect();
+        let mut m = manifest(1, &[]);
+        m.files = paths[..MAX_FILES].iter().map(|p| entry(p)).collect();
+        assert!(serde_json::to_vec(&m).unwrap().len() < MAX_MANIFEST_JSON_BYTES);
+        assert_eq!(m.ensure_fits(), Ok(()));
+        m.files.push(entry(&paths[MAX_FILES]));
+        assert!(serde_json::to_vec(&m).unwrap().len() < MAX_MANIFEST_JSON_BYTES);
+        assert_eq!(
+            m.ensure_fits(),
+            Err(Error::InvalidManifest("too many files"))
         );
     }
 

@@ -1302,8 +1302,9 @@ impl<S: BlobStore> Engine<S> {
         }
         check_floor(&|class| survivors.iter().any(|s| s.candidate.class == class))?;
 
-        // 3b. teto do manifest ANTES de gravar qualquer blob: sem isto, um vault cujo JSON passa
-        // de `MAX_MANIFEST_JSON_BYTES` cifrava e gravava cada arquivo novo (id novo a cada
+        // 3b. teto do manifest ANTES de gravar qualquer blob (`ensure_fits`: contagem acima de
+        // `MAX_FILES` e JSON acima de `MAX_MANIFEST_JSON_BYTES`): sem isto, um vault cujo JSON
+        // passa do teto, ou com mais de `MAX_FILES` arquivos, cifrava e gravava cada arquivo novo (id novo a cada
         // tentativa) e só o `seal` do fim recusava, a cada ciclo do Warden: blobs órfãos sem fim
         // (arca#470). A projeção usa o que a 1ª passada já sabe (caminho, classe, sha256, tamanho)
         // e um blob de 64 hex fixos no lugar do que ainda não existe, mais as entradas das classes
