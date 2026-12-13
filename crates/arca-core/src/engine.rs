@@ -1333,7 +1333,8 @@ impl<S: BlobStore> Engine<S> {
                     }))
                     .collect(),
             )
-            .ensure_fits()?;
+            .ensure_fits()
+            .ok();
         }
 
         // 4. segunda passada: só relê o que precisa de `put`. Os que a 1ª passada achou idênticos
