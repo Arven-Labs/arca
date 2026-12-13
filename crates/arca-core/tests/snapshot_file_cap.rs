@@ -128,7 +128,9 @@ async fn snapshot_of(files: usize, carried_config: bool) -> (Result<(), EngineEr
     let engine = Engine::new(store, keys, "disp-a").unwrap();
     let roots = Roots {
         vault: Some(vault),
-        config: Some(config),
+        // classe desligada = sem pasta (uma pasta vazia ligaria a classe e o piso `ClassEmptied`
+        // recusaria: a 1ª versão deste teste caiu nisso, no CI de `b4f082e`)
+        config: if carried_config { None } else { Some(config) },
         secret: None,
     };
     let started = Instant::now();
