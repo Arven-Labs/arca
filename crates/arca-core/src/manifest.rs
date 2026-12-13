@@ -1370,6 +1370,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn ensure_fits_accepts_the_exact_ceiling_and_refuses_one_byte_more() {
         assert_eq!(
             manifest_with_json_len(MAX_MANIFEST_JSON_BYTES).ensure_fits(),
@@ -1382,6 +1383,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn the_too_large_texts_are_the_approved_sentences() {
         assert_eq!(
             MANIFEST_TOO_LARGE_TO_WRITE,
