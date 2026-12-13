@@ -19,6 +19,14 @@ use zeroize::Zeroizing;
 pub const MAX_FILES: usize = 100_000;
 /// Teto do JSON decifrado, em bytes. Palpite a revisar na Fase 3/4.
 pub const MAX_MANIFEST_JSON_BYTES: usize = 64 * 1024 * 1024;
+/// Texto do erro de `to_vec` (e portanto de `seal`) quando o JSON passaria de
+/// `MAX_MANIFEST_JSON_BYTES`. O erro é fixo e não repete o caminho de nenhum arquivo. Diz a causa
+/// e o que a pessoa pode fazer, porque o Warden mostra este texto a cada ciclo até ela agir.
+pub(crate) const MANIFEST_TOO_LARGE_TO_WRITE: &str = "too large: this vault has more files or longer relative paths than one manifest can hold; remove files or use shorter relative paths";
+/// Texto do mesmo erro quando quem estoura é a FUSÃO de duas pontas (`merge`): apagar arquivos
+/// aqui não resolve (o `merge` só une os manifests das pontas e o Warden não tira snapshot com
+/// 2 pontas), então o texto não promete essa saída. Arca#470, achado do auditor e do revisor.
+pub(crate) const MERGED_MANIFEST_TOO_LARGE: &str = "too large: the merged manifest would exceed what one manifest can hold; this needs a smaller vault on one of the devices";
 /// Teto do caminho inteiro, em bytes.
 pub const MAX_PATH_BYTES: usize = 4096;
 /// Teto de um componente do caminho, em bytes.
@@ -397,6 +405,49 @@ fn required_option<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Hash32>, D:
     Option::<Hash32>::deserialize(d)
 }
 
+/// Destino da serialização: recusa (erro de E/S) o byte que passaria de `MAX_MANIFEST_JSON_BYTES`.
+/// `keeping` guarda os bytes (`to_vec`); `counting` só conta (`ensure_fits`).
+struct CappedWriter {
+    bytes: Vec<u8>,
+    written: usize,
+    keep: bool,
+}
+
+impl CappedWriter {
+    fn keeping() -> CappedWriter {
+        CappedWriter {
+            bytes: Vec::new(),
+            written: 0,
+            keep: true,
+        }
+    }
+
+    fn counting() -> CappedWriter {
+        CappedWriter {
+            bytes: Vec::new(),
+            written: 0,
+            keep: false,
+        }
+    }
+}
+
+impl std::io::Write for CappedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.written.saturating_add(buf.len()) > MAX_MANIFEST_JSON_BYTES {
+            return Err(std::io::Error::other("manifest JSON over the ceiling"));
+        }
+        self.written += buf.len();
+        if self.keep {
+            self.bytes.extend_from_slice(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Manifest {
     /// Interpreta o JSON decifrado: confere tamanho, JSON estrito (campo desconhecido,
     /// classe desconhecida, lixo no fim e tipos errados são erro) e todas as regras de `validate`.
@@ -439,10 +490,39 @@ impl Manifest {
         Ok(())
     }
 
-    /// Valida e serializa em JSON compacto, com a ordem de campos fixa.
+    /// Valida e serializa em JSON compacto, com a ordem de campos fixa. Recusa JSON acima de
+    /// `MAX_MANIFEST_JSON_BYTES`, o mesmo teto de `from_slice`: o que se grava é o que se lê. Sem
+    /// isso o `snapshot` gravava um manifest que o `DiskStore::get` recusava depois, e o vault
+    /// ficava em `Diverged` (P-45 (3), medido no arca#469). `seal`, `snapshot`, `merge` e
+    /// `begin_epoch` passam por aqui. O erro não some sozinho: só a pessoa reduz arquivos ou
+    /// caminhos, e o texto (`MANIFEST_TOO_LARGE_TO_WRITE`) diz isso.
     pub fn to_vec(&self) -> Result<Vec<u8>, Error> {
         self.validate()?;
-        serde_json::to_vec(self).map_err(|_| Error::InvalidManifest("serialization failed"))
+        let mut out = CappedWriter::keeping();
+        self.write_json(&mut out)?;
+        Ok(out.bytes)
+    }
+
+    /// Só confere o tamanho do JSON, sem `validate` e sem guardar o texto: o `snapshot` o usa
+    /// ANTES de gravar blobs, com uma projeção da lista final (blob de 64 hex fixos no lugar do
+    /// que ainda não existe), para a recusa não deixar blobs órfãos. A regra que vale é a do
+    /// `to_vec`; esta só a antecipa, e a projeção pode divergir da final por um tamanho que
+    /// cruzou uma casa decimal entre as duas leituras do arquivo.
+    pub(crate) fn ensure_fits(&self) -> Result<(), Error> {
+        self.write_json(&mut CappedWriter::counting())
+    }
+
+    /// Serializa em `out`, que para de aceitar bytes acima do teto (o JSON de um vault enorme não
+    /// chega a ficar inteiro na memória só para ser recusado).
+    fn write_json(&self, out: &mut CappedWriter) -> Result<(), Error> {
+        serde_json::to_writer(out, self).map_err(|e| {
+            // o único erro de E/S possível é o do `CappedWriter`: passou do teto
+            if e.is_io() {
+                Error::InvalidManifest(MANIFEST_TOO_LARGE_TO_WRITE)
+            } else {
+                Error::InvalidManifest("serialization failed")
+            }
+        })
     }
 
     /// Valida, confere que `key_epoch` é o das chaves e cifra como objeto `manifest`.
@@ -1283,6 +1363,86 @@ mod tests {
             assert!(Manifest::from_slice(&json[..len]).is_err(), "length {len}");
         }
         assert!(Manifest::from_slice(&json).is_ok());
+    }
+
+    /// Manifest cujo JSON tem exatamente `target` bytes. O volume vem de `merged_from` (cada hash
+    /// custa 67 bytes no JSON: 64 hex, duas aspas e a vírgula) e o ajuste fino, de até 66 bytes, do
+    /// tamanho do caminho; `validate` não limita `merged_from`, então o que o teste exerce é só a
+    /// regra do tamanho do JSON. A premissa (o tamanho bate) é conferida aqui.
+    fn manifest_with_json_len(target: usize) -> Manifest {
+        let json_len = |m: &Manifest| serde_json::to_vec(m).unwrap().len();
+        let mut m = manifest(1, &["a.md"]);
+        m.merged_from = vec![h(1)];
+        let one = json_len(&m);
+        let extra = (target - one) / 67;
+        m.merged_from = vec![h(1); 1 + extra];
+        let rest = target - json_len(&m);
+        assert!(rest < 67, "o ajuste do caminho cabe em 66 bytes: {rest}");
+        m.files[0].path = "a".repeat(4 + rest);
+        assert_eq!(
+            json_len(&m),
+            target,
+            "o JSON do fixture tem o tamanho pedido"
+        );
+        m
+    }
+
+    #[test]
+    fn writing_a_manifest_over_the_json_ceiling_is_refused_like_reading_it() {
+        // o limite exato é aceito na escrita E na leitura (o que se grava é o que se lê)
+        let at_limit = manifest_with_json_len(MAX_MANIFEST_JSON_BYTES);
+        let json = at_limit.to_vec().expect("o limite exato é aceito");
+        assert_eq!(json.len(), MAX_MANIFEST_JSON_BYTES);
+        assert_eq!(Manifest::from_slice(&json).as_ref(), Ok(&at_limit));
+        // 1 byte a mais: a escrita recusa, com a frase de `MANIFEST_TOO_LARGE_TO_WRITE`, e a
+        // leitura do mesmo JSON recusaria também (é a assimetria medida no arca#466)
+        let over = manifest_with_json_len(MAX_MANIFEST_JSON_BYTES + 1);
+        assert_eq!(
+            over.to_vec(),
+            Err(Error::InvalidManifest(MANIFEST_TOO_LARGE_TO_WRITE))
+        );
+        let over_json = serde_json::to_vec(&over).unwrap();
+        assert_eq!(
+            Manifest::from_slice(&over_json),
+            Err(Error::InvalidManifest("too large"))
+        );
+    }
+
+    #[test]
+    fn sealing_a_manifest_over_the_json_ceiling_is_refused_and_seals_nothing() {
+        let keys = keys(1);
+        // um manifest pequeno sela (a recusa de baixo não é "sela nunca"); o limite exato já é
+        // coberto pelo teste de `to_vec`, sem cifrar 64 MiB em build de teste (~10 s) à toa
+        assert!(manifest(1, &["a.md"]).seal(&keys).is_ok());
+        let over = manifest_with_json_len(MAX_MANIFEST_JSON_BYTES + 1);
+        assert_eq!(
+            over.seal(&keys).map(|s| s.id),
+            Err(Error::InvalidManifest(MANIFEST_TOO_LARGE_TO_WRITE))
+        );
+    }
+
+    #[test]
+    fn ensure_fits_accepts_the_exact_ceiling_and_refuses_one_byte_more() {
+        assert_eq!(
+            manifest_with_json_len(MAX_MANIFEST_JSON_BYTES).ensure_fits(),
+            Ok(())
+        );
+        assert_eq!(
+            manifest_with_json_len(MAX_MANIFEST_JSON_BYTES + 1).ensure_fits(),
+            Err(Error::InvalidManifest(MANIFEST_TOO_LARGE_TO_WRITE))
+        );
+    }
+
+    #[test]
+    fn the_too_large_texts_are_the_approved_sentences() {
+        assert_eq!(
+            MANIFEST_TOO_LARGE_TO_WRITE,
+            "too large: this vault has more files or longer relative paths than one manifest can hold; remove files or use shorter relative paths"
+        );
+        assert_eq!(
+            MERGED_MANIFEST_TOO_LARGE,
+            "too large: the merged manifest would exceed what one manifest can hold; this needs a smaller vault on one of the devices"
+        );
     }
 
     #[test]
