@@ -1,0 +1,200 @@
+//! P-45 (3), limite (3) da Sessão 183: um `snapshot` com mais de `MAX_FILES` (100.000) arquivos
+//! recusa ANTES de gravar qualquer blob. A pré-checagem do passo 3b (`ensure_fits`) só olhava o
+//! tamanho do JSON; com 100.001 arquivos pequenos o JSON fica abaixo do teto, o laço cifrava e
+//! gravava cada blob novo e só o `seal` do manifest recusava ("too many files"), a cada ciclo do
+//! Warden: blobs órfãos sem fim.
+//!
+//! A loja `FailingPut` conta os `put` e falha o primeiro. Assim a rodada sem a correção não
+//! grava 100 mil blobs (~30 min em debug): cai logo, por asserção ("o `snapshot` chegou ao
+//! `put`"). O controle com exatamente `MAX_FILES` arquivos prova que o limite é `>` e que o
+//! cenário chega ao `put` quando cabe (o teste de recusa não passa só porque nada é gravado);
+//! quem prova que o 3b RODA é o teste de recusa, não o controle (que passaria sem o 3b).
+//! Os testes com `carried_config` provam que a contagem inclui as entradas das classes
+//! desligadas, que o manifest final também leva.
+
+use arca_core::disk::DiskStore;
+use arca_core::engine::{Engine, EngineError, Roots, Snapshot};
+use arca_core::manifest::MAX_FILES;
+use arca_core::store::{BlobStore, Capabilities, StoreError};
+use arca_core::{EpochKeys, Error, ObjectId, ObjectKind, VaultKey};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+struct Tmp(PathBuf);
+
+impl Tmp {
+    fn new() -> Tmp {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).unwrap();
+        let hex: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let path = std::env::temp_dir().join(format!("arca-it-filecap-{hex}"));
+        fs::create_dir_all(&path).unwrap();
+        Tmp(path)
+    }
+}
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Um `DiskStore` que conta os `put` e falha o primeiro (`Unavailable`).
+#[derive(Clone)]
+struct FailingPut {
+    inner: DiskStore,
+    puts: Arc<AtomicUsize>,
+}
+
+impl BlobStore for FailingPut {
+    async fn put(&self, _id: &ObjectId, _bytes: &[u8]) -> Result<(), StoreError> {
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        Err(StoreError::Unavailable(std::io::ErrorKind::Other))
+    }
+
+    async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get(id).await
+    }
+
+    async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
+        self.inner.has(id).await
+    }
+
+    async fn list(&self, kind: ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
+        self.inner.list(kind).await
+    }
+
+    async fn delete(&self, id: &ObjectId) -> Result<(), StoreError> {
+        self.inner.delete(id).await
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
+
+/// Roda um `snapshot` de um Vault com `files` arquivos de 1 byte (nomes curtos, numa pasta só) e
+/// devolve o resultado e quantos `put` a loja viu. Com `carried_config`, outro dispositivo (`p`)
+/// publicou antes uma ponta com 1 arquivo de Config, e este dispositivo não tem pasta de Config
+/// (classe desligada): a entrada da ponta é levada (`carried`) e conta na lista final.
+async fn snapshot_of(files: usize, carried_config: bool) -> (Result<(), EngineError>, usize) {
+    let tmp = Tmp::new();
+    let (vault, config, store_dir) = (
+        tmp.0.join("vault"),
+        tmp.0.join("config"),
+        tmp.0.join("store"),
+    );
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&config).unwrap();
+    if carried_config {
+        let p_config = tmp.0.join("p-config");
+        fs::create_dir_all(&p_config).unwrap();
+        fs::write(p_config.join("settings.json"), b"{}").unwrap();
+        let publisher = Engine::new(
+            DiskStore::open(&store_dir).unwrap(),
+            EpochKeys::derive(&VaultKey::from_bytes([3u8; 32]), 1),
+            "disp-p",
+        )
+        .unwrap();
+        let p_roots = Roots {
+            vault: None,
+            config: Some(p_config),
+            secret: None,
+        };
+        let published = publisher.snapshot(&p_roots, 1).await.unwrap();
+        // premissa: a ponta existe (o snapshot de `p` gravou o manifest)
+        assert!(
+            matches!(published, Snapshot::Created { .. }),
+            "{published:?}"
+        );
+    }
+    let started = Instant::now();
+    for i in 0..files {
+        fs::write(vault.join(format!("{i:06}.md")), b"1").unwrap();
+    }
+    // premissa do cenário: a pasta tem mesmo `files` arquivos
+    assert_eq!(fs::read_dir(&vault).unwrap().count(), files);
+    eprintln!("criou {files} arquivos em {:?}", started.elapsed());
+
+    let puts = Arc::new(AtomicUsize::new(0));
+    let store = FailingPut {
+        inner: DiskStore::open(&store_dir).unwrap(),
+        puts: Arc::clone(&puts),
+    };
+    let keys = EpochKeys::derive(&VaultKey::from_bytes([3u8; 32]), 1);
+    let engine = Engine::new(store, keys, "disp-a").unwrap();
+    let roots = Roots {
+        vault: Some(vault),
+        // classe desligada = sem pasta (uma pasta vazia ligaria a classe e o piso `ClassEmptied`
+        // recusaria: a 1ª versão deste teste caiu nisso, no CI de `b4f082e`)
+        config: if carried_config { None } else { Some(config) },
+        secret: None,
+    };
+    let started = Instant::now();
+    let outcome = engine.snapshot(&roots, 1_000).await.map(|_| ());
+    eprintln!("snapshot em {:?}", started.elapsed());
+    (outcome, puts.load(Ordering::SeqCst))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_snapshot_with_more_than_max_files_refuses_before_any_put() {
+    let (outcome, puts) = snapshot_of(MAX_FILES + 1, false).await;
+
+    assert_eq!(
+        outcome.err(),
+        Some(EngineError::Object(Error::InvalidManifest(
+            "too many files"
+        ))),
+        "o snapshot deveria recusar pela contagem"
+    );
+    assert_eq!(puts, 0, "put chamado antes da recusa");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_snapshot_with_exactly_max_files_gets_past_the_precheck_and_reaches_the_put() {
+    let (outcome, puts) = snapshot_of(MAX_FILES, false).await;
+
+    assert_eq!(
+        outcome.err(),
+        Some(EngineError::Store(StoreError::Unavailable(
+            std::io::ErrorKind::Other
+        ))),
+        "com o limite exato o snapshot deveria chegar ao put (que falha)"
+    );
+    assert_eq!(puts, 1, "o primeiro put falha e o laço para");
+}
+
+/// A entrada de Config da ponta (classe desligada neste dispositivo) entra na lista final: 100.000
+/// arquivos de Vault + 1 carregada passam do teto. Só a lista dos arquivos lidos teria 100.000.
+#[tokio::test(flavor = "current_thread")]
+async fn the_count_includes_the_entries_of_disabled_classes_carried_from_the_tip() {
+    let (outcome, puts) = snapshot_of(MAX_FILES, true).await;
+
+    assert_eq!(
+        outcome.err(),
+        Some(EngineError::Object(Error::InvalidManifest(
+            "too many files"
+        ))),
+        "a entrada carregada tem de contar"
+    );
+    assert_eq!(puts, 0, "put chamado antes da recusa");
+}
+
+/// Controle do anterior: com a entrada carregada e um arquivo a menos (100.000 no total) o
+/// `snapshot` chega ao `put`; a recusa acima não vem de a ponta de outro dispositivo recusar tudo.
+#[tokio::test(flavor = "current_thread")]
+async fn with_the_carried_entry_included_exactly_max_files_still_reaches_the_put() {
+    let (outcome, puts) = snapshot_of(MAX_FILES - 1, true).await;
+
+    assert_eq!(
+        outcome.err(),
+        Some(EngineError::Store(StoreError::Unavailable(
+            std::io::ErrorKind::Other
+        ))),
+        "com 100.000 no total o snapshot deveria chegar ao put (que falha)"
+    );
+    assert_eq!(puts, 1, "o primeiro put falha e o laço para");
+}
