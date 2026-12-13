@@ -471,7 +471,6 @@ impl Manifest {
             return Err(Error::UnknownFormatVersion(self.format_version));
         }
         validate_device(&self.device)?;
-        self.check_file_count()?;
         let mut folded = HashSet::with_capacity(self.files.len());
         for (i, file) in self.files.iter().enumerate() {
             validate_path_shape(&file.path)?;
