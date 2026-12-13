@@ -23,6 +23,12 @@ pub const MAX_MANIFEST_JSON_BYTES: usize = 64 * 1024 * 1024;
 /// `MAX_MANIFEST_JSON_BYTES`. O erro é fixo e não repete o caminho de nenhum arquivo. Diz a causa
 /// e o que a pessoa pode fazer, porque o Warden mostra este texto a cada ciclo até ela agir.
 pub(crate) const MANIFEST_TOO_LARGE_TO_WRITE: &str = "too large: this vault has more files or longer paths than one manifest can hold; remove files or shorten folder paths";
+/// Texto do mesmo erro quando quem estoura é a FUSÃO de duas pontas (`merge`): apagar arquivos
+/// aqui não resolve (o `merge` só une os manifests das pontas e o Warden não tira snapshot com
+/// 2 pontas), então o texto não promete essa saída. Arca#470, achado do auditor e do revisor.
+// esqueleto: texto provisório, a implementação o troca e este `allow` sai
+#[allow(dead_code)]
+pub(crate) const MERGED_MANIFEST_TOO_LARGE: &str = "todo";
 /// Teto do caminho inteiro, em bytes.
 pub const MAX_PATH_BYTES: usize = 4096;
 /// Teto de um componente do caminho, em bytes.
@@ -457,6 +463,14 @@ impl Manifest {
             return Err(Error::InvalidManifest(MANIFEST_TOO_LARGE_TO_WRITE));
         }
         Ok(json)
+    }
+
+    /// Só confere o tamanho do JSON, sem `validate` e sem guardar o texto (o `snapshot` o usa
+    /// ANTES de gravar blobs, com uma projeção da lista final).
+    // esqueleto: ainda não confere nada, e este `allow` sai na implementação
+    #[allow(dead_code)]
+    pub(crate) fn ensure_fits(&self) -> Result<(), Error> {
+        Ok(())
     }
 
     /// Valida, confere que `key_epoch` é o das chaves e cifra como objeto `manifest`.
@@ -1352,6 +1366,30 @@ mod tests {
         assert_eq!(
             over.seal(&keys).map(|s| s.id),
             Err(Error::InvalidManifest(MANIFEST_TOO_LARGE_TO_WRITE))
+        );
+    }
+
+    #[test]
+    fn ensure_fits_accepts_the_exact_ceiling_and_refuses_one_byte_more() {
+        assert_eq!(
+            manifest_with_json_len(MAX_MANIFEST_JSON_BYTES).ensure_fits(),
+            Ok(())
+        );
+        assert_eq!(
+            manifest_with_json_len(MAX_MANIFEST_JSON_BYTES + 1).ensure_fits(),
+            Err(Error::InvalidManifest(MANIFEST_TOO_LARGE_TO_WRITE))
+        );
+    }
+
+    #[test]
+    fn the_too_large_texts_are_the_approved_sentences() {
+        assert_eq!(
+            MANIFEST_TOO_LARGE_TO_WRITE,
+            "too large: this vault has more files or longer relative paths than one manifest can hold; remove files or use shorter relative paths"
+        );
+        assert_eq!(
+            MERGED_MANIFEST_TOO_LARGE,
+            "too large: the merged manifest would exceed what one manifest can hold; this needs a smaller vault on one of the devices"
         );
     }
 
