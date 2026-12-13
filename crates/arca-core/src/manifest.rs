@@ -26,7 +26,7 @@ pub(crate) const MANIFEST_TOO_LARGE_TO_WRITE: &str = "too large: this vault has 
 /// Texto do mesmo erro quando quem estoura é a FUSÃO de duas pontas (`merge`): apagar arquivos
 /// aqui não resolve (o `merge` só une os manifests das pontas e o Warden não tira snapshot com
 /// 2 pontas), então o texto não promete essa saída. Arca#470, achado do auditor e do revisor.
-pub(crate) const MERGED_MANIFEST_TOO_LARGE: &str = "too large: the merged manifest would exceed what one manifest can hold; this needs a smaller vault on one of the devices";
+pub(crate) const MERGED_MANIFEST_TOO_LARGE: &str = "too large: the merged manifest would exceed what one manifest can hold; this needs a smaller vault on one device";
 /// Teto do caminho inteiro, em bytes.
 pub const MAX_PATH_BYTES: usize = 4096;
 /// Teto de um componente do caminho, em bytes.
