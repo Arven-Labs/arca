@@ -95,10 +95,13 @@ async fn a_merge_that_would_pass_the_json_ceiling_refuses_and_writes_nothing() {
     // a frase inteira do `merge` (sem promessa de saída que o `merge` não tem), não um prefixo
     assert_eq!(
         merged,
-        Err(EngineError::Object(Error::InvalidManifest(
-            "too large: the merged manifest would exceed what one manifest can hold; this needs a smaller vault on one of the devices"
-        ))),
+        Err(EngineError::Object(Error::MergedManifestTooLarge)),
         "o merge deveria recusar por tamanho"
+    );
+    assert_eq!(
+        merged.as_ref().err().map(ToString::to_string),
+        Some("invalid object: invalid manifest: too large: the merged manifest would exceed what one manifest can hold; this needs a smaller vault on one of the devices".to_string()),
+        "o texto que a pessoa vê"
     );
     // nada foi gravado: o armazenamento tem só os dois manifests de antes, ambos legíveis
     let heads = engine.heads().await.unwrap();

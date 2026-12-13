@@ -1411,10 +1411,7 @@ mod tests {
         // 1 byte a mais: a escrita recusa, com a frase de `MANIFEST_TOO_LARGE_TO_WRITE`, e a
         // leitura do mesmo JSON recusaria também (é a assimetria medida no arca#466)
         let over = manifest_with_json_len(MAX_MANIFEST_JSON_BYTES + 1);
-        assert_eq!(
-            over.to_vec(),
-            Err(Error::InvalidManifest(MANIFEST_TOO_LARGE_TO_WRITE))
-        );
+        assert_eq!(over.to_vec(), Err(Error::ManifestTooLarge));
         let over_json = serde_json::to_vec(&over).unwrap();
         assert_eq!(
             Manifest::from_slice(&over_json),
@@ -1429,10 +1426,7 @@ mod tests {
         // coberto pelo teste de `to_vec`, sem cifrar 64 MiB em build de teste (~10 s) à toa
         assert!(manifest(1, &["a.md"]).seal(&keys).is_ok());
         let over = manifest_with_json_len(MAX_MANIFEST_JSON_BYTES + 1);
-        assert_eq!(
-            over.seal(&keys).map(|s| s.id),
-            Err(Error::InvalidManifest(MANIFEST_TOO_LARGE_TO_WRITE))
-        );
+        assert_eq!(over.seal(&keys).map(|s| s.id), Err(Error::ManifestTooLarge));
     }
 
     #[test]
@@ -1443,7 +1437,7 @@ mod tests {
         );
         assert_eq!(
             manifest_with_json_len(MAX_MANIFEST_JSON_BYTES + 1).ensure_fits(),
-            Err(Error::InvalidManifest(MANIFEST_TOO_LARGE_TO_WRITE))
+            Err(Error::ManifestTooLarge)
         );
     }
 
@@ -1477,10 +1471,7 @@ mod tests {
         // premissas: os dois tetos estão mesmo estourados
         assert!(m.files.len() > MAX_FILES);
         assert!(serde_json::to_vec(&m).unwrap().len() > MAX_MANIFEST_JSON_BYTES);
-        assert_eq!(
-            m.ensure_fits(),
-            Err(Error::InvalidManifest(MANIFEST_TOO_LARGE_TO_WRITE))
-        );
+        assert_eq!(m.ensure_fits(), Err(Error::ManifestTooLarge));
     }
 
     #[test]
@@ -1492,6 +1483,24 @@ mod tests {
         assert_eq!(
             MERGED_MANIFEST_TOO_LARGE,
             "too large: the merged manifest would exceed what one manifest can hold; this needs a smaller vault on one of the devices"
+        );
+    }
+
+    /// O texto que a pessoa vê não mudou com a variante tipada: o prefixo e a frase de cada uma,
+    /// sem trocar uma pela outra (arca, P-45 (3), item 5).
+    #[test]
+    fn the_typed_too_large_errors_display_exactly_the_old_texts() {
+        assert_eq!(
+            Error::ManifestTooLarge.to_string(),
+            format!("invalid manifest: {MANIFEST_TOO_LARGE_TO_WRITE}")
+        );
+        assert_eq!(
+            Error::MergedManifestTooLarge.to_string(),
+            format!("invalid manifest: {MERGED_MANIFEST_TOO_LARGE}")
+        );
+        assert_ne!(
+            Error::ManifestTooLarge.to_string(),
+            Error::MergedManifestTooLarge.to_string()
         );
     }
 
