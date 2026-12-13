@@ -2,6 +2,9 @@
 
 Mais recente no topo.
 
+### 2026-12-13 — Sessão 186 (individual, só documentos: ADR 0019, gateway hospedado do `/arca/v1/`; P-50)
+Aberta pelo projeto anchor (ADR 0010 do anchor, decisão 3). Decidido pelo dono: o gateway mora aqui como crate novo; entitlement = token assinado de 1 h verificado offline; cota em SQLite; cancelamento corta só a gravação e a leitura continua por um prazo de retenção (prazo ainda do dono). Rascunho lido pelo `arquiteto` e pelo `security-auditor`; achados aplicados no ADR (cota por tabela de objetos, `aud`/`typ`/`kid` e algoritmo fixo, credencial S3 sem delete, checklist do §4.2, custo de `list` sobre S3, `with_prefix` sem mexer em `S3Config`). Nenhum código, nenhuma medição. Aberto: P-50; arven precisa de item próprio para o formato do token.
+
 ### 2026-12-13 — Sessão 185 (individual: P-45 (3) itens 4 e 5, erro tipado para "manifest grande demais"; arca#492)
 
 - **Escolha:** a recomendação da Sessão 184 (item (e)). Fonte lida: `error.rs:5-50`, `engine.rs:1078-1085` (o `==` por texto), `manifest.rs:27-31,535`, `warden-sync/src/arca_sync.rs:1179,1222-1245,2038` e os `Cargo.toml` do Warden (pin `445f405`). Plano aprovado em plan mode.
