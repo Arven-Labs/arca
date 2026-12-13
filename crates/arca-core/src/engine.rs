@@ -1324,17 +1324,15 @@ impl<S: BlobStore> Engine<S> {
             self.snapshot_manifest(
                 prev.as_ref(),
                 now_ms,
-                carried
+                survivors
                     .iter()
-                    .copied()
-                    .cloned()
-                    .chain(survivors.iter().map(|s| FileEntry {
+                    .map(|s| FileEntry {
                         path: s.candidate.path.clone(),
                         class: s.candidate.class,
                         blob: Hash32([0; 32]),
                         size: s.size,
                         sha256: s.sha256,
-                    }))
+                    })
                     .collect(),
             )
             .ensure_fits()?;
