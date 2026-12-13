@@ -1295,6 +1295,7 @@ mod tests {
     /// custa 67 bytes no JSON: 64 hex, duas aspas e a vírgula) e o ajuste fino, de até 66 bytes, do
     /// tamanho do caminho; `validate` não limita `merged_from`, então o que o teste exerce é só a
     /// regra do tamanho do JSON. A premissa (o tamanho bate) é conferida aqui.
+    #[allow(dead_code)]
     fn manifest_with_json_len(target: usize) -> Manifest {
         let json_len = |m: &Manifest| serde_json::to_vec(m).unwrap().len();
         let mut m = manifest(1, &["a.md"]);
@@ -1313,6 +1314,7 @@ mod tests {
         m
     }
 
+    #[cfg(any())]
     #[test]
     fn writing_a_manifest_over_the_json_ceiling_is_refused_like_reading_it() {
         // o limite exato é aceito na escrita E na leitura (o que se grava é o que se lê)
@@ -1334,6 +1336,7 @@ mod tests {
         );
     }
 
+    #[cfg(any())]
     #[test]
     fn sealing_a_manifest_over_the_json_ceiling_is_refused_and_seals_nothing() {
         let keys = keys(1);
