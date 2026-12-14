@@ -1241,9 +1241,9 @@ impl<S: BlobStore> Engine<S> {
         // que o manifest final levaria se ninguém sumisse: `carried` (classes desligadas) mais os
         // candidatos já sem colisão de caixa. **Mais duro que a recusa do `seal` por um ciclo:** um
         // arquivo que some ou é pulado na 1ª passada deixaria o total em `MAX_FILES` e o snapshot
-        // passaria; aqui ele recusa, e o ciclo seguinte (sem o arquivo) passa. Vence também o
-        // `ClassEmptied` (decidido na 1ª passada) e, com os bytes também estourados, a frase com
-        // ação do 3b (a contagem é vista antes). Decisão do dono, P-45 (3b), Sessão 188.
+        // passaria; aqui ele recusa, e o ciclo seguinte passa se o arquivo não reaparecer. Vence
+        // também o `ClassEmptied` (decidido na 1ª passada) e, com os bytes também estourados, a
+        // frase com ação do 3b (a contagem é vista antes). Decisão do dono, P-45 (3b), Sessão 188.
         ensure_file_count(carried.len() + candidates.len())?;
 
         // piso: uma classe ligada que tinha entradas e ficaria sem nenhuma só passa se o
@@ -1316,7 +1316,9 @@ impl<S: BlobStore> Engine<S> {
         // passa do teto, ou com mais de `MAX_FILES` arquivos, cifrava e gravava cada arquivo
         // novo (id novo a cada tentativa) e só o `seal` do fim recusava, a cada ciclo do Warden:
         // blobs órfãos sem fim
-        // (arca#470). A projeção usa o que a 1ª passada já sabe (caminho, classe, sha256, tamanho)
+        // (arca#470). A contagem acima do teto já foi recusada no passo 2b (sem ler nada), então
+        // aqui o que pega de fato é o JSON; a conferência da contagem do `ensure_fits` é rede.
+        // A projeção usa o que a 1ª passada já sabe (caminho, classe, sha256, tamanho)
         // e um blob de 64 hex fixos no lugar do que ainda não existe, mais as entradas das classes
         // desligadas, que o manifest final também leva. O cabeçalho vem do MESMO construtor do
         // manifest final (`snapshot_manifest`): com `base_version` nulo e `counter` 0 a projeção

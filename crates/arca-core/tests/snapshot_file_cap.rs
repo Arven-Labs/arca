@@ -7,8 +7,11 @@
 //! A loja `FailingPut` conta os `put` e falha o primeiro. Assim a rodada sem a correção não
 //! grava 100 mil blobs (~30 min em debug): cai logo, por asserção ("o `snapshot` chegou ao
 //! `put`"). O controle com exatamente `MAX_FILES` arquivos prova que o limite é `>` e que o
-//! cenário chega ao `put` quando cabe (o teste de recusa não passa só porque nada é gravado);
-//! quem prova que o 3b RODA é o teste de recusa, não o controle (que passaria sem o 3b).
+//! cenário chega ao `put` quando cabe (o teste de recusa não passa só porque nada é gravado).
+//! **Desde o (f) (Sessão 188) a recusa por contagem vem do passo 2b, antes de qualquer leitura:**
+//! os testes de recusa daqui provam o 2b, e a conferência de contagem do 3b (`ensure_fits`) ficou
+//! como rede, coberta só pelo unitário de `manifest.rs`. Os bytes do 3b têm o teste próprio
+//! (`snapshot_manifest_cap.rs`).
 //! Os testes com `carried_config` provam que a contagem inclui as entradas das classes
 //! desligadas, que o manifest final também leva.
 //!
@@ -17,7 +20,7 @@
 //! zero, então a contagem de `put` não vê isso: os testes `*_unreadable_*` põem um arquivo sem
 //! permissão de leitura, que só a 1ª passada abre (`Io(PermissionDenied)`).
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 use arca_core::disk::DiskStore;
 use arca_core::engine::{Engine, EngineError, Roots, Snapshot};
@@ -89,16 +92,18 @@ impl BlobStore for FailingPut {
 /// publicou antes uma ponta com 1 arquivo de Config, e este dispositivo não tem pasta de Config
 /// (classe desligada): a entrada da ponta é levada (`carried`) e conta na lista final.
 async fn snapshot_of(files: usize, carried_config: bool) -> (Result<(), EngineError>, usize) {
-    snapshot_with(files, carried_config, false).await
+    snapshot_with(files, carried_config, false, &[]).await
 }
 
 /// Como `snapshot_of`; com `unreadable`, o 1º arquivo do Vault perde a permissão de leitura
 /// depois do scan poder listá-lo (o scan só lê metadados). Só a 1ª passada do `snapshot` o abre:
-/// o `Io(PermissionDenied)` dela é o sinal de que a leitura rodou.
+/// o `Io(PermissionDenied)` dela é o sinal de que a leitura rodou. `extra` são nomes a mais no
+/// Vault (além dos `files`), por exemplo um par que só difere pela caixa.
 async fn snapshot_with(
     files: usize,
     carried_config: bool,
     unreadable: bool,
+    extra: &[&str],
 ) -> (Result<(), EngineError>, usize) {
     let tmp = Tmp::new();
     let (vault, config, store_dir) = (
@@ -134,8 +139,11 @@ async fn snapshot_with(
     for i in 0..files {
         fs::write(vault.join(format!("{i:06}.md")), b"1").unwrap();
     }
-    // premissa do cenário: a pasta tem mesmo `files` arquivos
-    assert_eq!(fs::read_dir(&vault).unwrap().count(), files);
+    for name in extra {
+        fs::write(vault.join(name), b"1").unwrap();
+    }
+    // premissa do cenário: a pasta tem mesmo `files` arquivos, mais os `extra`
+    assert_eq!(fs::read_dir(&vault).unwrap().count(), files + extra.len());
     eprintln!("criou {files} arquivos em {:?}", started.elapsed());
     if unreadable {
         let victim = vault.join("000000.md");
@@ -233,7 +241,7 @@ async fn with_the_carried_entry_included_exactly_max_files_still_reaches_the_put
 /// nem roda (o arquivo ilegível nunca é aberto).
 #[tokio::test(flavor = "current_thread")]
 async fn over_max_files_with_an_unreadable_file_refuses_by_count_without_reading() {
-    let (outcome, puts) = snapshot_with(MAX_FILES + 1, false, true).await;
+    let (outcome, puts) = snapshot_with(MAX_FILES + 1, false, true, &[]).await;
 
     assert_eq!(
         outcome.err(),
@@ -249,7 +257,7 @@ async fn over_max_files_with_an_unreadable_file_refuses_by_count_without_reading
 /// dá `Io(PermissionDenied)`; a recusa acima não vem de "qualquer ilegível recusa".
 #[tokio::test(flavor = "current_thread")]
 async fn exactly_max_files_with_an_unreadable_file_reaches_the_first_pass() {
-    let (outcome, puts) = snapshot_with(MAX_FILES, false, true).await;
+    let (outcome, puts) = snapshot_with(MAX_FILES, false, true, &[]).await;
 
     assert_eq!(
         outcome.err(),
@@ -263,7 +271,7 @@ async fn exactly_max_files_with_an_unreadable_file_reaches_the_first_pass() {
 /// Vault + 1 carregada passam do teto, e a recusa vem antes da 1ª passada.
 #[tokio::test(flavor = "current_thread")]
 async fn the_early_count_includes_the_carried_entries() {
-    let (outcome, puts) = snapshot_with(MAX_FILES, true, true).await;
+    let (outcome, puts) = snapshot_with(MAX_FILES, true, true, &[]).await;
 
     assert_eq!(
         outcome.err(),
@@ -278,12 +286,28 @@ async fn the_early_count_includes_the_carried_entries() {
 /// Controle do anterior: 99.999 de Vault + 1 carregada = 100.000 no total chega à 1ª passada.
 #[tokio::test(flavor = "current_thread")]
 async fn exactly_max_files_counting_the_carried_entry_reaches_the_first_pass() {
-    let (outcome, puts) = snapshot_with(MAX_FILES - 1, true, true).await;
+    let (outcome, puts) = snapshot_with(MAX_FILES - 1, true, true, &[]).await;
 
     assert_eq!(
         outcome.err(),
         Some(EngineError::Io(std::io::ErrorKind::PermissionDenied)),
         "com 100.000 no total a 1ª passada roda e falha no arquivo ilegível"
+    );
+    assert_eq!(puts, 0, "a 1ª passada falha antes de qualquer put");
+}
+
+/// A contagem do passo 2b é a dos candidatos DEPOIS do `dedupe`: 99.999 arquivos + `X.md` e `x.md`
+/// são 100.001 nomes no disco (Linux distingue a caixa), mas o manifest só leva um dos dois, então
+/// são 100.000 e a 1ª passada roda (`Io`, pelo ilegível). Caracterização do que o código já faz;
+/// só a mutação "contar antes do `dedupe`" a prova (revisor, Sessão 188).
+#[tokio::test(flavor = "current_thread")]
+async fn the_early_count_is_taken_after_the_case_collisions_are_dropped() {
+    let (outcome, puts) = snapshot_with(MAX_FILES - 1, false, true, &["X.md", "x.md"]).await;
+
+    assert_eq!(
+        outcome.err(),
+        Some(EngineError::Io(std::io::ErrorKind::PermissionDenied)),
+        "com 100.000 depois do dedupe a 1ª passada roda e falha no arquivo ilegível"
     );
     assert_eq!(puts, 0, "a 1ª passada falha antes de qualquer put");
 }
