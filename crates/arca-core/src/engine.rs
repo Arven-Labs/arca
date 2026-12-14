@@ -1244,7 +1244,7 @@ impl<S: BlobStore> Engine<S> {
         // passaria; aqui ele recusa, e o ciclo seguinte passa se o arquivo não reaparecer. Vence
         // também o `ClassEmptied` (decidido na 1ª passada) e, com os bytes também estourados, a
         // frase com ação do 3b (a contagem é vista antes). Decisão do dono, P-45 (3b), Sessão 188.
-        ensure_file_count(carried.len() + candidates.len())?;
+        ensure_file_count(carried.len() + candidates.len()).map_err(|_| Error::ManifestTooLarge)?;
 
         // piso: uma classe ligada que tinha entradas e ficaria sem nenhuma só passa se o
         // consumidor autorizou. Raiz ausente já parou no scan; vazia propagaria N remoções.
