@@ -8,6 +8,9 @@ rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/Arven-Labs/arca"
 
+[profile.test]
+opt-level = 3
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
