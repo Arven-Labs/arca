@@ -1234,6 +1234,7 @@ impl<S: BlobStore> Engine<S> {
         if let Some((old, _)) = old_tip {
             old.verify_carried(&carried).await?;
         }
+        ensure_file_count(carried.len() + candidates.len())?;
         let candidates = dedupe(candidates, &mut skipped);
 
         // 2b. contagem acima de `MAX_FILES` recusa AQUI, antes da 1ª passada (que lê e calcula o
@@ -1244,7 +1245,6 @@ impl<S: BlobStore> Engine<S> {
         // passaria; aqui ele recusa, e o ciclo seguinte passa se o arquivo não reaparecer. Vence
         // também o `ClassEmptied` (decidido na 1ª passada) e, com os bytes também estourados, a
         // frase com ação do 3b (a contagem é vista antes). Decisão do dono, P-45 (3b), Sessão 188.
-        ensure_file_count(carried.len() + candidates.len())?;
 
         // piso: uma classe ligada que tinha entradas e ficaria sem nenhuma só passa se o
         // consumidor autorizou. Raiz ausente já parou no scan; vazia propagaria N remoções.
