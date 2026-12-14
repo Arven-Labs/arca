@@ -20,7 +20,8 @@ use crate::journal::{recover_all, ApplyGroup, Journal, Phase};
 use crate::kept::{self, KeptOriginal};
 use crate::losers::{self, ClearReport, LoserCopy};
 use crate::manifest::{
-    conflict_copy_base, validate_device, validate_path, Class, FileEntry, Hash32, Manifest,
+    conflict_copy_base, ensure_file_count, validate_device, validate_path, Class, FileEntry,
+    Hash32, Manifest,
 };
 use crate::merge::{common_ancestor, fit_copy_name, merge_files, reachable, Conflict, Side};
 use crate::object::{ObjectId, ObjectKind};
@@ -1181,7 +1182,8 @@ impl<S: BlobStore> Engine<S> {
     /// uma lista vazia (arca#198). Com ele, a ponta velha é a base dos dois, mas o manifest novo
     /// não a cita (`base_version` segue nulo) e o `carried` é **recifrado**: a época nova não
     /// referencia blobs da anterior (ADR 0018, item 5). Ordem: varre as pastas, **confere** o
-    /// `carried` (`verify_carried`, nada gravado), **lê** cada candidato (1ª passada: calcula
+    /// `carried` (`verify_carried`, nada gravado), **recusa** `carried` mais candidatos acima de
+    /// `MAX_FILES` (passo 2b, sem ler nenhum arquivo), **lê** cada candidato (1ª passada: calcula
     /// `sha256` e `size`, compara com a ponta e descarta o texto) para saber quais sobrevivem à
     /// leitura, aplica o piso `ClassEmptied` com esses sobreviventes, e só então relê e envia os
     /// blobs que mudaram (2ª passada, só os que precisam de `put`), reaplica o piso com a lista
@@ -1233,6 +1235,16 @@ impl<S: BlobStore> Engine<S> {
             old.verify_carried(&carried).await?;
         }
         let candidates = dedupe(candidates, &mut skipped);
+
+        // 2b. contagem acima de `MAX_FILES` recusa AQUI, antes da 1ª passada (que lê e calcula o
+        // sha256 de todo candidato: 3 a 5 s por ciclo com 100.001 arquivos, arca#502). Conta o
+        // que o manifest final levaria se ninguém sumisse: `carried` (classes desligadas) mais os
+        // candidatos já sem colisão de caixa. **Mais duro que a recusa do `seal` por um ciclo:** um
+        // arquivo que some ou é pulado na 1ª passada deixaria o total em `MAX_FILES` e o snapshot
+        // passaria; aqui ele recusa, e o ciclo seguinte (sem o arquivo) passa. Vence também o
+        // `ClassEmptied` (decidido na 1ª passada) e, com os bytes também estourados, a frase com
+        // ação do 3b (a contagem é vista antes). Decisão do dono, P-45 (3b), Sessão 188.
+        ensure_file_count(carried.len() + candidates.len())?;
 
         // piso: uma classe ligada que tinha entradas e ficaria sem nenhuma só passa se o
         // consumidor autorizou. Raiz ausente já parou no scan; vazia propagaria N remoções.

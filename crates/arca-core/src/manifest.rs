@@ -19,6 +19,15 @@ use zeroize::Zeroizing;
 pub const MAX_FILES: usize = 100_000;
 /// Texto do erro quando o manifest tem mais de `MAX_FILES` entradas (`validate` e `ensure_fits`).
 pub(crate) const TOO_MANY_FILES: &str = "too many files";
+
+/// A regra de contagem, em uma função só: o `validate`, o `ensure_fits` e a recusa do `snapshot`
+/// logo depois do scan (antes da 1ª passada de leitura) a usam, com o mesmo erro e o mesmo texto.
+pub(crate) fn ensure_file_count(count: usize) -> Result<(), Error> {
+    if count > MAX_FILES {
+        return Err(Error::InvalidManifest(TOO_MANY_FILES));
+    }
+    Ok(())
+}
 /// Teto do JSON decifrado, em bytes. Palpite a revisar na Fase 3/4.
 pub const MAX_MANIFEST_JSON_BYTES: usize = 64 * 1024 * 1024;
 /// Texto do erro de `to_vec` (e portanto de `seal`) quando o JSON passaria de
@@ -520,10 +529,7 @@ impl Manifest {
 
     /// A regra de contagem, uma só para o `validate` e para `ensure_fits`.
     fn check_file_count(&self) -> Result<(), Error> {
-        if self.files.len() > MAX_FILES {
-            return Err(Error::InvalidManifest(TOO_MANY_FILES));
-        }
-        Ok(())
+        ensure_file_count(self.files.len())
     }
 
     /// Serializa em `out`, que para de aceitar bytes acima do teto (o JSON de um vault enorme não
