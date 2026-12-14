@@ -17,8 +17,20 @@ use zeroize::Zeroizing;
 
 /// Teto de arquivos por manifest. Palpite a revisar na Fase 3/4.
 pub const MAX_FILES: usize = 100_000;
-/// Texto do erro quando o manifest tem mais de `MAX_FILES` entradas (`validate` e `ensure_fits`).
+/// Texto do erro quando o manifest tem mais de `MAX_FILES` entradas (`validate`, `ensure_fits` e a
+/// recusa do passo 2b de `build_snapshot`, via `ensure_file_count`).
 pub(crate) const TOO_MANY_FILES: &str = "too many files";
+
+/// A regra de contagem, em uma função só: o `validate`, o `ensure_fits` e a recusa de
+/// `build_snapshot` (usado por `snapshot` e `begin_epoch`) logo depois do scan, antes da 1ª
+/// passada de leitura, a usam, com o mesmo erro e o mesmo texto.
+pub(crate) fn ensure_file_count(count: usize) -> Result<(), Error> {
+    if count > MAX_FILES {
+        return Err(Error::InvalidManifest(TOO_MANY_FILES));
+    }
+    Ok(())
+}
+
 /// Teto do JSON decifrado, em bytes. Palpite a revisar na Fase 3/4.
 pub const MAX_MANIFEST_JSON_BYTES: usize = 64 * 1024 * 1024;
 /// Texto do erro de `to_vec` (e portanto de `seal`) quando o JSON passaria de
@@ -507,9 +519,12 @@ impl Manifest {
     /// `validate` e sem guardar o texto: o `snapshot` o usa ANTES de gravar blobs, com uma
     /// projeção da lista final (blob de 64 hex fixos no lugar do que ainda não existe), para a
     /// recusa não deixar blobs órfãos. A regra que vale é a do `to_vec`; esta só a antecipa.
-    /// **A ordem é de propósito a inversa da do `to_vec`** (bytes, depois contagem): quando os
-    /// dois tetos estouram, a pessoa vê a frase com ação (`MANIFEST_TOO_LARGE_TO_WRITE`), a que o
-    /// Warden já mostrava (decisão do dono, Sessão 184). A projeção pode divergir da final por um
+    /// **A ordem é de propósito a inversa da do `to_vec`** (bytes, depois contagem): chamado
+    /// sozinho, com os dois tetos estourados ele dá a frase com ação (`MANIFEST_TOO_LARGE_TO_WRITE`),
+    /// a que o Warden já mostrava (decisão do dono, Sessão 184). **No `snapshot` isso não alcança
+    /// o caso dos dois estourados:** a contagem é recusada antes, logo depois do scan (passo 2b,
+    /// `ensure_file_count`), e a pessoa vê "too many files" (decisão do dono, Sessão 188); aqui a
+    /// contagem fica como rede para a projeção. A projeção pode divergir da final por um
     /// tamanho que cruzou uma casa decimal entre as duas leituras do arquivo (os bytes) e por um
     /// arquivo que sumiu entre as passadas (a contagem só encolhe; os bytes também, salvo a casa
     /// decimal).
@@ -520,10 +535,7 @@ impl Manifest {
 
     /// A regra de contagem, uma só para o `validate` e para `ensure_fits`.
     fn check_file_count(&self) -> Result<(), Error> {
-        if self.files.len() > MAX_FILES {
-            return Err(Error::InvalidManifest(TOO_MANY_FILES));
-        }
-        Ok(())
+        ensure_file_count(self.files.len())
     }
 
     /// Serializa em `out`, que para de aceitar bytes acima do teto (o JSON de um vault enorme não
@@ -1458,9 +1470,10 @@ mod tests {
         );
     }
 
-    /// Decisão do dono (Sessão 184): quando a contagem E os bytes estouram, a pré-checagem do
-    /// `snapshot` mostra a frase com ação (`MANIFEST_TOO_LARGE_TO_WRITE`), como no #470, e não
-    /// "too many files". Só a contagem estourada (JSON pequeno) continua dando "too many files".
+    /// Decisão do dono (Sessão 184): quando a contagem E os bytes estouram, o `ensure_fits` (a
+    /// pré-checagem do passo 3b) dá a frase com ação (`MANIFEST_TOO_LARGE_TO_WRITE`), como no #470,
+    /// e não "too many files". Só a contagem estourada (JSON pequeno) dá "too many files". **No
+    /// `snapshot` a contagem vence antes (passo 2b, Sessão 188):** este teste fixa só o `ensure_fits`.
     #[test]
     fn ensure_fits_with_count_and_bytes_both_over_gives_the_sentence_with_the_action() {
         let long = "a".repeat(600);
