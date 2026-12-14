@@ -11,6 +11,13 @@
 //! quem prova que o 3b RODA é o teste de recusa, não o controle (que passaria sem o 3b).
 //! Os testes com `carried_config` provam que a contagem inclui as entradas das classes
 //! desligadas, que o manifest final também leva.
+//!
+//! (f) (Sessão 188): a contagem também é conferida logo depois do scan, ANTES da 1ª passada (que lê
+//! e calcula o sha256 de todo candidato, 3 a 5 s com 100.001 arquivos, arca#502). O `put` já era
+//! zero, então a contagem de `put` não vê isso: os testes `*_unreadable_*` põem um arquivo sem
+//! permissão de leitura, que só a 1ª passada abre (`Io(PermissionDenied)`).
+
+#![cfg(target_os = "linux")]
 
 use arca_core::disk::DiskStore;
 use arca_core::engine::{Engine, EngineError, Roots, Snapshot};
@@ -18,6 +25,7 @@ use arca_core::manifest::MAX_FILES;
 use arca_core::store::{BlobStore, Capabilities, StoreError};
 use arca_core::{EpochKeys, Error, ObjectId, ObjectKind, VaultKey};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -81,6 +89,17 @@ impl BlobStore for FailingPut {
 /// publicou antes uma ponta com 1 arquivo de Config, e este dispositivo não tem pasta de Config
 /// (classe desligada): a entrada da ponta é levada (`carried`) e conta na lista final.
 async fn snapshot_of(files: usize, carried_config: bool) -> (Result<(), EngineError>, usize) {
+    snapshot_with(files, carried_config, false).await
+}
+
+/// Como `snapshot_of`; com `unreadable`, o 1º arquivo do Vault perde a permissão de leitura
+/// depois do scan poder listá-lo (o scan só lê metadados). Só a 1ª passada do `snapshot` o abre:
+/// o `Io(PermissionDenied)` dela é o sinal de que a leitura rodou.
+async fn snapshot_with(
+    files: usize,
+    carried_config: bool,
+    unreadable: bool,
+) -> (Result<(), EngineError>, usize) {
     let tmp = Tmp::new();
     let (vault, config, store_dir) = (
         tmp.0.join("vault"),
@@ -118,6 +137,17 @@ async fn snapshot_of(files: usize, carried_config: bool) -> (Result<(), EngineEr
     // premissa do cenário: a pasta tem mesmo `files` arquivos
     assert_eq!(fs::read_dir(&vault).unwrap().count(), files);
     eprintln!("criou {files} arquivos em {:?}", started.elapsed());
+    if unreadable {
+        let victim = vault.join("000000.md");
+        let mut mode = fs::metadata(&victim).unwrap().permissions();
+        mode.set_mode(0o000);
+        fs::set_permissions(&victim, mode).unwrap();
+        // premissa: o arquivo está mesmo ilegível (como root o teste não prova nada)
+        assert_eq!(
+            fs::File::open(&victim).err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+    }
 
     let puts = Arc::new(AtomicUsize::new(0));
     let store = FailingPut {
@@ -197,4 +227,63 @@ async fn with_the_carried_entry_included_exactly_max_files_still_reaches_the_put
         "com 100.000 no total o snapshot deveria chegar ao put (que falha)"
     );
     assert_eq!(puts, 1, "o primeiro put falha e o laço para");
+}
+
+/// (f): com 100.001 arquivos, um deles ilegível, a recusa por contagem vem do scan e a 1ª passada
+/// nem roda (o arquivo ilegível nunca é aberto).
+#[tokio::test(flavor = "current_thread")]
+async fn over_max_files_with_an_unreadable_file_refuses_by_count_without_reading() {
+    let (outcome, puts) = snapshot_with(MAX_FILES + 1, false, true).await;
+
+    assert_eq!(
+        outcome.err(),
+        Some(EngineError::Object(Error::InvalidManifest(
+            "too many files"
+        ))),
+        "a contagem tem de recusar antes da 1ª passada (que daria Io)"
+    );
+    assert_eq!(puts, 0, "put chamado antes da recusa");
+}
+
+/// Controle do anterior: com exatamente `MAX_FILES` o mesmo arquivo ilegível chega à 1ª passada e
+/// dá `Io(PermissionDenied)`; a recusa acima não vem de "qualquer ilegível recusa".
+#[tokio::test(flavor = "current_thread")]
+async fn exactly_max_files_with_an_unreadable_file_reaches_the_first_pass() {
+    let (outcome, puts) = snapshot_with(MAX_FILES, false, true).await;
+
+    assert_eq!(
+        outcome.err(),
+        Some(EngineError::Io(std::io::ErrorKind::PermissionDenied)),
+        "com o limite exato a 1ª passada roda e falha no arquivo ilegível"
+    );
+    assert_eq!(puts, 0, "a 1ª passada falha antes de qualquer put");
+}
+
+/// (f) com a entrada carregada (Config desligada, publicada por outro dispositivo): 100.000 de
+/// Vault + 1 carregada passam do teto, e a recusa vem antes da 1ª passada.
+#[tokio::test(flavor = "current_thread")]
+async fn the_early_count_includes_the_carried_entries() {
+    let (outcome, puts) = snapshot_with(MAX_FILES, true, true).await;
+
+    assert_eq!(
+        outcome.err(),
+        Some(EngineError::Object(Error::InvalidManifest(
+            "too many files"
+        ))),
+        "a entrada carregada tem de contar na recusa antecipada"
+    );
+    assert_eq!(puts, 0, "put chamado antes da recusa");
+}
+
+/// Controle do anterior: 99.999 de Vault + 1 carregada = 100.000 no total chega à 1ª passada.
+#[tokio::test(flavor = "current_thread")]
+async fn exactly_max_files_counting_the_carried_entry_reaches_the_first_pass() {
+    let (outcome, puts) = snapshot_with(MAX_FILES - 1, true, true).await;
+
+    assert_eq!(
+        outcome.err(),
+        Some(EngineError::Io(std::io::ErrorKind::PermissionDenied)),
+        "com 100.000 no total a 1ª passada roda e falha no arquivo ilegível"
+    );
+    assert_eq!(puts, 0, "a 1ª passada falha antes de qualquer put");
 }
