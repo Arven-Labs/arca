@@ -2,6 +2,23 @@
 
 Mais recente no topo.
 
+### 2026-12-14 — Sessão 187 (individual, só medição e registro: P-45 (3), item (f), custo da 1ª passada do `snapshot`; arca#502)
+
+- **Escolha:** "(f), começa por medir" (recomendação da Sessão 185). Plano aprovado em plan mode. Fonte lida: `engine.rs:1230-1337` em `origin/main`. O registro dizia "custo não medido", mas a Sessão 184 já tinha 7,8 s (debug) para 100.001 arquivos de 1 B; faltava o custo com arquivos maiores.
+- **Medição (PR `mut/medicao-f-primeira-passada`, #502, fechado; `90bffe0`, run `49302250205`, job vermelho de propósito pelo `panic!` com a tabela):** build de teste com `opt-level=3` (perfil só na branch), ubuntu-24.04, cache quente. Premissas conferidas na saída (`on_disk`, `candidates`, `skipped`, `puts`).
+
+| Cenário | scan | snapshot inteiro | 1ª passada |
+|---|---|---|---|
+| A: 100.001 x 1 B | 0,20 s | 3,27 s | 3,07 s |
+| B: 100.001 x 16 KiB (1.563 MiB) | 0,20 s | 5,48 s | 5,28 s (~296 MiB/s) |
+| C: 8 x 64 MiB (512 MiB, chega ao `put`) | ~0 | 1,27 s | 1,27 s (~402 MiB/s; inclui cifrar o 1º arquivo) |
+
+- **Leitura:** antecipar a recusa por contagem logo depois do scan poupa 3 a 5 s por ciclo, num vault já recusado; o custo cresce com os bytes (~300 a 400 MiB/s: 10 GB em 100 mil arquivos daria ~25 a 35 s, extrapolação, não medida). A antecipação é mais dura que a recusa final (um arquivo que some na 1ª passada deixaria de ser contado). **Recomendação ao dono: não fazer; a decisão é dele.**
+- **Não medido:** disco frio (HDD, rede); o Warden real; release de verdade (o perfil de teste com `opt-level=3` é aproximação).
+- **Mudança:** só `project/PENDING.md` (P-45 (3b), "custo não medido" riscado) e este registro. Nenhum código de produto.
+- **Em aberto, seu:** (f) fazer ou riscar de vez; (b) e (c) como na Sessão 185; P-46 (3)(c)/(d), P-44; subir o pin do Warden.
+- **Próximo (fonte lida: o PENDING P-45 (3b) acima e a Sessão 185):** nada de código sem decisão sua.
+
 ### 2026-12-13 — Sessão 186 (individual, só documentos: ADR 0019, gateway hospedado do `/arca/v1/`; P-50)
 Aberta pelo projeto anchor (ADR 0010 do anchor, decisão 3). Decidido pelo dono: o gateway mora aqui como crate novo; entitlement = token assinado de 1 h verificado offline; cota em SQLite; cancelamento corta só a gravação e a leitura continua por um prazo de retenção (prazo ainda do dono). Rascunho lido pelo `arquiteto` e pelo `security-auditor`; achados aplicados no ADR (cota por tabela de objetos, `aud`/`typ`/`kid` e algoritmo fixo, credencial S3 sem delete, checklist do §4.2, custo de `list` sobre S3, `with_prefix` sem mexer em `S3Config`). Nenhum código, nenhuma medição. Aberto: P-50; arven precisa de item próprio para o formato do token.
 
