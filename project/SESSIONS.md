@@ -2,6 +2,13 @@
 
 Mais recente no topo.
 
+### 2026-12-14 — Sessão 189 (individual, só registro: P-46 (7)(c) já resolvido no Warden)
+
+- **Correção de nome:** a Sessão 188 escreve "P-46 (3)(c)/(d)"; os itens (c) e (d) são do **P-46 (7)** (`PENDING.md`). O (3) trata do `Debug` dos tipos.
+- **Conferido em `origin/main` do Warden (2026-12-14):** `arca_sync.rs:1290` tem o braço `OverlappingRoots { .. } | ParentDirInRoot { .. } => (first_attempt, Some(Remedy::NeedsRepair))` em `rotation_error_of`, e `arca_sync.rs:2104` tem um teste com as duas variantes. O (c) do PENDING (que dizia `_ => (false, None)`) está defasado e foi riscado. **Não rodei esse teste nem li o texto da tela.**
+- **Em aberto, seu:** P-46 (7)(d) (`../vault` com uma só classe ligada, hoje recusado em `engine.rs:129`; não li como o Warden monta as pastas); o `sha256` e o `blob` de `secret` visíveis no `Debug` (P-46 (3)); P-44 Etapa 3 (1) a (6).
+- **Próximo (fonte lida: PENDING P-44 e P-46):** nada de código sem decisão sua.
+
 ### 2026-12-14 — Sessão 188 (individual: P-45 (3b), item (f), recusa por contagem logo depois do scan; arca#504)
 
 - **Escolha:** o dono mandou fazer o (f) depois da medição da Sessão 187, que recomendava não fazer (ganho de 3 a 5 s por ciclo). Plano aprovado em plan mode. Fonte lida: `engine.rs:1230-1337`, `manifest.rs:506-540`, `read_file` (`engine.rs:2525-2547`).
