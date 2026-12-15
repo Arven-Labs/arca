@@ -409,9 +409,16 @@ fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootReco
             for e in &journal.entries {
                 let dest = dest_of(root, e);
                 // sem a pasta (ou a raiz) não há nada dela para terminar; um link no caminho é
-                // `LocalChanges`
-                let Some(folder) = open_parent(root, &dest)? else {
-                    continue;
+                // `LocalChanges`; uma pasta que nem abre (`Io`) mantém o diário (P-44)
+                let folder = match open_parent(root, &dest) {
+                    Ok(Some(folder)) => folder,
+                    Ok(None) => continue,
+                    // `InvalidInput` é caminho malformado (inalcançável após `validate`), não
+                    // pasta que não abre: segue `Io`
+                    Err(EngineError::Io(kind)) if kind != io::ErrorKind::InvalidInput => {
+                        return Err(EngineError::FolderBlocked(kind));
+                    }
+                    Err(other) => return Err(other),
                 };
                 let dir = dest
                     .parent()

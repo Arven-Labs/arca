@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-15 — Sessão 192 (individual: P-44 etapa 3 (3) e (6), `FolderBlocked` quando o `recover` não abre a pasta; arca#523)
+
+- **Decisões do dono:** opção A (variante nova `FolderBlocked(io::ErrorKind)`, `finish` intacto) e o desenho/texto da variante (a opção de generalizar o `CleanupBlocked` foi descartada: o texto dele afirma uma cópia antiga que aqui não se sabe se existe).
+- **Feito:** `recover_with`, fase `committed` (`journal.rs:413`): `Io(kind)` de `open_parent` vira `FolderBlocked(kind)`; `LocalChanges` e `Io(InvalidInput)` seguem como estavam. Texto novo em `engine.rs`. Item (2) (`finish` ignora `Create`): **sem mudança**, por leitura (`apply.rs:407-418`: num `Create` não há original de lado).
+- **Provas:** vermelho em `8a9cc6f` (run `49562314310`, passo Test): 1 teste caiu por asserção, `recover_that_cannot_open_the_folder_is_folder_blocked_and_keeps_the_journal`; `recover_with_a_link_where_the_folder_was_stays_local_changes` é caracterização, verde de primeira. Verde em `2d65dd5` (run `49564392830`, 5 jobs). Mutações em `2d65dd5`: M1 (volta a `Io`) e M4 (texto sem "nothing was lost") caíram no teste do `FolderBlocked`; M3 (`LocalChanges` também vira `FolderBlocked`) caiu no teste do link; **M2 (`kind` fixo) sobreviveu**, confirmada por `workflow_dispatch` (run `49567995582`, `success`): o repasse do `kind` **não está provado**, não há como produzir outro `kind` sem costura. PRs #524 a #527 fechados.
+- **Revisor adversarial (antes das mutações), aplicado:** o teste ganhou o 2º `recover` (prova "the next recover finishes it"), a docstring deixou de dizer "nada foi apagado", `InvalidInput` segue `Io`, docs dizem "só na fase `committed`".
+- **Limites / aberto:** (a) a fase `open` do `recover` (`journal.rs:~457`) segue com `Io` genérico (item (3) fecha só o lado `committed`); (b) o `recover` devolve `FolderBlocked` também num `Create` de diário mantido por outra entrada, mais restritivo que o `finish` (leitura, não testado); (c) o Warden cai no ramo genérico de `engine_failure` ao subir o `rev` ("…the next recover finishes it", sem "recover" para a pessoa): precisa de braço próprio, PR no Warden; (d) EMFILE/ENFILE/ENOMEM cabem no texto só como "next recover", o remédio "permissões" não serve; (e) `AMEACAS.md:67` e a docstring de `Interrupted` ainda citam só `CleanupBlocked`; (f) o caso `Create` com link não tem teste.
+- **Próximo (fonte lida: PENDING P-44, etapa 3):** braço do Warden quando subir o `rev`; nada de código sem decisão sua.
+
 ### 2026-12-14 — Sessão 191 (individual: P-46 (3), `Debug` de `secret` sem `sha256` nem `sha_prefix`; arca#515)
 
 - **Decisões do dono:** esconder só o `sha256` (o `blob` fica); redigir também o `sha_prefix` da `LoserCopy`; incluir o `KeptOriginal` por achado do auditor.
