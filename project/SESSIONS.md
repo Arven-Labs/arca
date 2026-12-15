@@ -2,6 +2,13 @@
 
 Mais recente no topo.
 
+### 2026-12-14 — Sessão 190 (individual, só registro: P-46 (7)(d) já resolvido no Warden)
+
+- **Conferido por leitura em `origin/main` do Warden (2026-12-14):** `vault_root_for_roots` (`arca_sync.rs:906-933`) resolve um `..` no vault por `resolve_for_guard` e confere o caminho real contra os arquivos do arca e as pastas de texto claro antes de montar o `Roots` (`arca_sync.rs:892`). O arca (`engine.rs:122-131`) recusa `..` de propósito, com uma classe só. O (d) foi riscado no `PENDING.md` com essa leitura.
+- **Não feito:** nada executado nem testado; não li outro consumidor de `Roots` além do Warden.
+- **Em aberto, seu:** o `sha256` e o `blob` de `secret` visíveis no `Debug` (P-46 (3)); P-44 Etapa 3 (1) a (6).
+- **Próximo (fonte lida: PENDING P-46 e P-44):** nada de código sem decisão sua.
+
 ### 2026-12-14 — Sessão 189 (individual, só registro: P-46 (7)(c) já resolvido no Warden)
 
 - **Correção de nome:** a Sessão 188 escreve "P-46 (3)(c)/(d)"; os itens (c) e (d) são do **P-46 (7)** (`PENDING.md`). O (3) trata do `Debug` dos tipos.
