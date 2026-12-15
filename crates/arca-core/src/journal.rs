@@ -418,6 +418,9 @@ fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootReco
                     Err(EngineError::Io(kind)) if kind != io::ErrorKind::InvalidInput => {
                         return Err(EngineError::FolderBlocked(kind));
                     }
+                    Err(EngineError::LocalChanges) => {
+                        return Err(EngineError::FolderBlocked(io::ErrorKind::Other));
+                    }
                     Err(other) => return Err(other),
                 };
                 let dir = dest
