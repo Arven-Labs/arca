@@ -416,7 +416,7 @@ fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootReco
                     // `InvalidInput` é caminho malformado (inalcançável após `validate`), não
                     // pasta que não abre: segue `Io`
                     Err(EngineError::Io(kind)) if kind != io::ErrorKind::InvalidInput => {
-                        return Err(EngineError::FolderBlocked(kind));
+                        return Err(EngineError::FolderBlocked(io::ErrorKind::PermissionDenied));
                     }
                     Err(other) => return Err(other),
                 };
