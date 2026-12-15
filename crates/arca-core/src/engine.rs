@@ -1812,7 +1812,8 @@ impl<S: BlobStore> Engine<S> {
     /// pela metade, ou termina a que já valeu. Nunca sobrescreve nem apaga o que não bate com
     /// o diário. Sem diário, não faz nada. Idempotente. Se não conseguir apagar um original de
     /// lado já substituído (`unlink` ou `stat` com erro que não seja "não existe"), devolve
-    /// `CleanupBlocked` e **mantém todos os diários** (P-44): enquanto a causa durar, o `apply` e o
+    /// `CleanupBlocked` (ou `FolderBlocked`, se nem a pasta do destino abre) e **mantém todos os
+    /// diários** (P-44): enquanto a causa durar, o `apply` e o
     /// `snapshot` seguem recusando com `Interrupted`, e o que já tinha ido para `kept` nesta
     /// tentativa não é reportado.
     pub async fn recover(&self, roots: &Roots) -> Result<Recovered, EngineError> {
