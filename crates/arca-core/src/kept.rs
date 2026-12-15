@@ -125,7 +125,7 @@ impl std::fmt::Debug for KeptOriginal {
         } else {
             file
         };
-        let sha_prefix: &dyn std::fmt::Debug = if secret {
+        let sha_prefix: &dyn std::fmt::Debug = if *class == Class::Config {
             &crate::manifest::REDACTED
         } else {
             sha_prefix
