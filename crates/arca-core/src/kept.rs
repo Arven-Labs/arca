@@ -119,7 +119,7 @@ impl std::fmt::Debug for KeptOriginal {
             sha_prefix,
             edited,
         } = self;
-        let secret = *class == Class::Secret;
+        let secret = *class == Class::Vault;
         let file: &dyn std::fmt::Debug = if secret {
             &crate::manifest::REDACTED
         } else {
