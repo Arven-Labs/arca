@@ -1933,8 +1933,20 @@ mod tests {
                     wrong.push(format!("{class:?}: falta {must:?}: {text}"));
                 }
             }
-            if !text.contains("blob") || !text.contains("sha256") {
-                wrong.push(format!("{class:?}: faltam blob ou sha256: {text}"));
+            // o `blob` (hash dos bytes cifrados, nome do objeto no armazenamento) aparece em
+            // toda classe; o `sha256` (hash do texto claro, sem sal) só fora de `secret`
+            let (blob, sha) = (format!("{:?}", h(0xAA)), format!("{:?}", h(0xBB)));
+            if !text.contains(&format!("blob: {blob}")) {
+                wrong.push(format!("{class:?}: falta o blob: {text}"));
+            }
+            if text.contains(&format!("sha256: {sha}")) == hidden {
+                wrong.push(format!("{class:?}: sha256 {}: {text}", !hidden));
+            }
+            if hidden && !text.contains("sha256: <redacted>") {
+                wrong.push(format!("{class:?}: sha256 sem <redacted>: {text}"));
+            }
+            if hidden && text.contains(&sha) {
+                wrong.push(format!("{class:?}: o valor do sha256 vazou: {text}"));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
@@ -1951,5 +1963,10 @@ mod tests {
         let text = format!("{m:?}");
         assert!(!text.contains("token-github"), "{text}");
         assert!(text.contains("notas/diario.md"), "{text}");
+        // as duas entradas têm o mesmo `sha256` (`h(0xBB)`): ele aparece uma vez (a do vault) e a
+        // do `secret` fica `<redacted>`
+        let sha = format!("sha256: {:?}", h(0xBB));
+        assert_eq!(text.matches(&sha).count(), 1, "{text}");
+        assert_eq!(text.matches("sha256: <redacted>").count(), 1, "{text}");
     }
 }

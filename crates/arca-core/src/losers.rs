@@ -1052,11 +1052,18 @@ mod tests {
             if text.contains("token-github") == hidden {
                 wrong.push(format!("{class:?}: {text}"));
             }
+            // o prefixo é 8 bytes do `sha256` do texto claro: some em `secret`, como o caminho
+            let shown = format!("sha_prefix: {:?}", prefix(b"x"));
+            if text.contains(&shown) == hidden {
+                wrong.push(format!("{class:?}: sha_prefix {}: {text}", !hidden));
+            }
+            if hidden && !text.contains("sha_prefix: <redacted>") {
+                wrong.push(format!("{class:?}: sha_prefix sem <redacted>: {text}"));
+            }
             for must in [
                 "device: \"pa\"",
                 "edited: false",
                 &format!("class: {class:?}"),
-                "sha_prefix: [",
                 "file: ",
             ] {
                 if !text.contains(must) {
