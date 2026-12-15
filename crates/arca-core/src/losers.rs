@@ -57,7 +57,7 @@ impl std::fmt::Debug for LoserCopy {
             file
         };
         // 8 bytes do `sha256` do texto claro: em `secret` somem, como o caminho
-        let sha_prefix: &dyn std::fmt::Debug = if *class == Class::Secret {
+        let sha_prefix: &dyn std::fmt::Debug = if *class != Class::Vault {
             &crate::manifest::REDACTED
         } else {
             sha_prefix
