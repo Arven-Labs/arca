@@ -296,7 +296,7 @@ pub enum EngineError {
     /// abre segue `Io`. Só carrega o `kind`: nunca leva caminho nem nome de arquivo.
     #[error(
         "an interrupted apply could not be finished: a folder it touched cannot be opened \
-         ({0}); nothing was lost, the journal was kept. Fix the folder's permissions (or the \
+         ({0}); the journal was kept. Fix the folder's permissions (or the \
          disk error) and the next recover finishes it"
     )]
     FolderBlocked(io::ErrorKind),
