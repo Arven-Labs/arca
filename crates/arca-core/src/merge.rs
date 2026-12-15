@@ -1209,6 +1209,10 @@ mod tests {
             if text.contains("token-github") == hidden {
                 wrong.push(format!("{class:?}: {text}"));
             }
+            // o perdedor é um `FileEntry`: o `sha256` dele (`h(7)`) segue a mesma regra do caminho
+            if text.contains(&format!("sha256: {:?}", h(7))) == hidden {
+                wrong.push(format!("{class:?}: sha256 do perdedor: {text}"));
+            }
             for must in [
                 "loser_device: \"pa\"",
                 "BothEdited",

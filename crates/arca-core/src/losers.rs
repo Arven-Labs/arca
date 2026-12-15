@@ -16,8 +16,9 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-/// Uma cópia de perdedor que existe em disco. O `Debug` não mostra `path` nem `file` de cópia
-/// `secret` (os dois levam o nome do arquivo secreto; P-46 3).
+/// Uma cópia de perdedor que existe em disco. O `Debug` não mostra `path`, `file` nem
+/// `sha_prefix` de cópia `secret` (os dois primeiros levam o nome do arquivo secreto; o último,
+/// 8 bytes do `sha256` do texto claro; P-46 3).
 #[derive(Clone, PartialEq, Eq)]
 pub struct LoserCopy {
     pub class: Class,
@@ -54,6 +55,12 @@ impl std::fmt::Debug for LoserCopy {
             &crate::manifest::REDACTED
         } else {
             file
+        };
+        // 8 bytes do `sha256` do texto claro: em `secret` somem, como o caminho
+        let sha_prefix: &dyn std::fmt::Debug = if *class == Class::Secret {
+            &crate::manifest::REDACTED
+        } else {
+            sha_prefix
         };
         f.debug_struct("LoserCopy")
             .field("class", class)
@@ -1052,11 +1059,18 @@ mod tests {
             if text.contains("token-github") == hidden {
                 wrong.push(format!("{class:?}: {text}"));
             }
+            // o prefixo é 8 bytes do `sha256` do texto claro: some em `secret`, como o caminho
+            let shown = format!("sha_prefix: {:?}", prefix(b"x"));
+            if text.contains(&shown) == hidden {
+                wrong.push(format!("{class:?}: sha_prefix {}: {text}", !hidden));
+            }
+            if hidden && !text.contains("sha_prefix: \"<redacted>\"") {
+                wrong.push(format!("{class:?}: sha_prefix sem <redacted>: {text}"));
+            }
             for must in [
                 "device: \"pa\"",
                 "edited: false",
                 &format!("class: {class:?}"),
-                "sha_prefix: [",
                 "file: ",
             ] {
                 if !text.contains(must) {

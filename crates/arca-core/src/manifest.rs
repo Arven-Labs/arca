@@ -110,11 +110,15 @@ pub enum Class {
 /// um arquivo secreto (`oauth/token-github.json`) é sensível e não deve cair num log por um
 /// `{:?}` esquecido. `vault` e `config` mostram o caminho, para o `Debug` seguir útil.
 ///
+/// O mesmo vale para o hash do texto claro de `secret` (sem sal, permite chute offline): o
+/// `sha256` do `FileEntry` e o `sha_prefix` (8 bytes dele) de `LoserCopy` e `KeptOriginal`.
+///
 /// **Só vale para estes tipos:** `FileEntry` (e o `Manifest`), `Conflict`, `LoserCopy`,
-/// `Candidate`, `Skipped` (e o `Scan`, o `Snapshot`). Seguem mostrando caminho de arquivo
-/// `secret` por `derive(Debug)`: `KeptOriginal.file`, `ClearReport`, `Recovered.kept` (todos
-/// `PathBuf` sem a classe ao lado) e, dentro do crate, `journal::Entry`. O hash do conteúdo
-/// (`sha256`) e o do bloco cifrado continuam visíveis.
+/// `KeptOriginal`, `Candidate`, `Skipped` (e o `Scan`, o `Snapshot`). Seguem mostrando, por
+/// `derive(Debug)`, caminho de arquivo `secret` e, no nome `.conflito-*` ou `.arca-kept-*`, o
+/// prefixo de 16 hex do `sha256`: `ClearReport` (`skipped`) e `Recovered.kept` (`PathBuf` sem a
+/// classe ao lado) e, dentro do crate, `journal::Entry` (com o `sha256` inteiro). O hash do bloco
+/// cifrado (`blob`) continua visível: é o nome do objeto no armazenamento.
 pub(crate) const REDACTED: &str = "<redacted>";
 
 /// O caminho como o `Debug` o mostra: `<redacted>` para a classe `secret`.
@@ -155,6 +159,12 @@ impl fmt::Debug for FileEntry {
             size,
             sha256,
         } = self;
+        // o `sha256` é o hash sem sal do texto claro: em `secret` permite chute offline
+        let sha256: &dyn fmt::Debug = if *class == Class::Secret {
+            &REDACTED
+        } else {
+            sha256
+        };
         f.debug_struct("FileEntry")
             .field("path", &shown_path(*class, path))
             .field("class", class)
@@ -1933,8 +1943,20 @@ mod tests {
                     wrong.push(format!("{class:?}: falta {must:?}: {text}"));
                 }
             }
-            if !text.contains("blob") || !text.contains("sha256") {
-                wrong.push(format!("{class:?}: faltam blob ou sha256: {text}"));
+            // o `blob` (hash dos bytes cifrados, nome do objeto no armazenamento) aparece em
+            // toda classe; o `sha256` (hash do texto claro, sem sal) só fora de `secret`
+            let (blob, sha) = (format!("{:?}", h(0xAA)), format!("{:?}", h(0xBB)));
+            if !text.contains(&format!("blob: {blob}")) {
+                wrong.push(format!("{class:?}: falta o blob: {text}"));
+            }
+            if text.contains(&format!("sha256: {sha}")) == hidden {
+                wrong.push(format!("{class:?}: sha256 {}: {text}", !hidden));
+            }
+            if hidden && !text.contains("sha256: \"<redacted>\"") {
+                wrong.push(format!("{class:?}: sha256 sem <redacted>: {text}"));
+            }
+            if hidden && text.contains(&sha) {
+                wrong.push(format!("{class:?}: o valor do sha256 vazou: {text}"));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
@@ -1951,5 +1973,10 @@ mod tests {
         let text = format!("{m:?}");
         assert!(!text.contains("token-github"), "{text}");
         assert!(text.contains("notas/diario.md"), "{text}");
+        // as duas entradas têm o mesmo `sha256` (`h(0xBB)`): ele aparece uma vez (a do vault) e a
+        // do `secret` fica `<redacted>`
+        let sha = format!("sha256: {:?}", h(0xBB));
+        assert_eq!(text.matches(&sha).count(), 1, "{text}");
+        assert_eq!(text.matches("sha256: \"<redacted>\"").count(), 1, "{text}");
     }
 }

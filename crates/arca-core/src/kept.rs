@@ -97,8 +97,9 @@ fn collect(
     Ok(())
 }
 
-/// Um original guardado que existe em disco.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Um original guardado que existe em disco. O `Debug` não mostra `file` nem `sha_prefix` de
+/// original `secret` (o nome `.arca-kept-<hex>` leva o mesmo prefixo; P-46 3).
+#[derive(Clone, PartialEq, Eq)]
 pub struct KeptOriginal {
     pub class: Class,
     /// Onde o arquivo está.
@@ -107,6 +108,35 @@ pub struct KeptOriginal {
     pub sha_prefix: [u8; 8],
     /// O conteúdo atual não bate mais com o hash do nome: a pessoa editou. Nunca é apagado.
     pub edited: bool,
+}
+
+impl std::fmt::Debug for KeptOriginal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // sem `..`: um campo novo na struct é erro de compilação aqui, não omissão calada
+        let KeptOriginal {
+            class,
+            file,
+            sha_prefix,
+            edited,
+        } = self;
+        let secret = *class == Class::Secret;
+        let file: &dyn std::fmt::Debug = if secret {
+            &crate::manifest::REDACTED
+        } else {
+            file
+        };
+        let sha_prefix: &dyn std::fmt::Debug = if secret {
+            &crate::manifest::REDACTED
+        } else {
+            sha_prefix
+        };
+        f.debug_struct("KeptOriginal")
+            .field("class", class)
+            .field("file", file)
+            .field("sha_prefix", sha_prefix)
+            .field("edited", edited)
+            .finish()
+    }
 }
 
 /// Os originais guardados sob as raízes ligadas, em ordem estável (por caminho).
@@ -463,5 +493,46 @@ mod tests {
         assert_eq!(report.removed, 1);
         assert_eq!(report.skipped, vec![(bad.clone(), Skip::NotACopy)]);
         assert!(!good.exists() && bad.exists());
+    }
+
+    /// P-46 3: o `Debug` de um original guardado `secret` não mostra o prefixo do `sha256` nem o
+    /// caminho do arquivo (o nome `.arca-kept-<hex>` leva o mesmo prefixo); `vault` os mostra.
+    #[test]
+    fn debug_of_a_kept_original_hides_the_hash_and_the_file_only_for_the_secret_class() {
+        let mut wrong: Vec<String> = Vec::new();
+        for (class, hidden) in [(Class::Secret, true), (Class::Vault, false)] {
+            let content = b"token-velho";
+            let original = item(class, Path::new("/tmp/cofre/oauth/x"), content);
+            let text = format!("{original:?}");
+            let (shown_prefix, shown_file) = (
+                format!("sha_prefix: {:?}", prefix(content)),
+                "file: \"/tmp/cofre/oauth/x\"",
+            );
+            for (what, found) in [
+                ("sha_prefix", text.contains(&shown_prefix)),
+                ("file", text.contains(shown_file)),
+            ] {
+                if found == hidden {
+                    wrong.push(format!("{class:?}: {what} {}: {text}", !hidden));
+                }
+            }
+            for must in [
+                "edited: false",
+                &format!("class: {class:?}"),
+                if hidden {
+                    "sha_prefix: \"<redacted>\""
+                } else {
+                    "sha_prefix: ["
+                },
+            ] {
+                if !text.contains(must) {
+                    wrong.push(format!("{class:?}: falta {must:?}: {text}"));
+                }
+            }
+            if hidden && !text.contains("file: \"<redacted>\"") {
+                wrong.push(format!("{class:?}: file sem <redacted>: {text}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
