@@ -288,6 +288,16 @@ pub enum EngineError {
          permissions (or the disk error) and the next recover finishes it"
     )]
     CleanupBlocked(io::ErrorKind),
+    /// `recover` não conseguiu abrir a pasta de um destino do diário `committed` (P-44 etapa 3,
+    /// itens 3 e 6): em geral a pasta ficou sem permissão. Não se sabe se há original de lado
+    /// ali, então o texto não afirma que há. O diário ficou e nada foi apagado; o `recover`
+    /// seguinte tenta de novo. Só carrega o `kind`: nunca leva caminho nem nome de arquivo.
+    #[error(
+        "an interrupted apply could not be finished: a folder it touched cannot be opened \
+         ({0}); nothing was lost, the journal was kept. Fix the folder's permissions (or the \
+         disk error) and the next recover finishes it"
+    )]
+    FolderBlocked(io::ErrorKind),
     #[error("i/o error: {0}")]
     Io(io::ErrorKind),
 }
@@ -7324,11 +7334,11 @@ mod tests {
     }
 
     /// P-44 etapa 3: só a limpeza do original de lado vira `CleanupBlocked`. Uma pasta que o
-    /// `recover` nem consegue abrir segue sendo `Io` (causa diferente, outra saída), e o diário
-    /// também fica.
+    /// `recover` nem consegue abrir vira `FolderBlocked` (causa diferente, texto próprio que não
+    /// afirma que há original de lado), e o diário também fica.
     #[cfg(unix)]
     #[tokio::test]
-    async fn recover_that_cannot_open_the_folder_stays_a_plain_io_error() {
+    async fn recover_that_cannot_open_the_folder_is_folder_blocked_and_keeps_the_journal() {
         use std::os::unix::fs::PermissionsExt;
         let h = hist().await;
         let target = h.target.clone();
@@ -7342,12 +7352,36 @@ mod tests {
         }
         let result = h.rig.engine("pc").recover(&vault_only(&target)).await;
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = result.unwrap_err();
         assert_eq!(
-            result,
-            Err(EngineError::Io(io::ErrorKind::PermissionDenied))
+            error,
+            EngineError::FolderBlocked(io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(
+            error.to_string(),
+            "an interrupted apply could not be finished: a folder it touched cannot be opened \
+             (permission denied); nothing was lost, the journal was kept. Fix the folder's \
+             permissions (or the disk error) and the next recover finishes it"
         );
         assert!(Journal::exists(&target), "o diário devia ter ficado");
         assert_eq!(fs::read(sub.join(".arca-old-0")).unwrap(), b"1");
+    }
+
+    /// Caracterização (verde de primeira): uma pasta do diário virada link no lugar continua
+    /// `LocalChanges` no `recover`; só o `Io` de abertura vira `FolderBlocked`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recover_with_a_link_where_the_folder_was_stays_local_changes() {
+        let h = hist().await;
+        let target = h.target.clone();
+        let _ = committed_apply(&target);
+        let sub = target.join("sub");
+        let elsewhere = target.join("elsewhere");
+        fs::rename(&sub, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &sub).unwrap();
+        let result = h.rig.engine("pc").recover(&vault_only(&target)).await;
+        assert_eq!(result, Err(EngineError::LocalChanges));
+        assert!(Journal::exists(&target), "o diário devia ter ficado");
     }
 
     /// P-44: se a pessoa editou o destino entre a falha e o `recover`, a recuperação não apaga o
