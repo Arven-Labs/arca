@@ -16,8 +16,9 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-/// Uma cópia de perdedor que existe em disco. O `Debug` não mostra `path` nem `file` de cópia
-/// `secret` (os dois levam o nome do arquivo secreto; P-46 3).
+/// Uma cópia de perdedor que existe em disco. O `Debug` não mostra `path`, `file` nem
+/// `sha_prefix` de cópia `secret` (os dois primeiros levam o nome do arquivo secreto; o último,
+/// 8 bytes do `sha256` do texto claro; P-46 3).
 #[derive(Clone, PartialEq, Eq)]
 pub struct LoserCopy {
     pub class: Class,

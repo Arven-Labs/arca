@@ -97,8 +97,9 @@ fn collect(
     Ok(())
 }
 
-/// Um original guardado que existe em disco.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Um original guardado que existe em disco. O `Debug` não mostra `file` nem `sha_prefix` de
+/// original `secret` (o nome `.arca-kept-<hex>` leva o mesmo prefixo; P-46 3).
+#[derive(Clone, PartialEq, Eq)]
 pub struct KeptOriginal {
     pub class: Class,
     /// Onde o arquivo está.
@@ -107,6 +108,35 @@ pub struct KeptOriginal {
     pub sha_prefix: [u8; 8],
     /// O conteúdo atual não bate mais com o hash do nome: a pessoa editou. Nunca é apagado.
     pub edited: bool,
+}
+
+impl std::fmt::Debug for KeptOriginal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // sem `..`: um campo novo na struct é erro de compilação aqui, não omissão calada
+        let KeptOriginal {
+            class,
+            file,
+            sha_prefix,
+            edited,
+        } = self;
+        let secret = *class == Class::Secret;
+        let file: &dyn std::fmt::Debug = if secret {
+            &crate::manifest::REDACTED
+        } else {
+            file
+        };
+        let sha_prefix: &dyn std::fmt::Debug = if secret {
+            &crate::manifest::REDACTED
+        } else {
+            sha_prefix
+        };
+        f.debug_struct("KeptOriginal")
+            .field("class", class)
+            .field("file", file)
+            .field("sha_prefix", sha_prefix)
+            .field("edited", edited)
+            .finish()
+    }
 }
 
 /// Os originais guardados sob as raízes ligadas, em ordem estável (por caminho).

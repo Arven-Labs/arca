@@ -110,11 +110,15 @@ pub enum Class {
 /// um arquivo secreto (`oauth/token-github.json`) é sensível e não deve cair num log por um
 /// `{:?}` esquecido. `vault` e `config` mostram o caminho, para o `Debug` seguir útil.
 ///
+/// O mesmo vale para o hash do texto claro de `secret` (sem sal, permite chute offline): o
+/// `sha256` do `FileEntry` e o `sha_prefix` (8 bytes dele) de `LoserCopy` e `KeptOriginal`.
+///
 /// **Só vale para estes tipos:** `FileEntry` (e o `Manifest`), `Conflict`, `LoserCopy`,
-/// `Candidate`, `Skipped` (e o `Scan`, o `Snapshot`). Seguem mostrando caminho de arquivo
-/// `secret` por `derive(Debug)`: `KeptOriginal.file`, `ClearReport`, `Recovered.kept` (todos
-/// `PathBuf` sem a classe ao lado) e, dentro do crate, `journal::Entry`. O hash do conteúdo
-/// (`sha256`) e o do bloco cifrado continuam visíveis.
+/// `KeptOriginal`, `Candidate`, `Skipped` (e o `Scan`, o `Snapshot`). Seguem mostrando, por
+/// `derive(Debug)`, caminho de arquivo `secret` e, no nome `.conflito-*` ou `.arca-kept-*`, o
+/// prefixo de 16 hex do `sha256`: `ClearReport` (`skipped`) e `Recovered.kept` (`PathBuf` sem a
+/// classe ao lado) e, dentro do crate, `journal::Entry` (com o `sha256` inteiro). O hash do bloco
+/// cifrado (`blob`) continua visível: é o nome do objeto no armazenamento.
 pub(crate) const REDACTED: &str = "<redacted>";
 
 /// O caminho como o `Debug` o mostra: `<redacted>` para a classe `secret`.
