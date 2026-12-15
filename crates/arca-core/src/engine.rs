@@ -290,8 +290,10 @@ pub enum EngineError {
     CleanupBlocked(io::ErrorKind),
     /// `recover` não conseguiu abrir a pasta de um destino do diário `committed` (P-44 etapa 3,
     /// itens 3 e 6): em geral a pasta ficou sem permissão. Não se sabe se há original de lado
-    /// ali, então o texto não afirma que há. O diário ficou e nada foi apagado; o `recover`
-    /// seguinte tenta de novo. Só carrega o `kind`: nunca leva caminho nem nome de arquivo.
+    /// ali, então o texto não afirma que há. O diário ficou e nada se perdeu (originais já
+    /// substituídos de entradas ou raízes anteriores podem ter sido apagados, como pretendido);
+    /// o `recover` seguinte tenta de novo. Só na fase `committed`: na `open` a pasta que não
+    /// abre segue `Io`. Só carrega o `kind`: nunca leva caminho nem nome de arquivo.
     #[error(
         "an interrupted apply could not be finished: a folder it touched cannot be opened \
          ({0}); nothing was lost, the journal was kept. Fix the folder's permissions (or the \
@@ -1812,10 +1814,10 @@ impl<S: BlobStore> Engine<S> {
     /// pela metade, ou termina a que já valeu. Nunca sobrescreve nem apaga o que não bate com
     /// o diário. Sem diário, não faz nada. Idempotente. Se não conseguir apagar um original de
     /// lado já substituído (`unlink` ou `stat` com erro que não seja "não existe"), devolve
-    /// `CleanupBlocked` (ou `FolderBlocked`, se nem a pasta do destino abre) e **mantém todos os
-    /// diários** (P-44): enquanto a causa durar, o `apply` e o
-    /// `snapshot` seguem recusando com `Interrupted`, e o que já tinha ido para `kept` nesta
-    /// tentativa não é reportado.
+    /// `CleanupBlocked` (ou `FolderBlocked`, se nem a pasta do destino abre; só na fase
+    /// `committed`, na `open` segue `Io`) e **mantém todos os diários** (P-44): enquanto a
+    /// causa durar, o `apply` e o `snapshot` seguem recusando com `Interrupted`, e o que já
+    /// tinha ido para `kept` nesta tentativa não é reportado.
     pub async fn recover(&self, roots: &Roots) -> Result<Recovered, EngineError> {
         // pastas iguais em duas classes são uma raiz só: o mesmo diário não entra duas vezes
         // (P-46 a). Mantém a ordem das classes; só tira a repetição exata.
@@ -7366,10 +7368,21 @@ mod tests {
         );
         assert!(Journal::exists(&target), "o diário devia ter ficado");
         assert_eq!(fs::read(sub.join(".arca-old-0")).unwrap(), b"1");
+        // a promessa do texto: com a pasta de volta, o `recover` seguinte termina
+        let recovered = h
+            .rig
+            .engine("pc")
+            .recover(&vault_only(&target))
+            .await
+            .unwrap();
+        assert_eq!(recovered.completed, 1);
+        assert!(!Journal::exists(&target));
+        assert!(!sub.join(".arca-old-0").exists());
     }
 
-    /// Caracterização (verde de primeira): uma pasta do diário virada link no lugar continua
-    /// `LocalChanges` no `recover`; só o `Io` de abertura vira `FolderBlocked`.
+    /// Caracterização (verde de primeira): numa entrada `Update`, a pasta virada link no lugar
+    /// continua `LocalChanges` no `recover`; só o `Io` de abertura vira `FolderBlocked`. O caso
+    /// `Create` com link não está coberto.
     #[cfg(unix)]
     #[tokio::test]
     async fn recover_with_a_link_where_the_folder_was_stays_local_changes() {
