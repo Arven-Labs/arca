@@ -120,7 +120,7 @@ impl std::fmt::Debug for KeptOriginal {
             edited,
         } = self;
         let secret = *class == Class::Secret;
-        let file: &dyn std::fmt::Debug = if secret {
+        let file: &dyn std::fmt::Debug = if *class == Class::Config {
             &crate::manifest::REDACTED
         } else {
             file
