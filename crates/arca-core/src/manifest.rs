@@ -160,7 +160,7 @@ impl fmt::Debug for FileEntry {
             sha256,
         } = self;
         // o `sha256` é o hash sem sal do texto claro: em `secret` permite chute offline
-        let sha256: &dyn fmt::Debug = if *class == Class::Secret {
+        let sha256: &dyn fmt::Debug = if *class == Class::Config {
             &REDACTED
         } else {
             sha256
