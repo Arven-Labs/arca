@@ -2,6 +2,14 @@
 
 Mais recente no topo.
 
+### 2026-12-14 — Sessão 191 (individual: P-46 (3), `Debug` de `secret` sem `sha256` nem `sha_prefix`; arca#515)
+
+- **Decisões do dono:** esconder só o `sha256` (o `blob` fica); redigir também o `sha_prefix` da `LoserCopy`; incluir o `KeptOriginal` por achado do auditor.
+- **Feito:** `Debug` de `FileEntry`, `LoserCopy` e `KeptOriginal` (`manifest.rs`, `losers.rs`, `kept.rs`) com `"<redacted>"` na classe `secret`; docs do `REDACTED` e do `LoserCopy` atualizados.
+- **Provas:** vermelho em `406b432` (4 testes, passo Test). Em `e393eee` 3 testes seguiram vermelhos por defeito meu (aspas do `Debug` de `&str`; o de conflito passou porque só confere ausência); corrigido em `a58ec31`, onde só o teste novo do `KeptOriginal` falhou. Verde em `281b5fe` (5 jobs). 7 mutações em `281b5fe`, todas caíram nos testes previstos: M1 (3 testes), M2 (2; o do manifest não cai, só usa `vault` e `secret`), M3 e M4 (`losers`), M5 a M7 (`kept`).
+- **Não verificado:** só leitura do Warden por `grep`; `Recovered.kept`, `ClearReport.skipped`, `size` e o nome em disco seguem expostos (PENDING P-46 (3)). O 2º revisor do delta do `KeptOriginal` não rodou; o `security-auditor` leu `e393eee`, e o `KeptOriginal` entrou depois por achado dele.
+- **Próximo (fonte lida: PENDING P-46 e P-44):** nada de código sem decisão sua.
+
 ### 2026-12-14 — Sessão 190 (individual, só registro: P-46 (7)(d) já resolvido no Warden)
 
 - **Conferido por leitura em `origin/main` do Warden (2026-12-14):** `vault_root_for_roots` (`arca_sync.rs:906-933`) resolve um `..` no vault por `resolve_for_guard` e confere o caminho real contra os arquivos do arca e as pastas de texto claro antes de montar o `Roots` (`arca_sync.rs:892`). O arca (`engine.rs:122-131`) recusa `..` de propósito, com uma classe só. O (d) foi riscado no `PENDING.md` com essa leitura.
