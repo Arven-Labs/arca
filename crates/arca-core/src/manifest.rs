@@ -155,6 +155,12 @@ impl fmt::Debug for FileEntry {
             size,
             sha256,
         } = self;
+        // o `sha256` é o hash sem sal do texto claro: em `secret` permite chute offline
+        let sha256: &dyn fmt::Debug = if *class == Class::Secret {
+            &REDACTED
+        } else {
+            sha256
+        };
         f.debug_struct("FileEntry")
             .field("path", &shown_path(*class, path))
             .field("class", class)
