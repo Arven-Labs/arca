@@ -1063,7 +1063,7 @@ mod tests {
             if text.contains(&shown) == hidden {
                 wrong.push(format!("{class:?}: sha_prefix {}: {text}", !hidden));
             }
-            if hidden && !text.contains("sha_prefix: <redacted>") {
+            if hidden && !text.contains("sha_prefix: \"<redacted>\"") {
                 wrong.push(format!("{class:?}: sha_prefix sem <redacted>: {text}"));
             }
             for must in [

@@ -1948,7 +1948,7 @@ mod tests {
             if text.contains(&format!("sha256: {sha}")) == hidden {
                 wrong.push(format!("{class:?}: sha256 {}: {text}", !hidden));
             }
-            if hidden && !text.contains("sha256: <redacted>") {
+            if hidden && !text.contains("sha256: \"<redacted>\"") {
                 wrong.push(format!("{class:?}: sha256 sem <redacted>: {text}"));
             }
             if hidden && text.contains(&sha) {
@@ -1973,6 +1973,6 @@ mod tests {
         // do `secret` fica `<redacted>`
         let sha = format!("sha256: {:?}", h(0xBB));
         assert_eq!(text.matches(&sha).count(), 1, "{text}");
-        assert_eq!(text.matches("sha256: <redacted>").count(), 1, "{text}");
+        assert_eq!(text.matches("sha256: \"<redacted>\"").count(), 1, "{text}");
     }
 }

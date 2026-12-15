@@ -464,4 +464,45 @@ mod tests {
         assert_eq!(report.skipped, vec![(bad.clone(), Skip::NotACopy)]);
         assert!(!good.exists() && bad.exists());
     }
+
+    /// P-46 3: o `Debug` de um original guardado `secret` não mostra o prefixo do `sha256` nem o
+    /// caminho do arquivo (o nome `.arca-kept-<hex>` leva o mesmo prefixo); `vault` os mostra.
+    #[test]
+    fn debug_of_a_kept_original_hides_the_hash_and_the_file_only_for_the_secret_class() {
+        let mut wrong: Vec<String> = Vec::new();
+        for (class, hidden) in [(Class::Secret, true), (Class::Vault, false)] {
+            let content = b"token-velho";
+            let original = item(class, Path::new("/tmp/cofre/oauth/x"), content);
+            let text = format!("{original:?}");
+            let (shown_prefix, shown_file) = (
+                format!("sha_prefix: {:?}", prefix(content)),
+                "file: \"/tmp/cofre/oauth/x\"",
+            );
+            for (what, found) in [
+                ("sha_prefix", text.contains(&shown_prefix)),
+                ("file", text.contains(shown_file)),
+            ] {
+                if found == hidden {
+                    wrong.push(format!("{class:?}: {what} {}: {text}", !hidden));
+                }
+            }
+            for must in [
+                "edited: false",
+                &format!("class: {class:?}"),
+                if hidden {
+                    "sha_prefix: \"<redacted>\""
+                } else {
+                    "sha_prefix: ["
+                },
+            ] {
+                if !text.contains(must) {
+                    wrong.push(format!("{class:?}: falta {must:?}: {text}"));
+                }
+            }
+            if hidden && !text.contains("file: \"<redacted>\"") {
+                wrong.push(format!("{class:?}: file sem <redacted>: {text}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }
