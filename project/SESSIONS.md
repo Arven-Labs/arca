@@ -2,6 +2,13 @@
 
 Mais recente no topo.
 
+### 2026-12-15 — Sessão 193 (individual, só registro: P-50, retenção de 30 dias e leitura do `object_store` 0.14.2; arca#528)
+
+- **Decisão do dono:** retenção pós-cancelamento de **30 dias** (90 descartado). Gravada no ADR 0019, itens 5 e 8, e no P-50 (arca#528, mesclado, CI `Rust` e `CI Private Files` verdes).
+- **Leitura (só leitura, nada executado):** `object_store` 0.14.2 baixado do crates.io, SHA-256 igual ao `Cargo.lock`. `PrefixStore` serve para o `with_prefix`; resultados e ressalva no P-50.
+- **Aberto:** `security-auditor` relê o ADR 0019 (incluindo o `strip_prefix` que não recusa chave de fora); o arven fixa o formato do token (sem item no PENDING dele); custo do `list` e memória do `PUT` não medidos.
+- **Próximo (fonte lida: PENDING P-50, linha 33):** nada de código sem decisão sua.
+
 ### 2026-12-15 — Sessão 192 (individual: P-44 etapa 3 (3) e (6), `FolderBlocked` quando o `recover` não abre a pasta; arca#523)
 
 - **Decisões do dono:** opção A (variante nova `FolderBlocked(io::ErrorKind)`, `finish` intacto) e o desenho/texto da variante (a opção de generalizar o `CleanupBlocked` foi descartada: o texto dele afirma uma cópia antiga que aqui não se sabe se existe).
