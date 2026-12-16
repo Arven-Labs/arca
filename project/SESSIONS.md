@@ -2,11 +2,18 @@
 
 Mais recente no topo.
 
+### 2026-12-15 — Sessão 194 (individual, só registro: auditoria do ADR 0019 e correção do "sem item" do arven)
+
+- **Feito:** `security-auditor` leu o ADR 0019 (só leitura, nada executado) e deu 1 crítico, 3 importantes e 6 sugestões; entraram no P-50 com a marca de o que eu conferi e o que não. **Conferido por mim, no `origin/main` do arca:** o C1 (`crypto.rs:146`, `engine.rs:1313-1316` e `1393-1394`, `hub.rs:51`). I1, I2, I3 e S1 a S6: **não conferidos**, só repassados.
+- **Erro meu corrigido:** a frase "o PENDING do arven não tem item para o token" estava no P-50 e no ADR 0019 e eu a repeti sem `grep`; o item é o **P-08 do arven** (aberto em 2026-12-13). P-50, ADR 0019 (linha 56) e Sessão 193 corrigidos. A linha 57 do ADR ("Não verificado: `PrefixStore`…") segue defasada em relação ao P-50 (resolvido na Sessão 193); não mexi.
+- **Aberto (decisão do dono):** o que fazer com C1 (renovar o token dentro do ciclo ou registrar como bloqueio de lançamento) e com I1, que mexe na decisão "hold só se houver dinheiro em jogo".
+- **Próximo (fonte lida: PENDING P-50, linha 33):** nada de código sem decisão sua.
+
 ### 2026-12-15 — Sessão 193 (individual, só registro: P-50, retenção de 30 dias e leitura do `object_store` 0.14.2; arca#528)
 
 - **Decisão do dono:** retenção pós-cancelamento de **30 dias** (90 descartado). Gravada no ADR 0019, itens 5 e 8, e no P-50 (arca#528, mesclado, CI `Rust` e `CI Private Files` verdes).
 - **Leitura (só leitura, nada executado):** `object_store` 0.14.2 baixado do crates.io, SHA-256 igual ao `Cargo.lock`. `PrefixStore` serve para o `with_prefix`; resultados e ressalva no P-50.
-- **Aberto:** `security-auditor` relê o ADR 0019 (incluindo o `strip_prefix` que não recusa chave de fora); o arven fixa o formato do token (sem item no PENDING dele); custo do `list` e memória do `PUT` não medidos.
+- **Aberto:** `security-auditor` relê o ADR 0019 (incluindo o `strip_prefix` que não recusa chave de fora); o arven fixa o formato do token (**P-08 do arven**; a frase "sem item no PENDING dele" desta entrada e do P-50 estava errada, repetida sem `grep`, corrigida na Sessão 194); custo do `list` e memória do `PUT` não medidos.
 - **Próximo (fonte lida: PENDING P-50, linha 33):** nada de código sem decisão sua.
 
 ### 2026-12-15 — Sessão 192 (individual: P-44 etapa 3 (3) e (6), `FolderBlocked` quando o `recover` não abre a pasta; arca#523)
