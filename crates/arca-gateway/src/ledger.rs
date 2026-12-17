@@ -321,7 +321,7 @@ impl Ledger {
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(|_| LedgerError::Failed)?;
         let outcome = match state_of(&tx, label, id)?.as_deref() {
-            Some("committed") => Check::AlreadyConfirmed,
+            Some("committed") => Check::QuotaExceeded,
             Some("pending") => Check::InFlight,
             Some(_) => return Err(LedgerError::Failed),
             None => {
