@@ -12,6 +12,7 @@ pub const MAX_HEAD_BYTES: usize = 16 * 1024;
 pub const MAX_HEADERS: usize = 64;
 pub const CHUNK: usize = 64 * 1024;
 pub const MIN_UPLOAD_RATE: u64 = 64 * 1024;
+pub const MIN_RESPONSE_RATE: u64 = 64 * 1024;
 pub const DEFAULT_RETRY_AFTER_SECS: u64 = 1;
 
 #[derive(Clone, Debug)]
@@ -203,18 +204,58 @@ pub async fn write_response<S: AsyncWrite + Unpin>(
     answer: &Answer,
     io_idle: Duration,
 ) -> io::Result<()> {
+    write_response_with_rate(stream, head_only, answer, io_idle, MIN_RESPONSE_RATE).await
+}
+
+/// Escreve a resposta com teto de silêncio (`io_idle`) e orçamento total equivalente ao piso
+/// de taxa da resposta (`min_rate`): um leitor lento não prende as permissões por horas.
+pub async fn write_response_with_rate<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    head_only: bool,
+    answer: &Answer,
+    io_idle: Duration,
+    min_rate: u64,
+) -> io::Result<()> {
+    let body_len = if head_only || answer.status == 204 {
+        0
+    } else {
+        answer.body.len() as u64
+    };
+    let budget = io_idle + Duration::from_secs_f64(body_len as f64 / min_rate.max(1) as f64);
+    match tokio::time::timeout(
+        budget,
+        write_response_inner(stream, head_only, answer, io_idle),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the caller is reading the answer too slowly",
+        )),
+    }
+}
+
+async fn write_response_inner<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    head_only: bool,
+    answer: &Answer,
+    io_idle: Duration,
+) -> io::Result<()> {
     let mut head = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n",
         status_line(answer.status),
         answer.content_type,
-        answer.body.len()
     );
+    if answer.status != 204 {
+        head.push_str(&format!("Content-Length: {}\r\n", answer.body.len()));
+    }
     if let Some(seconds) = answer.retry_after {
         head.push_str(&format!("Retry-After: {seconds}\r\n"));
     }
     head.push_str("\r\n");
     timed_write(io_idle, stream.write_all(head.as_bytes())).await?;
-    if !head_only {
+    if !head_only && answer.status != 204 {
         for piece in answer.body.chunks(CHUNK) {
             timed_write(io_idle, stream.write_all(piece)).await?;
         }
@@ -228,6 +269,7 @@ pub async fn write_response<S: AsyncWrite + Unpin>(
 pub enum BodyError {
     TooSlow,
     Closed,
+    Unavailable,
 }
 
 /// Lê exatamente `length` bytes do corpo, aproveitando o que já veio junto do cabeçalho. O
@@ -241,7 +283,9 @@ pub async fn read_body<S: AsyncRead + Unpin>(
     min_rate: u64,
 ) -> Result<Vec<u8>, BodyError> {
     let length = usize::try_from(length).map_err(|_| BodyError::Closed)?;
-    let mut body = Vec::with_capacity(length.min(CHUNK));
+    let mut body = Vec::new();
+    body.try_reserve_exact(length)
+        .map_err(|_| BodyError::Unavailable)?;
     let arrived = head.raw.get(head.body_start..).unwrap_or(&[]);
     let take = arrived.len().min(length);
     body.extend_from_slice(&arrived[..take]);
@@ -398,6 +442,24 @@ mod tests {
         assert!(text.contains("Content-Length: 5\r\n"));
         assert!(text.ends_with("\r\n\r\nquota"), "{text}");
 
+        // 204 não pode levar Content-Length (RFC 9110 §8.6).
+        let (mut server, mut client) = duplex(4096);
+        let no_content = Answer::from_reply(Reply {
+            status: 204,
+            content_type: "text/plain; charset=utf-8",
+            body: Vec::new(),
+        });
+        write_response(&mut server, false, &no_content, Duration::from_secs(1))
+            .await
+            .unwrap();
+        server.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        let text = String::from_utf8(got).unwrap();
+        assert!(text.starts_with("HTTP/1.1 204 No Content\r\n"), "{text}");
+        assert!(!text.contains("Content-Length"), "{text}");
+        assert!(text.ends_with("\r\n\r\n"), "{text}");
+
         let (mut server, mut client) = duplex(4096);
         write_response(&mut server, true, &answer, Duration::from_secs(1))
             .await
@@ -440,6 +502,42 @@ mod tests {
         let result = write_response(&mut stuck, false, &answer, Duration::from_millis(20)).await;
         assert!(result.is_err());
         assert!(start.elapsed() >= Duration::from_millis(15));
+    }
+
+    #[tokio::test]
+    async fn write_response_cuts_a_slow_reader_by_the_total_budget() {
+        let (mut server, mut client) = duplex(16 * 1024);
+        let body = vec![7u8; CHUNK * 4];
+        let answer = Answer {
+            status: 200,
+            content_type: "application/octet-stream",
+            body,
+            retry_after: None,
+        };
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match client.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let start = Instant::now();
+        let result = write_response_with_rate(
+            &mut server,
+            false,
+            &answer,
+            Duration::from_millis(500),
+            u64::MAX,
+        )
+        .await;
+        let elapsed = start.elapsed();
+        reader.abort();
+        assert!(result.is_err(), "deveria cortar o leitor lento");
+        assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     }
 
     #[tokio::test]

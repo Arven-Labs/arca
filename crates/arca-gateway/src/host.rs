@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncRead;
 use tokio::net::{TcpListener, TcpStream};
@@ -270,7 +270,7 @@ pub struct Gateway<F: StoreFactory> {
     clock: Arc<ClockFn>,
     logger: Arc<LoggerFn>,
     global: Arc<Semaphore>,
-    accounts: Arc<Mutex<HashMap<AccountLabel, Arc<Semaphore>>>>,
+    accounts: Arc<Mutex<HashMap<AccountLabel, Weak<Semaphore>>>>,
     connections: Arc<Semaphore>,
     auth_limiter: AuthLimiter,
     account_limiter: AccountLimiter,
@@ -565,6 +565,11 @@ impl<F: StoreFactory> Gateway<F> {
                         Answer::text(400, "the connection closed before the whole body arrived");
                     return served;
                 }
+                Err(BodyError::Unavailable) => {
+                    served.answer = Answer::text(503, "storage unavailable")
+                        .with_retry_after(self.limits.retry_after_secs);
+                    return served;
+                }
             };
             let store = match self.store_for(&label, entitlement.cota) {
                 Ok(store) => store,
@@ -636,10 +641,15 @@ impl<F: StoreFactory> Gateway<F> {
             .accounts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        accounts
-            .entry(label.clone())
-            .or_insert_with(|| Arc::new(Semaphore::new(self.limits.max_per_account)))
-            .clone()
+        if accounts.len() > 1024 {
+            accounts.retain(|_, weak| weak.strong_count() > 0);
+        }
+        if let Some(semaphore) = accounts.get(label).and_then(Weak::upgrade) {
+            return semaphore;
+        }
+        let semaphore = Arc::new(Semaphore::new(self.limits.max_per_account));
+        accounts.insert(label.clone(), Arc::downgrade(&semaphore));
+        semaphore
     }
 
     fn client_ip(&self, head: &RequestHead, peer: Option<IpAddr>) -> IpAddr {
@@ -661,16 +671,17 @@ impl<F: StoreFactory> Gateway<F> {
         let Ok(value) = std::str::from_utf8(&first.value) else {
             return socket_ip;
         };
-        let mut parsed = Vec::new();
-        for part in value.split(',') {
+        // Da direita para a esquerda: o primeiro endereço fora dos proxies confiáveis é o
+        // cliente. Lixo à esquerda dele (inclusive um XFF forjado antes de o proxy acrescentar
+        // o dele) não pode jogar a requisição no bucket do proxy.
+        for part in value.split(',').rev() {
             match part.trim().parse::<IpAddr>() {
-                Ok(ip) => parsed.push(ip),
+                Ok(ip) => {
+                    if !self.trusted_proxies.iter().any(|cidr| cidr.contains(ip)) {
+                        return ip;
+                    }
+                }
                 Err(_) => return socket_ip,
-            }
-        }
-        for ip in parsed.iter().rev() {
-            if !self.trusted_proxies.iter().any(|cidr| cidr.contains(*ip)) {
-                return *ip;
             }
         }
         socket_ip
@@ -1870,6 +1881,52 @@ mod tests {
             String::from_utf8(third.body).unwrap(),
             "this account is sending requests too fast"
         );
+    }
+
+    #[tokio::test]
+    async fn malformed_xff_on_the_left_of_the_client_does_not_bucket_the_proxy() {
+        let setup = Setup::new();
+        let limits = Limits {
+            auth_attempts: AttemptRule {
+                max_attempts: 2,
+                window: Duration::from_secs(60),
+                lockout: Duration::from_secs(60),
+            },
+            ..test_limits()
+        };
+        let gateway = setup.gateway(limits, vec![Cidr::parse("127.0.0.1/32").unwrap()]);
+        let addr = serve(gateway).await;
+        let (id, _) = obj(ObjectKind::Blob, b"x");
+        let request_for = |xff: &str| {
+            format!(
+                "GET {} HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: {xff}\r\nAuthorization: Bearer bad\r\n\r\n",
+                url(&id)
+            )
+        };
+        for _ in 0..2 {
+            let raw = request_for("lixo, 203.0.113.5");
+            assert_eq!(send_ok(addr, raw.as_bytes()).await.status, 401);
+        }
+        let other = request_for("lixo, 203.0.113.6");
+        assert_eq!(send_ok(addr, other.as_bytes()).await.status, 401);
+        let same = request_for("lixo, 203.0.113.5");
+        assert_eq!(send_ok(addr, same.as_bytes()).await.status, 429);
+
+        // XFF malformado à direita (junto ao proxy) cai no bucket do socket.
+        let setup = Setup::new();
+        let limits = Limits {
+            auth_attempts: AttemptRule {
+                max_attempts: 1,
+                window: Duration::from_secs(60),
+                lockout: Duration::from_secs(60),
+            },
+            ..test_limits()
+        };
+        let gateway = setup.gateway(limits, vec![Cidr::parse("127.0.0.1/32").unwrap()]);
+        let addr = serve(gateway).await;
+        let raw = request_for("203.0.113.5, lixo");
+        assert_eq!(send_ok(addr, raw.as_bytes()).await.status, 401);
+        assert_eq!(send_ok(addr, raw.as_bytes()).await.status, 429);
     }
 
     #[tokio::test]
