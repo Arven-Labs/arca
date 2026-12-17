@@ -153,9 +153,9 @@ fn is_b64url(segment: &str) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Três segmentos base64url sem padding, separados por ponto; devolve cabeçalho, payload,
-/// assinatura e os bytes exatos assinados (`cabeçalho.payload`).
-fn split_token(token: &str) -> Result<(&str, &str, &str, &str), Recusa> {
+/// Três segmentos base64url sem padding, separados por ponto; devolve payload, assinatura e
+/// os bytes exatos assinados (`cabeçalho.payload`).
+fn split_token(token: &str) -> Result<(&str, &str, &str), Recusa> {
     let mut parts = token.split('.');
     let (Some(header), Some(payload), Some(signature), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -168,7 +168,7 @@ fn split_token(token: &str) -> Result<(&str, &str, &str, &str), Recusa> {
         }
     }
     let signing_input_len = header.len() + 1 + payload.len();
-    Ok((header, payload, signature, &token[..signing_input_len]))
+    Ok((payload, signature, &token[..signing_input_len]))
 }
 
 impl Verifier {
@@ -219,8 +219,9 @@ impl Verifier {
         if token.len() > MAX_TOKEN_BYTES {
             return Err(Recusa::TooLong);
         }
-        let (header_b64, payload_b64, signature_b64, signing_input) = split_token(token)?;
-        let header = decode_header(header_b64).map_err(|_| Recusa::BadHeader)?;
+        let (payload_b64, signature_b64, signing_input) = split_token(token)?;
+        // `decode_header` recebe o token inteiro (ele mesmo separa os três segmentos).
+        let header = decode_header(token).map_err(|_| Recusa::BadHeader)?;
         self.check_header(&header)?;
         let kid = header.kid.as_deref().ok_or(Recusa::BadHeader)?;
         let key = self.keys.get(kid).ok_or(Recusa::UnknownKey)?;
