@@ -187,7 +187,7 @@ pub fn is_valid_key(key: &str, label: &AccountLabel) -> bool {
         && hash.len() == 64
         && hash
             .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f' | b'A'..=b'F'))
 }
 
 /// Deriva o rótulo da conta alvo do `account_id` canônico (UUID v7); qualquer outra forma é
