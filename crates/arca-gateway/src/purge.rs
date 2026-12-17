@@ -240,6 +240,7 @@ where
     if !confirm(scanned) {
         return Err(PurgeError::NotConfirmed);
     }
+    let ledger_rows = cleanup()?;
     let mut deleted = 0u64;
     {
         let mut stream = store.list_keys(label);
@@ -264,7 +265,6 @@ where
             return Err(PurgeError::Incomplete);
         }
     }
-    let ledger_rows = cleanup()?;
     Ok(PurgeReport {
         scanned,
         deleted,
