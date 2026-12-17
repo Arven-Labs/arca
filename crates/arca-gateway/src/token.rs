@@ -223,7 +223,7 @@ impl Verifier {
     /// assinatura é conferida sobre os bytes exatos `cabeçalho.payload` antes de o payload
     /// ser decodificado/validado.
     pub fn verify(&self, token: &str, agora: u64) -> Result<Entitlement, Recusa> {
-        if token.len() > MAX_TOKEN_BYTES {
+        if token.len() >= MAX_TOKEN_BYTES {
             return Err(Recusa::TooLong);
         }
         let (header_b64, payload_b64, signature_b64, signing_input) = split_token(token)?;
