@@ -481,9 +481,6 @@ impl<F: StoreFactory> Gateway<F> {
             }
         };
 
-        if method == "PUT" && !entitlement.scope.can_write() {
-            return Served::text(403, "this token cannot write");
-        }
         let label = AccountLabel::of(&entitlement.account_id);
         let Some(global_permit) = self.global.clone().try_acquire_owned().ok() else {
             return Served::new(
