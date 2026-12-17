@@ -18,6 +18,7 @@ use crate::store::{BlobStore, Capabilities, StoreError};
 use futures_util::StreamExt;
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path;
+use object_store::prefix::PrefixStore;
 use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutPayload, RetryConfig};
 use std::io;
 use std::sync::Arc;
@@ -147,9 +148,16 @@ impl S3Store {
     }
 
     /// Restringe o store a um prefixo de conta `acct-<64 hex minúsculos>/` (ADR 0019 item 3,
-    /// P-50 S1). Outro prefixo é `S3Error::InvalidPrefix`.
-    pub fn with_prefix(self, _prefix: &str) -> Result<S3Store, S3Error> {
-        Ok(self)
+    /// P-50 S1). Outro prefixo é `S3Error::InvalidPrefix`. Aplique sobre um store ainda sem
+    /// prefixo: chamar de novo empilha o prefixo novo por dentro do anterior.
+    pub fn with_prefix(self, prefix: &str) -> Result<S3Store, S3Error> {
+        if !valid_account_prefix(prefix) {
+            return Err(S3Error::InvalidPrefix);
+        }
+        Ok(S3Store {
+            store: Arc::new(PrefixStore::new(self.store, Path::from(prefix))),
+            ..self
+        })
     }
 
     /// Sobre qualquer `ObjectStore` (os testes usam `InMemory`).
@@ -238,6 +246,20 @@ pub struct ListCount {
     pub total: usize,
     /// `total` já está no limiar de aviso ou acima dele.
     pub near_cap: bool,
+}
+
+/// Só `acct-<64 hex minúsculos>/` (ADR 0019 item 3, P-50 S1).
+fn valid_account_prefix(prefix: &str) -> bool {
+    let Some(rest) = prefix.strip_prefix("acct-") else {
+        return false;
+    };
+    let Some(hex) = rest.strip_suffix('/') else {
+        return false;
+    };
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// A chave do objeto: `<tipo>/<hex>`.
