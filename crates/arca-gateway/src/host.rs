@@ -751,9 +751,7 @@ fn put_object_id(target: &str) -> Option<ObjectId> {
 
 fn store_error_answer(error: StoreError, retry_after_secs: u64) -> Answer {
     match error {
-        StoreError::QuotaExceeded => {
-            Answer::text(507, "quota exceeded").with_retry_after(retry_after_secs)
-        }
+        StoreError::QuotaExceeded => Answer::text(507, "quota exceeded"),
         StoreError::Unavailable(_) => {
             Answer::text(503, "storage unavailable").with_retry_after(retry_after_secs)
         }
