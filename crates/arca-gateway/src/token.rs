@@ -328,7 +328,7 @@ impl Verifier {
 }
 
 fn check_leeway(claim: &'static str, value: u64, agora: u64) -> Result<(), Recusa> {
-    if value > agora.saturating_add(CLOCK_LEEWAY_SECS) {
+    if value >= agora.saturating_add(CLOCK_LEEWAY_SECS) {
         return Err(Recusa::ClockSkew {
             claim,
             delta_secs: value.saturating_sub(agora),
