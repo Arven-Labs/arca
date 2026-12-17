@@ -907,10 +907,12 @@ mod tests {
             Reserve::InFlight
         );
         assert_eq!(usage(&ledger, &label), (4096, 1));
-        let guard = ledger.conn.lock().unwrap();
-        let owner: Vec<u8> = guard
-            .query_row("SELECT owner FROM objects", (), |row| row.get(0))
-            .unwrap();
+        let owner: Vec<u8> = {
+            let guard = ledger.conn.lock().unwrap();
+            guard
+                .query_row("SELECT owner FROM objects", (), |row| row.get(0))
+                .unwrap()
+        };
         assert_eq!(owner, owner1.0);
         assert!(matches!(
             ledger.reserve(&label, &id(2), 4096, 8192).unwrap(),
