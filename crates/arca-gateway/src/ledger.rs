@@ -479,6 +479,10 @@ impl Ledger {
         }
         Ok(report)
     }
+
+    pub fn purge_account(&self, _label: &AccountLabel) -> Result<u64, LedgerError> {
+        Ok(0)
+    }
 }
 
 fn unix_seconds() -> Result<i64, LedgerError> {
@@ -1702,5 +1706,39 @@ mod tests {
         ));
         assert_eq!(usage(&ledger, &a), (4096, 1));
         assert_eq!(usage(&ledger, &b), (4096, 1));
+    }
+
+    #[test]
+    fn purge_account_removes_only_target_rows_and_is_idempotent() {
+        let (dir, ledger) = temp_ledger();
+        let path = dir.path().join("ledger.sqlite");
+        let a = label_a();
+        let b = label_b();
+        let Reserve::Reserved(owner_a1) = ledger.reserve(&a, &id(1), 4096, 100_000).unwrap() else {
+            panic!("esperava reserva nova");
+        };
+        ledger.confirm(owner_a1).unwrap();
+        assert!(matches!(
+            ledger.reserve(&a, &id(2), 4096, 100_000).unwrap(),
+            Reserve::Reserved(_)
+        ));
+        let Reserve::Reserved(owner_b) = ledger.reserve(&b, &id(3), 4096, 100_000).unwrap() else {
+            panic!("esperava reserva nova");
+        };
+        ledger.confirm(owner_b).unwrap();
+        assert_eq!(usage(&ledger, &a), (8192, 2));
+        assert_eq!(usage(&ledger, &b), (4096, 1));
+
+        assert_eq!(ledger.purge_account(&a).unwrap(), 2);
+        assert_eq!(usage(&ledger, &a), (0, 0));
+        assert_eq!(state(&ledger, &a, &id(1)), None);
+        assert_eq!(state(&ledger, &a, &id(2)), None);
+        assert_eq!(usage(&ledger, &b), (4096, 1));
+        assert_eq!(state(&ledger, &b, &id(3)).as_deref(), Some("committed"));
+        assert_eq!(ledger.purge_account(&a).unwrap(), 0);
+
+        let reopened = Ledger::open(&path).unwrap();
+        assert_eq!(usage(&reopened, &a), (0, 0));
+        assert_eq!(usage(&reopened, &b), (4096, 1));
     }
 }

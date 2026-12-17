@@ -13,6 +13,7 @@ pub mod config;
 pub mod host;
 pub mod http;
 pub mod ledger;
+pub mod purge;
 pub mod store;
 pub mod token;
 

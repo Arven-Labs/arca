@@ -49,9 +49,11 @@ version = "0.0.0"
 dependencies = [
  "arca-core",
  "base64",
+ "futures-util",
  "getrandom 0.4.3",
  "httparse",
  "jsonwebtoken",
+ "object_store",
  "rusqlite",
  "serde",
  "serde_json",
