@@ -158,7 +158,7 @@ fn kind_from_name(name: &str) -> Option<ObjectKind> {
 
 /// Custo de um objeto de `len` bytes em blocos de [`BLOCK_BYTES`], mínimo um bloco.
 pub fn cost_bytes(len: u64) -> u64 {
-    let blocks = len / BLOCK_BYTES + u64::from(!len.is_multiple_of(BLOCK_BYTES));
+    let blocks = len / BLOCK_BYTES;
     blocks.max(1).saturating_mul(BLOCK_BYTES)
 }
 
