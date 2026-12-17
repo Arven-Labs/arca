@@ -74,7 +74,7 @@ impl Cidr {
             IpAddr::V4(_) => 32,
             IpAddr::V6(_) => 128,
         };
-        if prefix > max {
+        if prefix >= max {
             return None;
         }
         Some(Cidr { addr, prefix })
