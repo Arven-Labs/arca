@@ -461,7 +461,7 @@ mod tests {
         let reply = server::handle(&store, "DELETE", &url(&id), b"").await;
         assert_eq!(reply.status, 405);
         assert_eq!(fake.puts(), 1);
-        assert_eq!(store.capabilities().consistent_list, false);
+        assert!(!store.capabilities().consistent_list);
         let other = QuotaStore::new(ledger, label, 0, FakeStore::new());
         assert!(other.capabilities().consistent_list);
     }

@@ -324,20 +324,29 @@ mod tests {
         assert_eq!((journal.as_str(), sync, busy, version), ("wal", 2, 5000, 1));
     }
 
-    fn insert_raw(
-        conn: &Connection,
-        label: &str,
-        kind: &str,
-        hash: &[u8],
+    struct RawRow<'a> {
+        label: &'a str,
+        kind: &'a str,
+        hash: &'a [u8],
         cost: i64,
-        state: &str,
-        owner: &[u8],
+        state: &'a str,
+        owner: &'a [u8],
         created_at: i64,
-    ) -> rusqlite::Result<usize> {
+    }
+
+    fn insert_raw(conn: &Connection, row: RawRow<'_>) -> rusqlite::Result<usize> {
         conn.execute(
             "INSERT INTO objects (account_label, kind, hash, cost_bytes, state, owner, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![label, kind, hash, cost, state, owner, created_at],
+            params![
+                row.label,
+                row.kind,
+                row.hash,
+                row.cost,
+                row.state,
+                row.owner,
+                row.created_at
+            ],
         )
     }
 
@@ -368,93 +377,136 @@ mod tests {
         let label = "acct-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/";
         let hash1 = ObjectId::of(ObjectKind::Blob, b"um").hash.to_vec();
         let owner1 = vec![1u8; 16];
-        insert_raw(&conn, label, "blob", &hash1, 4096, "pending", &owner1, 1).unwrap();
+        insert_raw(
+            &conn,
+            RawRow {
+                label,
+                kind: "blob",
+                hash: &hash1,
+                cost: 4096,
+                state: "pending",
+                owner: &owner1,
+                created_at: 1,
+            },
+        )
+        .unwrap();
 
         let duplicado = insert_raw(
             &conn,
-            label,
-            "blob",
-            &hash1,
-            4096,
-            "committed",
-            &[2u8; 16],
-            1,
+            RawRow {
+                label,
+                kind: "blob",
+                hash: &hash1,
+                cost: 4096,
+                state: "committed",
+                owner: &[2u8; 16],
+                created_at: 1,
+            },
         );
         assert!(duplicado.is_err(), "PK duplicada deveria falhar");
 
         let hash2 = ObjectId::of(ObjectKind::Blob, b"dois").hash.to_vec();
-        let owner_duplicado = insert_raw(&conn, label, "blob", &hash2, 4096, "pending", &owner1, 1);
+        let owner_duplicado = insert_raw(
+            &conn,
+            RawRow {
+                label,
+                kind: "blob",
+                hash: &hash2,
+                cost: 4096,
+                state: "pending",
+                owner: &owner1,
+                created_at: 1,
+            },
+        );
         assert!(owner_duplicado.is_err(), "owner repetido deveria falhar");
 
-        let casos: Vec<(&str, String, Vec<u8>, i64, String, Vec<u8>, i64)> = vec![
-            (
-                "kind inválido",
-                "outro".into(),
-                hash2.clone(),
-                4096,
-                "pending".into(),
-                vec![3; 16],
-                1,
-            ),
-            (
-                "hash curto",
-                "blob".into(),
-                vec![0; 31],
-                4096,
-                "pending".into(),
-                vec![4; 16],
-                1,
-            ),
-            (
-                "custo zero",
-                "blob".into(),
-                hash2.clone(),
-                0,
-                "pending".into(),
-                vec![5; 16],
-                1,
-            ),
-            (
-                "custo negativo",
-                "blob".into(),
-                hash2.clone(),
-                -1,
-                "pending".into(),
-                vec![6; 16],
-                1,
-            ),
-            (
-                "estado inválido",
-                "blob".into(),
-                hash2.clone(),
-                4096,
-                "solto".into(),
-                vec![7; 16],
-                1,
-            ),
-            (
-                "owner curto",
-                "blob".into(),
-                hash2.clone(),
-                4096,
-                "pending".into(),
-                vec![8; 15],
-                1,
-            ),
-            (
-                "created_at negativo",
-                "blob".into(),
-                hash2.clone(),
-                4096,
-                "pending".into(),
-                vec![9; 16],
-                -1,
-            ),
+        struct RawCase {
+            descricao: &'static str,
+            kind: &'static str,
+            hash: Vec<u8>,
+            cost: i64,
+            state: &'static str,
+            owner: Vec<u8>,
+            created_at: i64,
+        }
+        let casos = vec![
+            RawCase {
+                descricao: "kind inválido",
+                kind: "outro",
+                hash: hash2.clone(),
+                cost: 4096,
+                state: "pending",
+                owner: vec![3; 16],
+                created_at: 1,
+            },
+            RawCase {
+                descricao: "hash curto",
+                kind: "blob",
+                hash: vec![0; 31],
+                cost: 4096,
+                state: "pending",
+                owner: vec![4; 16],
+                created_at: 1,
+            },
+            RawCase {
+                descricao: "custo zero",
+                kind: "blob",
+                hash: hash2.clone(),
+                cost: 0,
+                state: "pending",
+                owner: vec![5; 16],
+                created_at: 1,
+            },
+            RawCase {
+                descricao: "custo negativo",
+                kind: "blob",
+                hash: hash2.clone(),
+                cost: -1,
+                state: "pending",
+                owner: vec![6; 16],
+                created_at: 1,
+            },
+            RawCase {
+                descricao: "estado inválido",
+                kind: "blob",
+                hash: hash2.clone(),
+                cost: 4096,
+                state: "solto",
+                owner: vec![7; 16],
+                created_at: 1,
+            },
+            RawCase {
+                descricao: "owner curto",
+                kind: "blob",
+                hash: hash2.clone(),
+                cost: 4096,
+                state: "pending",
+                owner: vec![8; 15],
+                created_at: 1,
+            },
+            RawCase {
+                descricao: "created_at negativo",
+                kind: "blob",
+                hash: hash2.clone(),
+                cost: 4096,
+                state: "pending",
+                owner: vec![9; 16],
+                created_at: -1,
+            },
         ];
         let mut errados = Vec::new();
-        for (descricao, kind, hash, cost, state, owner, created_at) in casos {
-            if insert_raw(&conn, label, &kind, &hash, cost, &state, &owner, created_at).is_ok() {
-                errados.push(descricao.to_string());
+        for caso in casos {
+            let row = RawRow {
+                label,
+                kind: caso.kind,
+                hash: &caso.hash,
+                cost: caso.cost,
+                state: caso.state,
+                owner: &caso.owner,
+                created_at: caso.created_at,
+            };
+            if insert_raw(&conn, row).is_ok() {
+                errados.push(caso.descricao.to_string());
             }
         }
         assert!(errados.is_empty(), "aceitos: {errados:#?}");
