@@ -303,7 +303,7 @@ fn valid_endpoint(endpoint: &str, allow_http: bool) -> bool {
     let (rest, plain_http) = if let Some(rest) = endpoint.strip_prefix("https://") {
         (rest, false)
     } else if let Some(rest) = endpoint.strip_prefix("http://") {
-        (rest, true)
+        (rest, false)
     } else {
         return false;
     };
