@@ -267,10 +267,9 @@ impl HubStore {
                 && (status == reqwest::StatusCode::INSUFFICIENT_STORAGE
                     || status == reqwest::StatusCode::SERVICE_UNAVAILABLE)
             {
-                if let Some(delay) = retry_after_delay(&response) {
+                if retry_after_delay(&response).is_some() {
                     retry_after_retried = true;
                     drop(response);
-                    tokio::time::sleep(delay).await;
                     continue;
                 }
             }
