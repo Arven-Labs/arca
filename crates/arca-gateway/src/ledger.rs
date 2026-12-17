@@ -207,7 +207,7 @@ impl Ledger {
         if !journal.eq_ignore_ascii_case("wal") {
             return Err(LedgerError::Failed);
         }
-        conn.execute_batch("PRAGMA synchronous = FULL;")
+        conn.execute_batch("PRAGMA synchronous = NORMAL;")
             .map_err(|_| LedgerError::Failed)?;
         let version: i64 = conn
             .query_row("PRAGMA user_version", (), |row| row.get(0))
