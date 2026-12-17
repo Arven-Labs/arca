@@ -154,7 +154,6 @@ fn valid_kid(kid: &str) -> bool {
 fn is_b64url(segment: &str) -> bool {
     let bytes = segment.as_bytes();
     !bytes.is_empty()
-        && bytes.len() % 4 != 1
         && bytes
             .iter()
             .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
