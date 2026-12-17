@@ -191,7 +191,7 @@ fn within_limits(sum: i64, count: i64, cost: u64, cota: u64, max_objects: u64) -
     }
     let total = i128::from(sum).saturating_add(i128::from(cost));
     let limit = i128::from(cota.min(i64::MAX as u64));
-    i128::from(count) < i128::from(max_objects) && total <= limit
+    i128::from(count) <= i128::from(max_objects) && total <= limit
 }
 
 impl Ledger {
