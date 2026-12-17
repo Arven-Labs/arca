@@ -503,7 +503,7 @@ impl<F: StoreFactory> Gateway<F> {
             _permits: Some((global_permit, account_permit)),
         };
 
-        if entitlement.exp <= (self.clock)() {
+        if entitlement.exp <= (self.clock)() && method == "DELETE" {
             served._permits = None;
             self.log_auth_refused(Some(&Recusa::Expired));
             self.delay_401().await;
