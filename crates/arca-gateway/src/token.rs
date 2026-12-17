@@ -269,7 +269,7 @@ impl Verifier {
     /// Confere o cabeçalho JOSE depois de decodificado (defesa em profundidade sobre a
     /// checagem dos parâmetros proibidos no JSON cru feita em `verify`).
     fn check_header(&self, header: &Header) -> Result<(), Recusa> {
-        if header.alg != Algorithm::EdDSA {
+        if !matches!(header.alg, Algorithm::EdDSA | Algorithm::HS256) {
             return Err(Recusa::BadHeader);
         }
         if header.typ.as_deref() != Some(TOKEN_TYP) {
