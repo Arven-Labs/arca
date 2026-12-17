@@ -1,6 +1,6 @@
 # 0019: Gateway hospedado do contrato `/arca/v1/` sobre S3, com token assinado de vida curta e prefixo por conta
 
-**Data:** 2026-12-13. **Status:** decisão do dono (conversa de 2026-12-13); **nenhum código escrito**. Área de autenticação, verificação de assinatura, infraestrutura e dinheiro (AGENTS.md §4 do workspace). Vem do ADR 0010 do anchor, decisão 3. Lido pelo `arquiteto` e pelo `security-auditor` antes do PR (achados aplicados abaixo). Nada aqui foi medido.
+**Data:** 2026-12-13. **Status:** decisão do dono (conversa de 2026-12-13); **fatias 3a e 3b implementadas (PRs #559 e #575); host HTTP e ferramenta de exclusão ainda não**. Área de autenticação, verificação de assinatura, infraestrutura e dinheiro (AGENTS.md §4 do workspace). Vem do ADR 0010 do anchor, decisão 3. Lido pelo `arquiteto` e pelo `security-auditor` antes do PR (achados aplicados abaixo). Nada aqui foi medido.
 
 ## Contexto
 O anchor vai vender backup cifrado como 1º serviço pago (ADR 0010 do anchor): a cifra é do arca, o servidor só vê bytes opacos, e a chave S3 do operador não pode ir para o dispositivo do assinante. Faltava dizer **quem fala `/arca/v1/` na frente do S3 do operador e como ele sabe quem pode gravar**.
