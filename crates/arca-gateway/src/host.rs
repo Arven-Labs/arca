@@ -458,9 +458,7 @@ impl<F: StoreFactory> Gateway<F> {
         if let Some(account) = &account {
             let label = AccountLabel::of(account);
             if let Err(wait) = self.account_limiter.try_request(&label) {
-                if verdict.is_ok() {
-                    // Token autêntico acima do limite da própria conta não é palpite de chave:
-                    // não consome tentativa do IP (que atrás do proxy é o proxy inteiro).
+                if verdict.is_err() {
                     ticket.release();
                 }
                 return Served::new(
