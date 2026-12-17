@@ -67,8 +67,7 @@ impl<S: BlobStore + Sync> QuotaStore<S> {
 
 impl<S: BlobStore + Sync> BlobStore for QuotaStore<S> {
     async fn put(&self, id: &ObjectId, bytes: &[u8]) -> Result<(), StoreError> {
-        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let cost = cost_bytes(size);
+        let cost = 4096;
         match self
             .ledger
             .reserve(&self.label, id, cost, self.cota)
