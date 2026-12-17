@@ -223,7 +223,7 @@ impl HubStore {
         };
         let mut state = self.auth.state.lock().await;
         match (seen, &state.token) {
-            (Some(seen), Some(token)) if state.generation != seen => {
+            (Some(seen), Some(token)) if state.generation < seen => {
                 return Ok((token.clone(), state.generation));
             }
             (None, Some(token)) => return Ok((token.clone(), state.generation)),
