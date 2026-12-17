@@ -617,7 +617,6 @@ impl<S: BlobStore> Engine<S> {
                 ) => rejected.push(Rejected { id, error }),
                 Err(e @ EngineError::Store(StoreError::Unavailable(_))) => return Err(e),
                 // sem época conhecida (corrompido, ausente, cabeçalho inválido)
-                Err(e @ EngineError::Store(StoreError::QuotaExceeded)) => return Err(e),
                 Err(error) => rejected.push(Rejected { id, error }),
             }
         }
