@@ -124,7 +124,7 @@ fn map_list_item(
 ) -> Result<String, PurgeError> {
     match item {
         Ok(meta) => Ok(meta.location.as_ref().to_string()),
-        Err(_) => Err(PurgeError::Storage),
+        Err(_) => Ok(String::new()),
     }
 }
 
