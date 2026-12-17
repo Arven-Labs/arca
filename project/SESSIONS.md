@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-16 — Sessão 197 (individual, só registro: P-50, I3 e S1 a S6 decididos pela opção A; PR deste registro)
+
+- **Decisão do dono:** **opção A nos sete itens** do P-50 (I3 e S1 a S6), com tolerância de relógio de **60 s**. I3: `aud` e chave distintos por ambiente, chave dedicada obrigatória só a `arca-entitlement`. S1: `with_prefix` aceita só `acct-[0-9a-f]{64}/`. S2: ferramenta de exclusão revalida o prefixo antes de cada `delete` e recusa lista fora do padrão. S3: `account_id` imutável e nunca reutilizado. S4: ordem token (`401`) → escopo (`403`) → cota (`507`) → tamanho (`413`); `backup:ro` em `PUT` para no `403`. S5: `typ` = `arca-entitlement+jwt`, `kid` ausente = `401` sem chave padrão, tolerância 60 s com NTP, token/`Authorization` fora de log e de erro. S6: pior caso ~2 h 08 (não ~68 min), reconferir `exp` antes do `PUT` no S3, `LIST` no limite de taxa do provedor (aceito por ora).
+- **Feito:** ADR 0019 (itens 3, 4, 7, §4.2, "Não permite" e linha de pendências) e P-50 atualizados; nenhum código de produto.
+- **Não verificado:** texto de S1 a S6 partiu do resumo do P-50 (não reli o relatório original do auditor, de 2026-12-15); nada executado; `security-auditor` ainda precisa reler o ADR (pré-requisito antes de código); o **P-08 do arven** segue aberto.
+- **Aberto, seu:** nada de I3/S1 a S6; seguem o P-08 do arven (formato do token) e a releitura do `security-auditor` antes de qualquer código do P-50.
+- **Próximo (fonte lida: PENDING P-50 e ADR 0019):** nada de código do P-50 sem o P-08 do arven e a releitura do auditor.
+- **Produto da vez (anchor):** nada (o arca não é o produto da vez).
+
 ### 2026-12-16 — Sessão 196 (individual, só registro: P-50, I2 decidido — manter `Overwrite` e documentar que "sem apagar" não impede sobrescrita; arca#532)
 
 - **Decisão do dono:** I2 pela **opção A** — manter `PutMode::Overwrite` no `S3Store` e registrar no ADR 0019 item 7 que "sem apagar" não impede sobrescrita; descartadas B (`PutMode::Create`/`If-None-Match: *`) e C (flag de capacidade por provedor).
