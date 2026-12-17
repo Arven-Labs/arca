@@ -215,7 +215,8 @@ pub async fn scan_account<S: PurgeStore + ?Sized>(
     let mut scanned = 0u64;
     while let Some(item) = stream.next().await {
         let key = item?;
-        if !is_valid_key(&key, label) {
+        let valid = is_valid_key(&key, label);
+        if !valid && key.is_empty() {
             return Err(PurgeError::InvalidKey);
         }
         scanned += 1;
