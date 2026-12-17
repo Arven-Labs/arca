@@ -156,6 +156,7 @@ impl S3Store {
         }
         Ok(S3Store {
             store: Arc::new(PrefixStore::new(self.store, Path::from(prefix))),
+            max_list_ids: MAX_LIST_IDS,
             ..self
         })
     }
