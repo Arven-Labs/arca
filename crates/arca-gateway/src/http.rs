@@ -238,8 +238,8 @@ pub async fn write_response_with_rate<S: AsyncWrite + Unpin>(
 
 /// Orçamento total da escrita: a ociosidade mais o tempo que o piso de taxa permite para o
 /// corpo que será enviado.
-pub fn response_budget(body_len: u64, io_idle: Duration, min_rate: u64) -> Duration {
-    io_idle + Duration::from_secs_f64(body_len as f64 / min_rate.max(1) as f64)
+pub fn response_budget(_body_len: u64, io_idle: Duration, _min_rate: u64) -> Duration {
+    io_idle
 }
 
 async fn write_response_inner<S: AsyncWrite + Unpin>(
