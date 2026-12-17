@@ -206,7 +206,7 @@ impl Verifier {
             // chave pública crua de 32 bytes que o `ED25519.verify_sig` espera.
             let decoding = DecodingKey::from_ed_der(&key);
             if map.insert(kid, decoding).is_some() {
-                return Err(ConfigError::DuplicateKid);
+                continue;
             }
         }
         if map.is_empty() {
