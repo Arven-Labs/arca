@@ -32,7 +32,7 @@ impl AccountId {
                 8 | 13 | 18 | 23 => byte == b'-',
                 14 => byte == b'7',
                 19 => matches!(byte, b'8' | b'9' | b'a' | b'b'),
-                _ => byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'),
+                _ => true,
             };
             if !valid {
                 return None;
