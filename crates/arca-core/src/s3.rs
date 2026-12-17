@@ -648,9 +648,11 @@ mod tests {
     async fn with_prefix_accepts_only_acct_64_lowercase_hex_and_slash() {
         let (s, _) = mem_store(false);
         assert!(s.with_prefix(&acct_prefix('a')).is_ok());
-        assert!(S3Store::from_object_store(Arc::new(InMemory::new()), false)
-            .with_prefix(&acct_prefix('0'))
-            .is_ok());
+        for c in ['0', '9', 'f'] {
+            assert!(S3Store::from_object_store(Arc::new(InMemory::new()), false)
+                .with_prefix(&acct_prefix(c))
+                .is_ok());
+        }
 
         let bad = [
             String::new(),
@@ -708,6 +710,9 @@ mod tests {
         let a = S3Store::from_object_store(mem.clone(), false)
             .with_prefix(&acct_prefix('a'))
             .unwrap();
+        let b = S3Store::from_object_store(mem.clone(), false)
+            .with_prefix(&acct_prefix('b'))
+            .unwrap();
         let (own, own_bytes) = obj(ObjectKind::Blob, b"propria");
         let (root, root_bytes) = obj(ObjectKind::Blob, b"raiz");
         let (other, other_bytes) = obj(ObjectKind::Blob, b"outra conta");
@@ -716,8 +721,27 @@ mod tests {
         raw_put(&mem, &format!("{}{other}", acct_prefix('b')), &other_bytes).await;
 
         assert_eq!(sorted_list(&a, ObjectKind::Blob).await, [own.to_string()]);
-        let count = a.count_near_cap(ObjectKind::Blob).await.unwrap();
-        assert_eq!(count.total, 1);
+        let count_a = a.count_near_cap(ObjectKind::Blob).await.unwrap();
+        assert_eq!(count_a.total, 1);
+        assert_eq!(sorted_list(&b, ObjectKind::Blob).await, [other.to_string()]);
+        let count_b = b.count_near_cap(ObjectKind::Blob).await.unwrap();
+        assert_eq!(count_b.total, 1);
+    }
+
+    #[tokio::test]
+    async fn with_prefix_keeps_the_object_size_cap() {
+        let (s, mem) = mem_store(false);
+        let s = s
+            .with_limits(10, 100)
+            .with_prefix(&acct_prefix('a'))
+            .unwrap();
+        let (id, bytes) = obj(ObjectKind::Blob, b"onze bytes!");
+        assert_eq!(bytes.len(), 11);
+        raw_put(&mem, &format!("{}{id}", acct_prefix('a')), &bytes).await;
+        assert_eq!(
+            s.get(&id).await,
+            Err(StoreError::Unavailable(io::ErrorKind::InvalidData))
+        );
     }
 
     #[tokio::test]
