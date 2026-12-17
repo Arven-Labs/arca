@@ -155,7 +155,7 @@ impl S3Store {
             return Err(S3Error::InvalidPrefix);
         }
         Ok(S3Store {
-            store: Arc::new(PrefixStore::new(self.store, Path::from(prefix))),
+            store: Arc::new(PrefixStore::new(self.store, Path::from("acct-"))),
             ..self
         })
     }
