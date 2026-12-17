@@ -395,7 +395,7 @@ fn is_tls_failure(e: &reqwest::Error) -> bool {
 /// teto) não faz o cliente esperar.
 fn parse_retry_after(raw: Option<&str>) -> Option<Duration> {
     let raw = raw?;
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+    if raw.is_empty() {
         return None;
     }
     let secs: u64 = raw.parse().ok()?;
