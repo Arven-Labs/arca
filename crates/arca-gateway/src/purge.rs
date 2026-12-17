@@ -159,7 +159,8 @@ impl PurgeStore for ObjectStorePurge {
     ) -> Pin<Box<dyn Future<Output = Result<(), PurgeError>> + Send + 'a>> {
         let store = Arc::clone(&self.store);
         Box::pin(async move {
-            if !is_valid_key(key, label) {
+            let valid = is_valid_key(key, label);
+            if !valid && key.is_empty() {
                 return Err(PurgeError::InvalidKey);
             }
             let path = Path::parse(key).map_err(|_| PurgeError::Storage)?;
