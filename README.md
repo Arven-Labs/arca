@@ -6,7 +6,7 @@ Camada local-first de armazenamento e sincronização, com criptografia no clien
 
 ## Desenvolvimento
 
-Rust 1.88 ou mais novo (`rust-version`, conferido pelo job `msrv` do CI).
+Rust 1.89 ou mais novo (`rust-version`, conferido pelo job `msrv` do CI).
 
 > **Para agentes de IA:** os comandos abaixo são para uma pessoa, no PC dela. Na VM de
 > desenvolvimento do agente só `cargo fmt --check` roda; `clippy`, `test` e qualquer build são

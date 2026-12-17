@@ -2,9 +2,10 @@
 //!
 //! A criptografia (Ed25519 e base64url) vem do `jsonwebtoken` com `aws_lc_rs`. As regras do
 //! nosso protocolo são aplicadas aqui, de propósito: `typ` de cabeçalho, `alg` fixo, `kid`
-//! obrigatório num mapa, `crit`/`b64`/`jwk`/`jku`/`x5u`/`x5c`/`x5t` recusados, `exp` estrito
-//! (`agora >= exp` expirado) e com teto de 1 h, tolerância de 60 s só para `nbf`/`iat`, `sub`
-//! como UUID v7 canônico, `cota` limitada a `i64::MAX`. O relógio entra por parâmetro (`agora`).
+//! obrigatório num mapa, `crit`/`b64`/`jwk`/`jku`/`x5u`/`x5c`/`x5t`/`x5t#S256`/`enc`/`zip`
+//! recusados pela presença (mesmo com valor `null`), `exp` estrito (`agora >= exp` expirado)
+//! e com teto de 1 h, tolerância de 60 s só para `nbf`/`iat`, `sub` como UUID v7 canônico,
+//! `cota` limitada a `i64::MAX`. O relógio entra por parâmetro (`agora`).
 
 use crate::account::AccountId;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

@@ -4,8 +4,10 @@
 
 use std::fmt;
 
-/// `account_id` interno do arven, já validado como UUID v7 canônico. `Debug` é redigido:
-/// não logue o `sub` cru (o operador vê o prefixo `acct-<sha256>/`, não a conta).
+/// `account_id` interno do arven, já validado como UUID v7 canônico. `Debug` é redigido para
+/// não vazar o `sub` em log acidental de structs (`Entitlement`); `Display` é o id
+/// operacional (ADR 0019: o operador vê o `account_id`; `as_str` alimenta o `sha256` do
+/// prefixo e não deve ir para log sem necessidade).
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct AccountId(String);
 

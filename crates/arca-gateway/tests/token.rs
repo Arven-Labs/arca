@@ -195,6 +195,9 @@ fn header_is_checked_strictly() {
     let mut no_alg = default_header();
     let _ = no_alg.as_object_mut().unwrap().remove("alg");
     cases.push(("sem alg", no_alg, Recusa::BadHeader));
+    let mut null_alg = default_header();
+    null_alg["alg"] = Value::Null;
+    cases.push(("alg null", null_alg, Recusa::BadHeader));
     let mut hs256 = default_header();
     hs256["alg"] = json!("HS256");
     cases.push(("alg HS256", hs256, Recusa::BadHeader));
@@ -228,11 +231,20 @@ fn header_is_checked_strictly() {
         header[key] = value;
         cases.push((name, header, Recusa::BadHeader));
     }
-    for name in [
-        "crit", "b64", "jwk", "jku", "x5u", "x5c", "x5t", "x5t#S256", "enc", "zip",
+    for (name, key) in [
+        ("crit null", "crit"),
+        ("b64 null", "b64"),
+        ("jwk null", "jwk"),
+        ("jku null", "jku"),
+        ("x5u null", "x5u"),
+        ("x5c null", "x5c"),
+        ("x5t null", "x5t"),
+        ("x5t#S256 null", "x5t#S256"),
+        ("enc null", "enc"),
+        ("zip null", "zip"),
     ] {
         let mut header = default_header();
-        header[name] = Value::Null;
+        header[key] = Value::Null;
         cases.push((name, header, Recusa::BadHeader));
     }
 
@@ -245,6 +257,21 @@ fn header_is_checked_strictly() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn duplicate_header_key_keeps_the_last_value() {
+    // O JSON é decodificado para `Value` (o último vence) e a assinatura cobre os bytes
+    // crus; não há dois parsers. Fixa o comportamento documentado (RFC 7515 §4).
+    let header = format!(r#"{{"alg":"none","alg":"EdDSA","typ":"{TOKEN_TYP}","kid":"k1"}}"#);
+    let token = token_from_raw(&header, &claims(NOW).to_string(), PRIV1);
+    assert!(verifier().verify(&token, NOW).is_ok());
+
+    // Presença continua recusada mesmo quando a última ocorrência não tem o campo proibido.
+    let header =
+        format!(r#"{{"crit":null,"crit":[],"alg":"EdDSA","typ":"{TOKEN_TYP}","kid":"k1"}}"#);
+    let token = token_from_raw(&header, &claims(NOW).to_string(), PRIV1);
+    assert_eq!(expect_err(&token, NOW), Recusa::BadHeader);
 }
 
 #[test]
