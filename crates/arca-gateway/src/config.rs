@@ -1,12 +1,10 @@
 //! Configuração do `arca-gateway` pelo ambiente (sem arquivo de config nem CLI).
 
-use crate::token::{ConfigError as TokenConfigError, Verifier};
+use crate::token::Verifier;
 use arca_core::s3::S3Config;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
-use zeroize::Zeroizing;
 
 pub const ENV_LISTEN: &str = "ARCA_GATEWAY_LISTEN";
 pub const ENV_LEDGER_PATH: &str = "ARCA_GATEWAY_LEDGER_PATH";
