@@ -6,7 +6,7 @@
 //! `Unavailable(Unsupported)`; `capabilities` delega ao interno.
 
 use crate::account::AccountLabel;
-use crate::ledger::{cost_bytes, ledger_to_store, Check, Ledger, ReconcileReport};
+use crate::ledger::{cost_bytes, ledger_to_store, Check, Ledger, ReconcileReport, Reserve};
 use arca_core::object::ObjectId;
 use arca_core::store::{BlobStore, Capabilities, StoreError};
 use std::io;
@@ -59,9 +59,31 @@ impl<S: BlobStore + Sync> QuotaStore<S> {
 }
 
 impl<S: BlobStore + Sync> BlobStore for QuotaStore<S> {
-    async fn put(&self, _id: &ObjectId, _bytes: &[u8]) -> Result<(), StoreError> {
-        std::future::ready(()).await;
-        Ok(())
+    async fn put(&self, id: &ObjectId, bytes: &[u8]) -> Result<(), StoreError> {
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let cost = cost_bytes(size);
+        match self
+            .ledger
+            .reserve(&self.label, id, cost, self.cota)
+            .map_err(ledger_to_store)?
+        {
+            Reserve::QuotaExceeded => Err(StoreError::QuotaExceeded),
+            Reserve::InFlight => Err(StoreError::Unavailable(io::ErrorKind::WouldBlock)),
+            Reserve::AlreadyConfirmed => self.inner.put(id, bytes).await,
+            Reserve::Reserved(owner) => match self.inner.put(id, bytes).await {
+                Ok(()) => {
+                    if self.ledger.confirm(owner).map_err(ledger_to_store)? {
+                        Ok(())
+                    } else {
+                        Err(StoreError::Unavailable(io::ErrorKind::Other))
+                    }
+                }
+                Err(error) => {
+                    let _ = self.ledger.release(owner);
+                    Err(error)
+                }
+            },
+        }
     }
 
     async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {

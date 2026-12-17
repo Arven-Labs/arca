@@ -19,17 +19,11 @@
 use crate::account::AccountLabel;
 use arca_core::object::{ObjectId, ObjectKind};
 use arca_core::store::{BlobStore, StoreError};
-#[cfg(test)]
-use rusqlite::params;
-use rusqlite::Connection;
-#[cfg(test)]
-use rusqlite::OptionalExtension;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
-#[cfg(test)]
-use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Bloco de arredondamento do custo de um objeto (como o `disk_cost` do Warden).
 pub const BLOCK_BYTES: u64 = 4096;
@@ -39,7 +33,6 @@ pub const MAX_OBJECTS_PER_ACCOUNT: u64 = 900_000;
 /// Tempo de espera do SQLite quando outra conexão segura a trava de escrita.
 pub const BUSY_TIMEOUT_MS: u64 = 5000;
 /// Versão do esquema gravada em `PRAGMA user_version`.
-#[allow(dead_code)]
 const SCHEMA_VERSION: i64 = 1;
 
 const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS objects (
@@ -65,6 +58,14 @@ pub enum LedgerError {
 /// `owner` opaco de uma reserva: 16 bytes aleatórios gerados no `reserve`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Owner([u8; 16]);
+
+impl Owner {
+    fn generate() -> Result<Owner, LedgerError> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|_| LedgerError::Failed)?;
+        Ok(Owner(bytes))
+    }
+}
 
 /// Resultado de `Ledger::reserve`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +108,6 @@ pub struct Ledger {
     max_objects: u64,
 }
 
-#[allow(dead_code)]
 fn kind_name(kind: ObjectKind) -> &'static str {
     match kind {
         ObjectKind::Blob => "blob",
@@ -115,7 +115,6 @@ fn kind_name(kind: ObjectKind) -> &'static str {
     }
 }
 
-#[allow(dead_code)]
 fn kind_from_name(name: &str) -> Option<ObjectKind> {
     match name {
         "blob" => Some(ObjectKind::Blob),
@@ -125,24 +124,81 @@ fn kind_from_name(name: &str) -> Option<ObjectKind> {
 }
 
 /// Custo de um objeto de `len` bytes em blocos de [`BLOCK_BYTES`], mínimo um bloco.
-pub fn cost_bytes(_len: u64) -> u64 {
-    0
+pub fn cost_bytes(len: u64) -> u64 {
+    let blocks = len / BLOCK_BYTES + u64::from(len % BLOCK_BYTES != 0);
+    blocks.max(1).saturating_mul(BLOCK_BYTES)
+}
+
+fn state_of(
+    conn: &Connection,
+    label: &AccountLabel,
+    id: &ObjectId,
+) -> Result<Option<String>, LedgerError> {
+    conn.query_row(
+        "SELECT state FROM objects WHERE account_label = ?1 AND kind = ?2 AND hash = ?3",
+        params![label.as_str(), kind_name(id.kind), id.hash.as_slice()],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|_| LedgerError::Failed)
+}
+
+fn usage(conn: &Connection, label: &AccountLabel) -> Result<(i64, i64), LedgerError> {
+    conn.query_row(
+        "SELECT COALESCE(SUM(cost_bytes), 0), COUNT(*) FROM objects WHERE account_label = ?1",
+        params![label.as_str()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .map_err(|_| LedgerError::Failed)
+}
+
+fn within_limits(sum: i64, count: i64, cost: u64, cota: u64, max_objects: u64) -> bool {
+    if sum < 0 || count < 0 {
+        return false;
+    }
+    let total = i128::from(sum).saturating_add(i128::from(cost));
+    let limit = i128::from(cota.min(i64::MAX as u64));
+    i128::from(count) < i128::from(max_objects) && total <= limit
 }
 
 impl Ledger {
     /// Abre (ou inicializa) o ledger em `path`. Recusa esquema de versão futura. Configura WAL,
     /// `synchronous = FULL` e `busy_timeout` de 5 s.
     pub fn open(path: impl AsRef<Path>) -> Result<Ledger, LedgerError> {
-        let conn = Connection::open(path).map_err(|_| LedgerError::Failed)?;
-        conn.execute_batch(CREATE_TABLE)
+        let mut conn = Connection::open(path).map_err(|_| LedgerError::Failed)?;
+        conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
             .map_err(|_| LedgerError::Failed)?;
+        let journal: String = conn
+            .query_row("PRAGMA journal_mode = WAL", (), |row| row.get(0))
+            .map_err(|_| LedgerError::Failed)?;
+        if !journal.eq_ignore_ascii_case("wal") {
+            return Err(LedgerError::Failed);
+        }
+        conn.execute_batch("PRAGMA synchronous = FULL;")
+            .map_err(|_| LedgerError::Failed)?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", (), |row| row.get(0))
+            .map_err(|_| LedgerError::Failed)?;
+        match version {
+            0 => {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|_| LedgerError::Failed)?;
+                tx.execute_batch(CREATE_TABLE)
+                    .map_err(|_| LedgerError::Failed)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                    .map_err(|_| LedgerError::Failed)?;
+                tx.commit().map_err(|_| LedgerError::Failed)?;
+            }
+            SCHEMA_VERSION => {}
+            _ => return Err(LedgerError::UnsupportedSchema),
+        }
         Ok(Ledger {
             conn: Arc::new(Mutex::new(conn)),
             max_objects: MAX_OBJECTS_PER_ACCOUNT,
         })
     }
 
-    #[allow(dead_code)]
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, LedgerError> {
         self.conn.lock().map_err(|_| LedgerError::Failed)
     }
@@ -150,39 +206,140 @@ impl Ledger {
     /// Reserva o objeto `id` para a conta `label` (transação `BEGIN IMMEDIATE`).
     pub fn reserve(
         &self,
-        _label: &AccountLabel,
-        _id: &ObjectId,
-        _cost: u64,
-        _cota: u64,
+        label: &AccountLabel,
+        id: &ObjectId,
+        cost: u64,
+        cota: u64,
     ) -> Result<Reserve, LedgerError> {
-        let _ = self.max_objects;
-        Ok(Reserve::Reserved(Owner([0u8; 16])))
+        if cost == 0 {
+            return Err(LedgerError::Failed);
+        }
+        let mut guard = self.lock()?;
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| LedgerError::Failed)?;
+        match state_of(&tx, label, id)?.as_deref() {
+            Some("committed") => {
+                tx.commit().map_err(|_| LedgerError::Failed)?;
+                return Ok(Reserve::AlreadyConfirmed);
+            }
+            Some("pending") => {
+                tx.commit().map_err(|_| LedgerError::Failed)?;
+                return Ok(Reserve::InFlight);
+            }
+            Some(_) => return Err(LedgerError::Failed),
+            None => {}
+        }
+        let (sum, count) = usage(&tx, label)?;
+        if !within_limits(sum, count, cost, cota, self.max_objects) {
+            tx.commit().map_err(|_| LedgerError::Failed)?;
+            return Ok(Reserve::QuotaExceeded);
+        }
+        let cost_i64 = i64::try_from(cost).map_err(|_| LedgerError::Failed)?;
+        let owner = Owner::generate()?;
+        let created_at = unix_seconds()?;
+        tx.execute(
+            "INSERT INTO objects (account_label, kind, hash, cost_bytes, state, owner, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6)",
+            params![
+                label.as_str(),
+                kind_name(id.kind),
+                id.hash.as_slice(),
+                cost_i64,
+                owner.0.as_slice(),
+                created_at
+            ],
+        )
+        .map_err(|_| LedgerError::Failed)?;
+        tx.commit().map_err(|_| LedgerError::Failed)?;
+        Ok(Reserve::Reserved(owner))
     }
 
     /// Pré-checagem sem inserir: diz o que `reserve` faria agora, sem consumir cota nem linha.
     pub fn check(
         &self,
-        _label: &AccountLabel,
-        _id: &ObjectId,
-        _cost: u64,
-        _cota: u64,
+        label: &AccountLabel,
+        id: &ObjectId,
+        cost: u64,
+        cota: u64,
     ) -> Result<Check, LedgerError> {
-        let _ = self.max_objects;
-        Ok(Check::Admit)
+        if cost == 0 {
+            return Err(LedgerError::Failed);
+        }
+        let mut guard = self.lock()?;
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|_| LedgerError::Failed)?;
+        let outcome = match state_of(&tx, label, id)?.as_deref() {
+            Some("committed") => Check::AlreadyConfirmed,
+            Some("pending") => Check::InFlight,
+            Some(_) => return Err(LedgerError::Failed),
+            None => {
+                let (sum, count) = usage(&tx, label)?;
+                if within_limits(sum, count, cost, cota, self.max_objects) {
+                    Check::Admit
+                } else {
+                    Check::QuotaExceeded
+                }
+            }
+        };
+        tx.commit().map_err(|_| LedgerError::Failed)?;
+        Ok(outcome)
     }
 
     /// Promove a linha `pending` do próprio `owner` para `committed`; nunca insere nem toca
     /// linha de outro `owner`. Devolve `true` se promoveu uma linha.
     pub fn confirm(&self, owner: Owner) -> Result<bool, LedgerError> {
-        let _ = (&self.conn, owner.0);
-        Ok(false)
+        let guard = self.lock()?;
+        let changed = guard
+            .execute(
+                "UPDATE objects SET state = 'committed' WHERE owner = ?1 AND state = 'pending'",
+                params![owner.0.as_slice()],
+            )
+            .map_err(|_| LedgerError::Failed)?;
+        Ok(changed == 1)
     }
 
     /// Apaga a linha `pending` do próprio `owner`; nunca apaga `committed` nem linha de outro
     /// `owner`. Devolve `true` se apagou uma linha.
     pub fn release(&self, owner: Owner) -> Result<bool, LedgerError> {
-        let _ = (&self.conn, owner.0);
-        Ok(false)
+        let guard = self.lock()?;
+        let changed = guard
+            .execute(
+                "DELETE FROM objects WHERE owner = ?1 AND state = 'pending'",
+                params![owner.0.as_slice()],
+            )
+            .map_err(|_| LedgerError::Failed)?;
+        Ok(changed == 1)
+    }
+
+    fn pending_rows(&self, label: &AccountLabel) -> Result<Vec<(ObjectId, Owner)>, LedgerError> {
+        let guard = self.lock()?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT kind, hash, owner FROM objects
+                 WHERE account_label = ?1 AND state = 'pending'
+                 ORDER BY kind, hash",
+            )
+            .map_err(|_| LedgerError::Failed)?;
+        let rows = stmt
+            .query_map(params![label.as_str()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .map_err(|_| LedgerError::Failed)?;
+        let mut pending = Vec::new();
+        for row in rows {
+            let (kind_text, hash_vec, owner_vec) = row.map_err(|_| LedgerError::Failed)?;
+            let kind = kind_from_name(&kind_text).ok_or(LedgerError::Failed)?;
+            let hash: [u8; 32] = hash_vec.try_into().map_err(|_| LedgerError::Failed)?;
+            let owner: [u8; 16] = owner_vec.try_into().map_err(|_| LedgerError::Failed)?;
+            pending.push((ObjectId { kind, hash }, Owner(owner)));
+        }
+        Ok(pending)
     }
 
     /// Reconciliação da subida para a conta `label`: cada linha `pending` vira `committed` se
@@ -190,16 +347,34 @@ impl Ledger {
     /// propagado sem tocar na linha pendente; `committed` não é consultado nem tocado.
     pub async fn reconcile<S: BlobStore>(
         &self,
-        _label: &AccountLabel,
-        _store: &S,
+        label: &AccountLabel,
+        store: &S,
     ) -> Result<ReconcileReport, StoreError> {
-        let _ = (&self.conn, self.max_objects);
-        std::future::ready(()).await;
-        Ok(ReconcileReport::default())
+        let pending = self.pending_rows(label).map_err(ledger_to_store)?;
+        let mut report = ReconcileReport::default();
+        for (id, owner) in pending {
+            match store.has(&id).await {
+                Ok(true) => {
+                    if self.confirm(owner).map_err(ledger_to_store)? {
+                        report.confirmed += 1;
+                    } else {
+                        return Err(StoreError::Unavailable(io::ErrorKind::Other));
+                    }
+                }
+                Ok(false) => {
+                    if self.release(owner).map_err(ledger_to_store)? {
+                        report.released += 1;
+                    } else {
+                        return Err(StoreError::Unavailable(io::ErrorKind::Other));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(report)
     }
 }
 
-#[allow(dead_code)]
 fn unix_seconds() -> Result<i64, LedgerError> {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
