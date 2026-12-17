@@ -2,6 +2,16 @@
 
 Mais recente no topo.
 
+### 2026-12-16 — Sessão 196 (individual, só registro: P-50, I2 decidido — manter `Overwrite` e documentar que "sem apagar" não impede sobrescrita; arca#532)
+
+- **Decisão do dono:** I2 pela **opção A** — manter `PutMode::Overwrite` no `S3Store` e registrar no ADR 0019 item 7 que "sem apagar" não impede sobrescrita; descartadas B (`PutMode::Create`/`If-None-Match: *`) e C (flag de capacidade por provedor).
+- **Leitura (nada executado):** tarball do `object_store` 0.14.2 conferido contra o `checksum` do `Cargo.lock`: `ObjectStoreExt::put` usa `PutOptions::default()` → `PutMode::Overwrite` (`src/lib.rs:1533-1535`, `:1905-1915`) e o S3 manda PUT sem precondição (`src/aws/mod.rs:253-254`); `PutMode::Create` manda `If-None-Match: *` (`src/aws/mod.rs:260-272`). **Garage 2.5.0 ignora `If-None-Match`** já medido com `curl` no P-15/ADR 0008; **B2 não documenta** escrita condicional (página `Put Object` sem `If-None-Match`/`If-Match`; não medido no B2 real, sem credenciais). Quem tem a credencial sobrescreve via S3 direto; trocar o `put` para `Create` quebraria idempotência e a cura por regravação (P-35 (10) S-2).
+- **Feito:** ADR 0019 (item 7 e linha de pendências) e P-50 atualizados; nenhum código de produto. PR #532.
+- **Não verificado:** suporte a escrita condicional no B2 real; o `security-auditor` não releu o ADR depois desta edição (pré-requisito antes de código, P-50); o P-08 do arven segue aberto.
+- **Aberto, seu:** I3 e S1 a S6 do P-50; o P-08 no arven (outro repo); antes de código do P-50, `security-auditor` relê o ADR e o arven fixa o token.
+- **Próximo (fonte lida: PENDING P-50 e ADR 0019, itens 4, 6 e 7):** nada de código do P-50 sem a decisão do arven (P-08) e a releitura do auditor; I3 e S1 a S6 seguem a decidir.
+- **Produto da vez (anchor):** nada (o arca não é o produto da vez).
+
 ### 2026-12-16 — Sessão 195 (individual, só registro: P-50, C1 e I1 decididos; arca#531)
 
 - **Decisões do dono:** C1 pela **opção A** (provedor de token no `HubStore`: em `401` renova e repete aquela requisição uma vez com os mesmos bytes/id, sem recriar o `HubStore` nem repetir o ciclo); I1 pela **opção A** (reserva de cota antes do `PUT`: linha pendente no SQLite; `503` sem reserva; `PUT` falhou desfaz; ok confirma; substitui o *hold* só com dinheiro; a reconciliação da pendente fica para o código). **C1 conferido no código em `origin/main` `58c0b5b`:** `seal` sorteia nonce novo (`crypto.rs:146`), `put` com `?` aborta o snapshot (`engine.rs:1394`) e o token fica fixo no `HubStore` (`hub.rs:51`). I1 é de desenho (o `arca-gateway` não existe), lido no item 6 do ADR e no P-50.
