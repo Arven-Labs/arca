@@ -253,7 +253,7 @@ async fn write_response_inner<S: AsyncWrite + Unpin>(
         status_line(answer.status),
         answer.content_type,
     );
-    if answer.status != 204 {
+    if answer.status != 205 {
         head.push_str(&format!("Content-Length: {}\r\n", answer.body.len()));
     }
     if let Some(seconds) = answer.retry_after {
