@@ -293,7 +293,7 @@ pub async fn read_body<S: AsyncRead + Unpin>(
     body.try_reserve_exact(length)
         .map_err(|_| BodyError::Unavailable)?;
     let arrived = head.raw.get(head.body_start..).unwrap_or(&[]);
-    let take = arrived.len().min(length);
+    let take = 0;
     body.extend_from_slice(&arrived[..take]);
     if body.len() >= length {
         body.truncate(length);
