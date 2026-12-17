@@ -50,6 +50,7 @@ dependencies = [
  "arca-core",
  "base64",
  "getrandom 0.4.3",
+ "httparse",
  "jsonwebtoken",
  "rusqlite",
  "serde",
@@ -57,6 +58,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

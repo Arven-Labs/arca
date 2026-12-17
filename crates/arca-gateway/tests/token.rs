@@ -631,3 +631,32 @@ fn recusa_display_does_not_echo_token_or_subject() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+#[test]
+fn verify_claiming_returns_signed_account_only_after_the_signature() {
+    let v = verifier();
+    let ok = valid_token();
+    let (account, result) = v.verify_claiming(&ok, NOW);
+    assert_eq!(account, Some(AccountId::parse(SUB).unwrap()));
+    assert!(result.is_ok());
+
+    // Token vencido: a assinatura e o `sub` valem; o resultado ainda é `Err`.
+    let mut payload = claims(NOW);
+    payload["exp"] = json!(NOW - 1);
+    let expired = token_from(&default_header(), &payload, PRIV1);
+    let (account, result) = v.verify_claiming(&expired, NOW);
+    assert_eq!(account, Some(AccountId::parse(SUB).unwrap()));
+    assert_eq!(result, Err(Recusa::Expired));
+
+    // Assinatura errada, token malformado e `sub` inválido não devolvem conta.
+    let wrong = token_from(&default_header(), &claims(NOW), PRIV2);
+    assert_eq!(v.verify_claiming(&wrong, NOW).0, None);
+    assert_eq!(v.verify_claiming("garbage", NOW).0, None);
+    let mut payload = claims(NOW);
+    payload["sub"] = json!("not-a-uuid");
+    let bad_sub = token_from(&default_header(), &payload, PRIV1);
+    assert_eq!(v.verify_claiming(&bad_sub, NOW).0, None);
+
+    // `verify` mantém o contrato anterior.
+    assert_eq!(v.verify(&ok, NOW), v.verify_claiming(&ok, NOW).1);
+}

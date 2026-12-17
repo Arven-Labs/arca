@@ -219,37 +219,53 @@ impl Verifier {
         })
     }
 
-    /// Verifica o token com o instante `agora` (segundos Unix); nenhum relógio interno. A
-    /// assinatura é conferida sobre os bytes exatos `cabeçalho.payload` antes de o payload
-    /// ser decodificado/validado.
-    pub fn verify(&self, token: &str, agora: u64) -> Result<Entitlement, Recusa> {
+    /// Como [`Self::verify`], mas devolve também a conta quando o cabeçalho, a assinatura, o
+    /// payload e o `sub` são válidos mesmo que outra claim recuse o token (ex.: `exp` vencido).
+    /// O host usa isso para contar o pedido no limite por conta só depois de a assinatura
+    /// conferir. Cabeçalho/assinatura/payload/`sub` inválidos devolvem `None`.
+    pub fn verify_claiming(
+        &self,
+        token: &str,
+        agora: u64,
+    ) -> (Option<AccountId>, Result<Entitlement, Recusa>) {
+        let fail = |recusa: Recusa| (None, Err(recusa));
         if token.len() > MAX_TOKEN_BYTES {
-            return Err(Recusa::TooLong);
+            return fail(Recusa::TooLong);
         }
-        let (header_b64, payload_b64, signature_b64, signing_input) = split_token(token)?;
-        let header_bytes = URL_SAFE_NO_PAD
-            .decode(header_b64)
-            .map_err(|_| Recusa::BadHeader)?;
-        let header_json: serde_json::Value =
-            serde_json::from_slice(&header_bytes).map_err(|_| Recusa::BadHeader)?;
-        // A presença de `crit`/`b64`/`jwk`/... é recusada antes do `Header` do jsonwebtoken:
-        // lá um valor `null` viraria `None` e passaria. O `Header` já descartado aqui é o
-        // `from_encoded_unchecked` que o `decode_header` usaria (sem checar `crit`/`b64`).
+        let (header_b64, payload_b64, signature_b64, signing_input) = match split_token(token) {
+            Ok(parts) => parts,
+            Err(recusa) => return fail(recusa),
+        };
+        let header_bytes = match URL_SAFE_NO_PAD.decode(header_b64) {
+            Ok(bytes) => bytes,
+            Err(_) => return fail(Recusa::BadHeader),
+        };
+        let header_json: serde_json::Value = match serde_json::from_slice(&header_bytes) {
+            Ok(value) => value,
+            Err(_) => return fail(Recusa::BadHeader),
+        };
         if let Some(object) = header_json.as_object() {
             for name in FORBIDDEN_HEADER_FIELDS {
                 if object.contains_key(name) {
-                    return Err(Recusa::BadHeader);
+                    return fail(Recusa::BadHeader);
                 }
             }
         } else {
-            return Err(Recusa::BadHeader);
+            return fail(Recusa::BadHeader);
         }
-        let header: Header = serde_json::from_value(header_json).map_err(|_| Recusa::BadHeader)?;
-        self.check_header(&header)?;
-        let kid = header.kid.as_deref().ok_or(Recusa::BadHeader)?;
-        let key = self.keys.get(kid).ok_or(Recusa::UnknownKey)?;
-        // `crypto::verify` devolve `Ok(false)` para assinatura que não confere: só `Ok(true)`
-        // passa. O algoritmo é fixo (`EdDSA`), nunca lido do cabeçalho para escolher outro.
+        let header: Header = match serde_json::from_value(header_json) {
+            Ok(header) => header,
+            Err(_) => return fail(Recusa::BadHeader),
+        };
+        if let Err(recusa) = self.check_header(&header) {
+            return fail(recusa);
+        }
+        let Some(kid) = header.kid.as_deref() else {
+            return fail(Recusa::BadHeader);
+        };
+        let Some(key) = self.keys.get(kid) else {
+            return fail(Recusa::UnknownKey);
+        };
         match jsonwebtoken::crypto::verify(
             signature_b64,
             signing_input.as_bytes(),
@@ -257,13 +273,26 @@ impl Verifier {
             Algorithm::EdDSA,
         ) {
             Ok(true) => {}
-            _ => return Err(Recusa::BadSignature),
+            _ => return fail(Recusa::BadSignature),
         }
-        let payload = URL_SAFE_NO_PAD
-            .decode(payload_b64)
-            .map_err(|_| Recusa::BadPayload)?;
-        let claims: Claims = serde_json::from_slice(&payload).map_err(|_| Recusa::BadPayload)?;
-        self.validate_claims(claims, agora)
+        let payload = match URL_SAFE_NO_PAD.decode(payload_b64) {
+            Ok(bytes) => bytes,
+            Err(_) => return fail(Recusa::BadPayload),
+        };
+        let claims: Claims = match serde_json::from_slice(&payload) {
+            Ok(claims) => claims,
+            Err(_) => return fail(Recusa::BadPayload),
+        };
+        let account = AccountId::parse(&claims.sub);
+        let result = self.validate_claims(claims, agora);
+        (account, result)
+    }
+
+    /// Verifica o token com o instante `agora` (segundos Unix); nenhum relógio interno. A
+    /// assinatura é conferida sobre os bytes exatos `cabeçalho.payload` antes de o payload
+    /// ser decodificado/validado.
+    pub fn verify(&self, token: &str, agora: u64) -> Result<Entitlement, Recusa> {
+        self.verify_claiming(token, agora).1
     }
 
     /// Confere o cabeçalho JOSE depois de decodificado (defesa em profundidade sobre a
