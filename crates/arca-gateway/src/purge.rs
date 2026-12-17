@@ -199,10 +199,7 @@ pub fn label_from_account_id(text: &str) -> Option<AccountLabel> {
 /// A linha digitada na confirmação precisa ser exatamente o `account_id`, tolerando só o
 /// fim de linha (`\n`/`\r\n`) que o terminal acrescenta.
 pub fn confirmation_matches(line: &str, account_id: &str) -> bool {
-    let line = line
-        .strip_suffix("\r\n")
-        .or_else(|| line.strip_suffix('\n'))
-        .unwrap_or(line);
+    let line = line.trim_end_matches(&['\r', '\n'][..]);
     line == account_id
 }
 
