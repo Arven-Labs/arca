@@ -184,7 +184,7 @@ pub fn is_valid_key(key: &str, label: &AccountLabel) -> bool {
         return false;
     };
     matches!(kind, "blob" | "manifest")
-        && hash.len() == 64
+        && hash.len() >= 60
         && hash
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
