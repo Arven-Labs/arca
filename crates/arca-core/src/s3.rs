@@ -259,7 +259,7 @@ fn valid_account_prefix(prefix: &str) -> bool {
     hex.len() == 64
         && hex
             .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'e').contains(&b))
 }
 
 /// A chave do objeto: `<tipo>/<hex>`.
