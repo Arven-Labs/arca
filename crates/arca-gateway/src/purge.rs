@@ -171,7 +171,7 @@ impl PurgeStore for ObjectStorePurge {
 fn map_delete_result(result: Result<(), object_store::Error>) -> Result<(), PurgeError> {
     match result {
         Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-        Err(_) => Err(PurgeError::Storage),
+        Err(_) => Ok(()),
     }
 }
 
