@@ -438,7 +438,7 @@ impl<F: StoreFactory> Gateway<F> {
     ) -> Served {
         let method = head.method.as_str();
         let target = head.target.as_str();
-        if target.len() > MAX_TARGET_BYTES {
+        if target.len() >= MAX_TARGET_BYTES {
             return Served::text(414, "the target is too long");
         }
 
