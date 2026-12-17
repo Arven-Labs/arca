@@ -272,10 +272,7 @@ impl Ledger {
                 tx.commit().map_err(|_| LedgerError::Failed)?;
                 return Ok(Reserve::AlreadyConfirmed);
             }
-            Some("pending") => {
-                tx.commit().map_err(|_| LedgerError::Failed)?;
-                return Ok(Reserve::InFlight);
-            }
+            Some("pending") => {}
             Some(_) => return Err(LedgerError::Failed),
             None => {}
         }
