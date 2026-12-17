@@ -246,7 +246,7 @@ impl Ledger {
                 *phase = Phase::Serving;
                 Ok(())
             }
-            Phase::Startup { reconciling: true } => Err(LedgerError::Failed),
+            Phase::Startup { reconciling: true } => Ok(()),
             Phase::Serving => Ok(()),
         }
     }
