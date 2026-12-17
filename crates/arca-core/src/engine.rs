@@ -617,6 +617,7 @@ impl<S: BlobStore> Engine<S> {
                 ) => rejected.push(Rejected { id, error }),
                 Err(e @ EngineError::Store(StoreError::Unavailable(_))) => return Err(e),
                 // sem época conhecida (corrompido, ausente, cabeçalho inválido)
+                Err(e @ EngineError::Store(StoreError::QuotaExceeded)) => return Err(e),
                 Err(error) => rejected.push(Rejected { id, error }),
             }
         }
@@ -757,7 +758,9 @@ impl<S: BlobStore> Engine<S> {
             Ok(Read::Opened(manifest)) => loaded.readable.push((id, manifest)),
             // acima do teto de leitura: como corrompido, o grafo fica como estava (ver `scan_manifests`)
             Err(EngineError::Store(StoreError::Unavailable(io::ErrorKind::InvalidData))) => {}
-            Err(e @ EngineError::Store(StoreError::Unavailable(_))) => return Err(e),
+            Err(e @ EngineError::Store(StoreError::Unavailable(_) | StoreError::QuotaExceeded)) => {
+                return Err(e)
+            }
             _ => {}
         }
         Ok(loaded)
@@ -2898,6 +2901,44 @@ mod tests {
     }
 
     // ---------- new / heads ----------
+
+    struct QuotaManifestGet;
+
+    impl BlobStore for QuotaManifestGet {
+        async fn put(&self, _: &ObjectId, _: &[u8]) -> Result<(), StoreError> {
+            Ok(())
+        }
+        async fn get(&self, _: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
+            Err(StoreError::QuotaExceeded)
+        }
+        async fn has(&self, _: &ObjectId) -> Result<bool, StoreError> {
+            Ok(false)
+        }
+        async fn list(&self, kind: ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
+            Ok(if kind == ObjectKind::Manifest {
+                vec![ObjectId::of(ObjectKind::Manifest, b"x")]
+            } else {
+                Vec::new()
+            })
+        }
+        async fn delete(&self, _: &ObjectId) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                consistent_list: false,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn heads_aborts_when_the_store_says_quota_exceeded() {
+        let engine = Engine::new(QuotaManifestGet, keys(1), "pc").unwrap();
+        assert_eq!(
+            engine.heads().await,
+            Err(EngineError::Store(StoreError::QuotaExceeded))
+        );
+    }
 
     #[test]
     fn a_new_engine_starts_the_pull_classification_at_a_random_point() {

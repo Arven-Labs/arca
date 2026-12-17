@@ -116,7 +116,9 @@ impl HubStore {
     /// `401` pedem um token novo a `provider`. Em `401`, o provedor deve forçar renovação e
     /// devolver `Unavailable` para falha de rede/serviço ou `PermissionDenied` para recusa.
     /// Renovações concorrentes são serializadas (single-flight). Token inválido (vazio ou com
-    /// byte fora de ASCII visível) vira `Unavailable(InvalidData)` sem ir à rede.
+    /// byte fora de ASCII visível) vira `Unavailable(InvalidData)` sem ir à rede. O provedor
+    /// não pode chamar de volta o mesmo `HubStore` (o mutex fica preso durante a chamada) e
+    /// deve ter prazo próprio.
     pub fn with_token_provider<F, Fut>(base_url: &str, provider: F) -> Result<HubStore, HubError>
     where
         F: Fn() -> Fut + Send + Sync + 'static,
@@ -227,11 +229,10 @@ impl HubStore {
             (None, Some(token)) => return Ok((token.clone(), state.generation)),
             _ => {}
         }
-        let fresh = provider().await?;
-        if !valid_token(&fresh) {
+        let fresh = Zeroizing::new(provider().await?);
+        if !valid_token(fresh.as_str()) {
             return Err(unavailable(io::ErrorKind::InvalidData));
         }
-        let fresh = Zeroizing::new(fresh);
         state.generation = state.generation.wrapping_add(1);
         state.token = Some(fresh.clone());
         Ok((fresh, state.generation))
@@ -287,7 +288,8 @@ impl HubStore {
         self
     }
 
-    /// Roda `work` com o prazo total de `bytes` bytes. Estourou: `TimedOut`.
+    /// Roda `work` com o prazo de uma tentativa para `bytes` bytes. Estourou: `TimedOut`.
+    /// `send_authed` pode repetir uma vez no `401` e uma vez no `Retry-After` (≤ 60 s de espera).
     async fn within<T>(
         &self,
         bytes: u64,
@@ -392,7 +394,10 @@ fn is_tls_failure(e: &reqwest::Error) -> bool {
 /// `Retry-After` de delta-seconds: inteiro entre 0 e 60 s; o resto (data, inválido, acima do
 /// teto) não faz o cliente esperar.
 fn parse_retry_after(raw: Option<&str>) -> Option<Duration> {
-    let raw = raw?.trim();
+    let raw = raw?;
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let secs: u64 = raw.parse().ok()?;
     if secs > 60 {
         return None;
@@ -802,9 +807,9 @@ mod tests {
     #[tokio::test]
     async fn a_401_with_a_provider_renews_once_and_repeats_the_same_request() {
         let hub = TestHub::start().await;
-        hub.approve("t1");
-        hub.approve("t2");
-        hub.approve("t3");
+        for i in 1..=4 {
+            hub.approve(&format!("t{i}"));
+        }
         let calls = Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
         let store = HubStore::with_token_provider(&hub.url, move || {
@@ -835,13 +840,21 @@ mod tests {
         hub.state.lock().unwrap().tokens.remove("t2");
         assert_eq!(store.get(&blob2.0).await, Ok(Some(blob2.1)));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        hub.state.lock().unwrap().tokens.remove("t3");
+        let mut got = store.list(ObjectKind::Blob).await.unwrap();
+        got.sort_by_key(|id| id.hash);
+        let mut expected = vec![blob.0, blob2.0];
+        expected.sort_by_key(|id| id.hash);
+        assert_eq!(got, expected);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]
     async fn an_invalid_token_from_the_provider_is_refused_before_the_network() {
         let hub = TestHub::start().await;
         let id = obj(ObjectKind::Blob, b"x").0;
-        for bad in ["", "com espaço", "linha\n"] {
+        for bad in ["", "com espaço", "linha\n", "a\tb", "\u{7f}", "ação"] {
             let bad = bad.to_string();
             let given = bad.clone();
             let store = HubStore::with_token_provider(&hub.url, move || {
@@ -856,6 +869,69 @@ mod tests {
             );
         }
         assert!(hub.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_token_on_renewal_is_refused_without_a_third_request() {
+        let hub = TestHub::start().await;
+        hub.approve("t1");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let store = HubStore::with_token_provider(&hub.url, move || {
+            let c = c.clone();
+            async move {
+                let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    Ok("t1".to_string())
+                } else {
+                    Ok(String::new())
+                }
+            }
+        })
+        .unwrap();
+        let blob = obj(ObjectKind::Blob, b"x");
+        assert_eq!(store.put(&blob.0, &blob.1).await, Ok(()));
+        assert_eq!(hub.seen().len(), 1);
+        hub.state.lock().unwrap().tokens.remove("t1");
+        assert_eq!(
+            store.get(&blob.0).await,
+            Err(StoreError::Unavailable(io::ErrorKind::InvalidData))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            hub.seen().len(),
+            2,
+            "o token inválido foi enviado ou houve 3ª tentativa"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_failure_on_401_is_propagated_without_another_request() {
+        let hub = TestHub::start().await;
+        hub.approve("t1");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let store = HubStore::with_token_provider(&hub.url, move || {
+            let c = c.clone();
+            async move {
+                let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    Ok("t1".to_string())
+                } else {
+                    Err(StoreError::Unavailable(io::ErrorKind::TimedOut))
+                }
+            }
+        })
+        .unwrap();
+        let blob = obj(ObjectKind::Blob, b"x");
+        assert_eq!(store.put(&blob.0, &blob.1).await, Ok(()));
+        hub.state.lock().unwrap().tokens.remove("t1");
+        assert_eq!(
+            store.get(&blob.0).await,
+            Err(StoreError::Unavailable(io::ErrorKind::TimedOut))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(hub.seen().len(), 2);
     }
 
     #[tokio::test]
@@ -898,7 +974,8 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         hub.state.lock().unwrap().tokens.remove("t1");
-        let (got, has) = tokio::join!(store.get(&blob.0), store.has(&blob.0));
+        let store2 = store.clone();
+        let (got, has) = tokio::join!(store.get(&blob.0), store2.has(&blob.0));
         assert_eq!(got, Ok(Some(blob.1)));
         assert_eq!(has, Ok(true));
         assert_eq!(calls.load(Ordering::SeqCst), 2, "renovou mais de uma vez");
@@ -1009,10 +1086,10 @@ mod tests {
             state.force_retry_after = Some("0".to_string());
         }
         let id = obj(ObjectKind::Blob, b"x").0;
-        assert!(matches!(
+        assert_eq!(
             store.get(&id).await,
-            Err(StoreError::Unavailable(_))
-        ));
+            Err(StoreError::Unavailable(io::ErrorKind::Other))
+        );
         assert_eq!(hub.seen().len(), 2);
     }
 
@@ -1066,6 +1143,10 @@ mod tests {
         assert_eq!(parse_retry_after(Some("61")), None);
         assert_eq!(parse_retry_after(Some("abc")), None);
         assert_eq!(parse_retry_after(Some("-1")), None);
+        assert_eq!(parse_retry_after(Some("+5")), None);
+        assert_eq!(parse_retry_after(Some(" 5 ")), None);
+        assert_eq!(parse_retry_after(Some("")), None);
+        assert_eq!(parse_retry_after(Some("18446744073709551616")), None);
         assert_eq!(parse_retry_after(None), None);
     }
 
