@@ -86,18 +86,7 @@ impl<S: BlobStore + Sync> BlobStore for QuotaStore<S> {
                     }
                 }
                 Err(error) => {
-                    // O backend pode ter gravado o objeto e ainda devolver erro (resposta
-                    // perdida/timeout/5xx). Só libera se o objeto não existe; `has` com erro
-                    // deixa `pending` contado para a reconciliação da subida decidir.
-                    match self.inner.has(id).await {
-                        Ok(true) => {
-                            let _ = self.ledger.confirm(owner);
-                        }
-                        Ok(false) => {
-                            let _ = self.ledger.release(owner);
-                        }
-                        Err(_) => {}
-                    }
+                    let _ = self.ledger.release(owner);
                     Err(error)
                 }
             },
