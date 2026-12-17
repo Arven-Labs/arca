@@ -253,9 +253,7 @@ fn valid_account_prefix(prefix: &str) -> bool {
     let Some(rest) = prefix.strip_prefix("acct-") else {
         return false;
     };
-    let Some(hex) = rest.strip_suffix('/') else {
-        return false;
-    };
+    let hex = rest.strip_suffix('/').unwrap_or(rest);
     hex.len() == 64
         && hex
             .bytes()
