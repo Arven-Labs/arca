@@ -307,7 +307,7 @@ fn valid_endpoint(endpoint: &str, allow_http: bool) -> bool {
     } else {
         return false;
     };
-    if !plain(rest) || rest.chars().any(|c| c.is_whitespace() || c == '@') {
+    if !plain(rest) || rest.chars().any(char::is_whitespace) {
         return false;
     }
     !(plain_http && !allow_http)
