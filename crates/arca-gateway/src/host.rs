@@ -647,7 +647,7 @@ impl<F: StoreFactory> Gateway<F> {
         if let Some(semaphore) = accounts.get(label).and_then(Weak::upgrade) {
             return semaphore;
         }
-        let semaphore = Arc::new(Semaphore::new(self.limits.max_per_account));
+        let semaphore = Arc::new(Semaphore::new(4));
         accounts.insert(label.clone(), Arc::downgrade(&semaphore));
         semaphore
     }
