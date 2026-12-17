@@ -356,7 +356,7 @@ impl Ledger {
         let guard = self.lock()?;
         let changed = guard
             .execute(
-                "DELETE FROM objects WHERE owner = ?1 AND state = 'pending'",
+                "DELETE FROM objects WHERE owner = ?1",
                 params![owner.0.as_slice()],
             )
             .map_err(|_| LedgerError::Failed)?;
