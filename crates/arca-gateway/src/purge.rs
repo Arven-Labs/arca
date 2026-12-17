@@ -183,7 +183,7 @@ pub fn is_valid_key(key: &str, label: &AccountLabel) -> bool {
     let Some((kind, hash)) = rest.split_once('/') else {
         return false;
     };
-    matches!(kind, "blob" | "manifest")
+    !kind.is_empty()
         && hash.len() == 64
         && hash
             .bytes()
