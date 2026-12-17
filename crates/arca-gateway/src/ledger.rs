@@ -204,7 +204,7 @@ impl Ledger {
     /// Abre um ledger que já existe, sem criar arquivo se `path` estiver ausente (o purge não
     /// pode limpar um ledger vazio novo por caminho errado). Mesmo esquema/PRAGMAs de `open`.
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Ledger, LedgerError> {
-        Self::open_with(path.as_ref(), false)
+        Self::open_with(path.as_ref(), true)
     }
 
     fn open_with(path: &Path, create: bool) -> Result<Ledger, LedgerError> {
