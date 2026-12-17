@@ -7,7 +7,10 @@
 
 use crate::object::{ObjectId, ObjectKind};
 use crate::store::{BlobStore, Capabilities, StoreError};
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -40,15 +43,30 @@ const MAX_LIST_PAGE_BYTES: u64 = 1 << 20;
 /// Páginas que uma listagem pode somar (cada uma com `PAGE_LIMIT` ids no máximo).
 const MAX_LIST_PAGES: usize = 10_000;
 
+type TokenFuture = Pin<Box<dyn Future<Output = Result<String, StoreError>> + Send>>;
+type TokenProviderFn = dyn Fn() -> TokenFuture + Send + Sync;
+
+/// Estado do token compartilhado pelos clones do `HubStore`.
+struct TokenState {
+    /// O token zera ao sair da memória, mas o `reqwest` monta uma cópia (`String` e
+    /// `HeaderValue`) por requisição, sem zerar: o token é revogável, esse resíduo é aceito.
+    token: Option<Zeroizing<String>>,
+    /// Sobe a cada renovação; um `401` que chega com geração antiga reusa o token novo.
+    generation: u64,
+}
+
+struct Auth {
+    state: tokio::sync::Mutex<TokenState>,
+    provider: Option<Arc<TokenProviderFn>>,
+}
+
 /// O hub como um `BlobStore`.
 #[derive(Clone)]
 pub struct HubStore {
     client: reqwest::Client,
     /// URL base sem a barra final (`https://hub.example.com:8443`).
     base: String,
-    /// O token zera ao sair da memória, mas o `reqwest` monta uma cópia (`String` e
-    /// `HeaderValue`) por requisição, sem zerar: o token é revogável, esse resíduo é aceito.
-    token: Zeroizing<String>,
+    auth: Arc<Auth>,
     /// Teto de bytes por objeto; `None` = o padrão do tipo (`MAX_*_OBJECT_BYTES`).
     max_object_bytes: Option<u64>,
     max_list_ids: usize,
@@ -85,39 +103,48 @@ impl std::fmt::Debug for HubStore {
 impl HubStore {
     /// `https` em qualquer host, ou `http` só em loopback (`127.0.0.1`, `::1`, `localhost`).
     pub fn new(base_url: &str, token: &str) -> Result<HubStore, HubError> {
-        HubStore::build(base_url, token, false)
+        HubStore::build(base_url, Some(token), None, false)
     }
 
     /// Como `new`, mas aceita `http` em qualquer host (uma LAN sem TLS). O token anda em claro:
     /// o nome é de propósito.
     pub fn allow_insecure_http(base_url: &str, token: &str) -> Result<HubStore, HubError> {
-        HubStore::build(base_url, token, true)
+        HubStore::build(base_url, Some(token), None, true)
     }
 
     /// Cria o store com um provedor de token (ADR 0019 §4.2): a primeira requisição e cada
     /// `401` pedem um token novo a `provider`. Em `401`, o provedor deve forçar renovação e
     /// devolver `Unavailable` para falha de rede/serviço ou `PermissionDenied` para recusa.
-    pub fn with_token_provider<F, Fut>(base_url: &str, _provider: F) -> Result<HubStore, HubError>
+    /// Renovações concorrentes são serializadas (single-flight). Token inválido (vazio ou com
+    /// byte fora de ASCII visível) vira `Unavailable(InvalidData)` sem ir à rede.
+    pub fn with_token_provider<F, Fut>(base_url: &str, provider: F) -> Result<HubStore, HubError>
     where
         F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<String, StoreError>> + Send + 'static,
+        Fut: Future<Output = Result<String, StoreError>> + Send + 'static,
     {
-        HubStore::build(base_url, "skel", false)
+        let boxed: Arc<TokenProviderFn> = Arc::new(move || -> TokenFuture { Box::pin(provider()) });
+        HubStore::build(base_url, None, Some(boxed), false)
     }
 
     /// Como `with_token_provider`, mas aceita `http` em qualquer host (uma LAN sem TLS).
     pub fn allow_insecure_http_with_token_provider<F, Fut>(
         base_url: &str,
-        _provider: F,
+        provider: F,
     ) -> Result<HubStore, HubError>
     where
         F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<String, StoreError>> + Send + 'static,
+        Fut: Future<Output = Result<String, StoreError>> + Send + 'static,
     {
-        HubStore::build(base_url, "skel", true)
+        let boxed: Arc<TokenProviderFn> = Arc::new(move || -> TokenFuture { Box::pin(provider()) });
+        HubStore::build(base_url, None, Some(boxed), true)
     }
 
-    fn build(base_url: &str, token: &str, insecure_ok: bool) -> Result<HubStore, HubError> {
+    fn build(
+        base_url: &str,
+        token: Option<&str>,
+        provider: Option<Arc<TokenProviderFn>>,
+        insecure_ok: bool,
+    ) -> Result<HubStore, HubError> {
         let url = reqwest::Url::parse(base_url).map_err(|_| HubError::InvalidUrl)?;
         let plain = match url.scheme() {
             "https" => false,
@@ -138,8 +165,10 @@ impl HubStore {
             return Err(HubError::InsecureUrl);
         }
         // o token vira valor de cabeçalho: ASCII visível, sem espaço nem quebra de linha
-        if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-            return Err(HubError::InvalidToken);
+        if let Some(token) = token {
+            if !valid_token(token) {
+                return Err(HubError::InvalidToken);
+            }
         }
         let client = reqwest::Client::builder()
             // o token iria para o host do redirecionamento
@@ -153,14 +182,99 @@ impl HubStore {
             .user_agent(concat!("arca-core/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|_| HubError::Client)?;
+        let auth = Arc::new(Auth {
+            state: tokio::sync::Mutex::new(TokenState {
+                token: token.map(|t| Zeroizing::new(t.to_string())),
+                generation: 0,
+            }),
+            provider,
+        });
         Ok(HubStore {
             client,
             base: url.as_str().trim_end_matches('/').to_string(),
-            token: Zeroizing::new(token.to_string()),
+            auth,
             max_object_bytes: None,
             max_list_ids: MAX_LIST_IDS,
             timing: DEFAULT_TIMING,
         })
+    }
+
+    /// Token atual e geração; no modo provedor sem token ainda, busca o primeiro (single-flight).
+    async fn current_token(&self) -> Result<(Zeroizing<String>, u64), StoreError> {
+        let state = self.auth.state.lock().await;
+        if let Some(token) = &state.token {
+            return Ok((token.clone(), state.generation));
+        }
+        drop(state);
+        self.refresh_token(None).await
+    }
+
+    /// Renova pelo provedor. `seen == None`: primeira busca; `Some(gen)`: o token daquela
+    /// geração deu `401`. Se outra tarefa já trocou a geração, reusa o token novo sem chamar o
+    /// provedor (single-flight). O mutex fica preso durante a chamada do provedor de propósito.
+    async fn refresh_token(
+        &self,
+        seen: Option<u64>,
+    ) -> Result<(Zeroizing<String>, u64), StoreError> {
+        let Some(provider) = &self.auth.provider else {
+            return Err(unavailable(io::ErrorKind::PermissionDenied));
+        };
+        let mut state = self.auth.state.lock().await;
+        match (seen, &state.token) {
+            (Some(seen), Some(token)) if state.generation != seen => {
+                return Ok((token.clone(), state.generation));
+            }
+            (None, Some(token)) => return Ok((token.clone(), state.generation)),
+            _ => {}
+        }
+        let fresh = provider().await?;
+        if !valid_token(&fresh) {
+            return Err(unavailable(io::ErrorKind::InvalidData));
+        }
+        let fresh = Zeroizing::new(fresh);
+        state.generation = state.generation.wrapping_add(1);
+        state.token = Some(fresh.clone());
+        Ok((fresh, state.generation))
+    }
+
+    /// Envia a requisição com o token atual. Em `401` renova e repete uma vez com os mesmos
+    /// bytes/url; em `507`/`503` com `Retry-After` válido (≤ 60 s) espera e repete uma vez. Cada
+    /// classe tem no máximo um retry (até 3 tentativas no total).
+    async fn send_authed<F>(
+        &self,
+        upload_bytes: u64,
+        mut make: F,
+    ) -> Result<reqwest::Response, StoreError>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+    {
+        let (mut token, mut generation) = self.current_token().await?;
+        let mut auth_retried = false;
+        let mut retry_after_retried = false;
+        loop {
+            let request = make().bearer_auth(token.as_str());
+            let response = self.send(request, upload_bytes).await?;
+            let status = response.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED && !auth_retried {
+                auth_retried = true;
+                let (fresh, gen) = self.refresh_token(Some(generation)).await?;
+                token = fresh;
+                generation = gen;
+                continue;
+            }
+            if !retry_after_retried
+                && (status == reqwest::StatusCode::INSUFFICIENT_STORAGE
+                    || status == reqwest::StatusCode::SERVICE_UNAVAILABLE)
+            {
+                if let Some(delay) = retry_after_delay(&response) {
+                    retry_after_retried = true;
+                    drop(response);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            }
+            return Ok(response);
+        }
     }
 
     /// Só os testes encurtam os prazos.
@@ -219,10 +333,12 @@ impl HubStore {
     }
 
     fn request(&self, method: reqwest::Method, url: String) -> reqwest::RequestBuilder {
-        self.client
-            .request(method, url)
-            .bearer_auth(self.token.as_str())
+        self.client.request(method, url)
     }
+}
+
+fn valid_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
 fn is_loopback(url: &reqwest::Url) -> bool {
@@ -275,9 +391,22 @@ fn is_tls_failure(e: &reqwest::Error) -> bool {
 
 /// `Retry-After` de delta-seconds: inteiro entre 0 e 60 s; o resto (data, inválido, acima do
 /// teto) não faz o cliente esperar.
-#[allow(dead_code)]
-fn parse_retry_after(_raw: Option<&str>) -> Option<Duration> {
-    None
+fn parse_retry_after(raw: Option<&str>) -> Option<Duration> {
+    let raw = raw?.trim();
+    let secs: u64 = raw.parse().ok()?;
+    if secs > 60 {
+        return None;
+    }
+    Some(Duration::from_secs(secs))
+}
+
+fn retry_after_delay(response: &reqwest::Response) -> Option<Duration> {
+    let raw = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok();
+    parse_retry_after(raw)
 }
 
 /// Estado HTTP -> erro. `Ok(true)` = 2xx, `Ok(false)` = 404.
@@ -286,13 +415,16 @@ fn check_status(status: reqwest::StatusCode) -> Result<bool, StoreError> {
     match status {
         s if s.is_success() => Ok(true),
         StatusCode::NOT_FOUND => Ok(false),
-        // sem token, token errado, dispositivo pendente ou revogado
+        // sem token, token errado, dispositivo pendente ou revogado (o `401` renovável já foi
+        // tratado em `send_authed`; aqui chega o segundo `401` ou o `403` de escopo)
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             Err(unavailable(io::ErrorKind::PermissionDenied))
         }
         // o hub recusou o objeto (hash ou envelope)
         StatusCode::BAD_REQUEST => Err(unavailable(io::ErrorKind::InvalidData)),
         StatusCode::PAYLOAD_TOO_LARGE => Err(unavailable(io::ErrorKind::InvalidInput)),
+        // reserva recusada por cota no gateway (ADR 0019 item 6 e I-A)
+        StatusCode::INSUFFICIENT_STORAGE => Err(StoreError::QuotaExceeded),
         // 3xx (nunca seguido), 5xx e o resto
         _ => Err(unavailable(io::ErrorKind::Other)),
     }
@@ -327,17 +459,22 @@ impl BlobStore for HubStore {
         if bytes.len() as u64 > self.cap(id.kind) {
             return Err(unavailable(io::ErrorKind::InvalidInput));
         }
-        let request = self
-            .request(reqwest::Method::PUT, self.object_url(id))
-            .body(bytes.to_vec());
-        let response = self.send(request, bytes.len() as u64).await?;
+        let url = self.object_url(id);
+        let response = self
+            .send_authed(bytes.len() as u64, || {
+                self.request(reqwest::Method::PUT, url.clone())
+                    .body(bytes.to_vec())
+            })
+            .await?;
         check_status(response.status())?;
         Ok(())
     }
 
     async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
-        let request = self.request(reqwest::Method::GET, self.object_url(id));
-        let response = self.send(request, 0).await?;
+        let url = self.object_url(id);
+        let response = self
+            .send_authed(0, || self.request(reqwest::Method::GET, url.clone()))
+            .await?;
         if !check_status(response.status())? {
             return Ok(None);
         }
@@ -350,8 +487,10 @@ impl BlobStore for HubStore {
     }
 
     async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
-        let request = self.request(reqwest::Method::HEAD, self.object_url(id));
-        let response = self.send(request, 0).await?;
+        let url = self.object_url(id);
+        let response = self
+            .send_authed(0, || self.request(reqwest::Method::HEAD, url.clone()))
+            .await?;
         check_status(response.status())
     }
 
@@ -369,7 +508,7 @@ impl BlobStore for HubStore {
                 url.push_str(&format!("&after={after}"));
             }
             let response = self
-                .send(self.request(reqwest::Method::GET, url), 0)
+                .send_authed(0, || self.request(reqwest::Method::GET, url.clone()))
                 .await?;
             check_status(response.status())?;
             let body = self
