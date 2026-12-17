@@ -1159,6 +1159,7 @@ mod tests {
             ));
         }
         setup.ledger = Ledger::open(setup._dir.path().join("ledger.sqlite")).unwrap();
+        setup.backend.put_object(&la, &id, b"x");
         setup.backend.fail_has(&la);
         let gateway = setup.gateway(test_limits(), vec![]);
         assert!(gateway.reconcile_startup().await.is_err());
