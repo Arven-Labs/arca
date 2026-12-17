@@ -264,7 +264,7 @@ where
             return Err(PurgeError::Incomplete);
         }
     }
-    let ledger_rows = cleanup()?;
+    let ledger_rows = if deleted == 0 { 0 } else { cleanup()? };
     Ok(PurgeReport {
         scanned,
         deleted,
