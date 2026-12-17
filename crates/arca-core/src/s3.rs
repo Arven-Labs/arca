@@ -18,6 +18,7 @@ use crate::store::{BlobStore, Capabilities, StoreError};
 use futures_util::StreamExt;
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path;
+use object_store::prefix::PrefixStore;
 use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutPayload, RetryConfig};
 use std::io;
 use std::sync::Arc;
@@ -56,6 +57,9 @@ pub enum S3Error {
     InvalidConfig,
     #[error("plain http endpoint requires allow_http")]
     InsecureEndpoint,
+    /// O prefixo de conta não é `acct-<64 hex minúsculos>/` (ADR 0019 item 3, P-50 S1).
+    #[error("invalid account prefix")]
+    InvalidPrefix,
 }
 
 /// O bucket como um `BlobStore`.
@@ -141,6 +145,19 @@ impl S3Store {
             Arc::new(store),
             config.consistent_list,
         ))
+    }
+
+    /// Restringe o store a um prefixo de conta `acct-<64 hex minúsculos>/` (ADR 0019 item 3,
+    /// P-50 S1). Outro prefixo é `S3Error::InvalidPrefix`. Aplique sobre um store ainda sem
+    /// prefixo: chamar de novo empilha o prefixo novo por dentro do anterior.
+    pub fn with_prefix(self, prefix: &str) -> Result<S3Store, S3Error> {
+        if !valid_account_prefix(prefix) {
+            return Err(S3Error::InvalidPrefix);
+        }
+        Ok(S3Store {
+            store: Arc::new(PrefixStore::new(self.store, Path::from(prefix))),
+            ..self
+        })
     }
 
     /// Sobre qualquer `ObjectStore` (os testes usam `InMemory`).
@@ -229,6 +246,20 @@ pub struct ListCount {
     pub total: usize,
     /// `total` já está no limiar de aviso ou acima dele.
     pub near_cap: bool,
+}
+
+/// Só `acct-<64 hex minúsculos>/` (ADR 0019 item 3, P-50 S1).
+fn valid_account_prefix(prefix: &str) -> bool {
+    let Some(rest) = prefix.strip_prefix("acct-") else {
+        return false;
+    };
+    let Some(hex) = rest.strip_suffix('/') else {
+        return false;
+    };
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// A chave do objeto: `<tipo>/<hex>`.
@@ -605,6 +636,130 @@ mod tests {
         let (on, _) = mem_store(true);
         assert!(!off.capabilities().consistent_list);
         assert!(on.capabilities().consistent_list);
+    }
+
+    // ---- prefixo por conta (ADR 0019 item 3, P-50 S1) ----
+
+    fn acct_prefix(c: char) -> String {
+        format!("acct-{}/", c.to_string().repeat(64))
+    }
+
+    #[tokio::test]
+    async fn with_prefix_accepts_only_acct_64_lowercase_hex_and_slash() {
+        let (s, _) = mem_store(false);
+        assert!(s.with_prefix(&acct_prefix('a')).is_ok());
+        for c in ['0', '9', 'f'] {
+            assert!(S3Store::from_object_store(Arc::new(InMemory::new()), false)
+                .with_prefix(&acct_prefix(c))
+                .is_ok());
+        }
+
+        let bad = [
+            String::new(),
+            "acct-/".to_string(),
+            format!("acct-{}/", "a".repeat(63)),
+            format!("acct-{}/", "a".repeat(65)),
+            format!("acct-{}/", "A".repeat(64)),
+            format!("acct-{}/", "g".repeat(64)),
+            format!("acct-{}", "a".repeat(64)),
+            format!("acct-{}//", "a".repeat(64)),
+            format!("acct-{}/blob/", "a".repeat(64)),
+            format!("/acct-{}/", "a".repeat(64)),
+            format!("../acct-{}/", "a".repeat(64)),
+            format!("blob-{}/", "a".repeat(64)),
+        ];
+        let errados: Vec<&str> = bad
+            .iter()
+            .filter(|p| {
+                let (s, _) = mem_store(false);
+                !matches!(s.with_prefix(p), Err(S3Error::InvalidPrefix))
+            })
+            .map(String::as_str)
+            .collect();
+        assert!(
+            errados.is_empty(),
+            "prefixos deveriam ser recusados: {errados:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_prefix_isolates_two_accounts_in_the_same_bucket() {
+        let mem = Arc::new(InMemory::new());
+        let a = S3Store::from_object_store(mem.clone(), false)
+            .with_prefix(&acct_prefix('a'))
+            .unwrap();
+        let b = S3Store::from_object_store(mem.clone(), false)
+            .with_prefix(&acct_prefix('b'))
+            .unwrap();
+        let (id, bytes) = obj(ObjectKind::Blob, b"so da conta A");
+        a.put(&id, &bytes).await.unwrap();
+
+        assert_eq!(a.get(&id).await, Ok(Some(bytes)));
+        assert_eq!(a.has(&id).await, Ok(true));
+        assert_eq!(sorted_list(&a, ObjectKind::Blob).await, [id.to_string()]);
+        assert_eq!(b.list(ObjectKind::Blob).await.unwrap(), Vec::new());
+        assert_eq!(b.get(&id).await, Ok(None));
+        assert_eq!(b.has(&id).await, Ok(false));
+        assert!(raw_exists(&mem, &format!("{}{id}", acct_prefix('a'))).await);
+        assert!(!raw_exists(&mem, &id.to_string()).await);
+    }
+
+    #[tokio::test]
+    async fn with_prefix_list_ignores_root_and_other_account_keys() {
+        let mem = Arc::new(InMemory::new());
+        let a = S3Store::from_object_store(mem.clone(), false)
+            .with_prefix(&acct_prefix('a'))
+            .unwrap();
+        let b = S3Store::from_object_store(mem.clone(), false)
+            .with_prefix(&acct_prefix('b'))
+            .unwrap();
+        let (own, own_bytes) = obj(ObjectKind::Blob, b"propria");
+        let (root, root_bytes) = obj(ObjectKind::Blob, b"raiz");
+        let (other, other_bytes) = obj(ObjectKind::Blob, b"outra conta");
+        a.put(&own, &own_bytes).await.unwrap();
+        raw_put(&mem, &root.to_string(), &root_bytes).await;
+        raw_put(&mem, &format!("{}{other}", acct_prefix('b')), &other_bytes).await;
+
+        assert_eq!(sorted_list(&a, ObjectKind::Blob).await, [own.to_string()]);
+        let count_a = a.count_near_cap(ObjectKind::Blob).await.unwrap();
+        assert_eq!(count_a.total, 1);
+        assert_eq!(sorted_list(&b, ObjectKind::Blob).await, [other.to_string()]);
+        let count_b = b.count_near_cap(ObjectKind::Blob).await.unwrap();
+        assert_eq!(count_b.total, 1);
+    }
+
+    #[tokio::test]
+    async fn with_prefix_keeps_the_object_size_cap() {
+        let (s, mem) = mem_store(false);
+        let s = s
+            .with_limits(10, 100)
+            .with_prefix(&acct_prefix('a'))
+            .unwrap();
+        let (id, bytes) = obj(ObjectKind::Blob, b"onze bytes!");
+        assert_eq!(bytes.len(), 11);
+        raw_put(&mem, &format!("{}{id}", acct_prefix('a')), &bytes).await;
+        assert_eq!(
+            s.get(&id).await,
+            Err(StoreError::Unavailable(io::ErrorKind::InvalidData))
+        );
+    }
+
+    #[tokio::test]
+    async fn with_prefix_keeps_capabilities_and_limits() {
+        let (s, mem) = mem_store(true);
+        let s = s
+            .with_limits(1024, 1)
+            .with_prefix(&acct_prefix('a'))
+            .unwrap();
+        assert!(s.capabilities().consistent_list);
+        let (id1, b1) = obj(ObjectKind::Blob, b"1");
+        let (id2, b2) = obj(ObjectKind::Blob, b"2");
+        raw_put(&mem, &format!("{}{id1}", acct_prefix('a')), &b1).await;
+        raw_put(&mem, &format!("{}{id2}", acct_prefix('a')), &b2).await;
+        assert_eq!(
+            s.list(ObjectKind::Blob).await,
+            Err(StoreError::Unavailable(io::ErrorKind::InvalidData))
+        );
     }
 
     #[test]
