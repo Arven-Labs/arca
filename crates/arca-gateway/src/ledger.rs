@@ -268,10 +268,7 @@ impl Ledger {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| LedgerError::Failed)?;
         match state_of(&tx, label, id)?.as_deref() {
-            Some("committed") => {
-                tx.commit().map_err(|_| LedgerError::Failed)?;
-                return Ok(Reserve::AlreadyConfirmed);
-            }
+            Some("committed") => {}
             Some("pending") => {
                 tx.commit().map_err(|_| LedgerError::Failed)?;
                 return Ok(Reserve::InFlight);
