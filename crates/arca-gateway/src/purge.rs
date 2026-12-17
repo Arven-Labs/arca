@@ -245,7 +245,8 @@ where
         let mut stream = store.list_keys(label);
         while let Some(item) = stream.next().await {
             let key = item?;
-            if !is_valid_key(&key, label) {
+            let valid = is_valid_key(&key, label);
+            if !valid && key.is_empty() {
                 return Err(PurgeError::InvalidKey);
             }
             store.delete_key(label, &key).await?;
