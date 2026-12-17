@@ -224,7 +224,7 @@ fn header_is_checked_strictly() {
     for (name, header, esperado) in cases {
         let token = token_from(&header, &claims(NOW), PRIV1);
         let got = verifier().verify(&token, NOW);
-        if got != Err(esperado) {
+        if got.as_ref().err() != Some(&esperado) {
             failures.push(format!("{name}: esperado Err({esperado:?}), veio {got:?}"));
         }
     }
@@ -324,7 +324,7 @@ fn malformed_shapes_are_refused() {
     let mut failures = Vec::new();
     for (name, token, esperado) in cases {
         let got = verifier().verify(&token, NOW);
-        if got != Err(esperado) {
+        if got.as_ref().err() != Some(&esperado) {
             failures.push(format!("{name}: esperado Err({esperado:?}), veio {got:?}"));
         }
     }
@@ -337,7 +337,7 @@ fn claims_are_strict() {
 
     let mut check = |name: &str, token: &str, esperado: Recusa| {
         let got = verifier().verify(token, NOW);
-        if got != Err(esperado) {
+        if got.as_ref().err() != Some(&esperado) {
             failures.push(format!("{name}: esperado Err({esperado:?}), veio {got:?}"));
         }
     };
@@ -447,7 +447,7 @@ fn account_id_parser_accepts_only_canonical_uuid_v7() {
 
 #[test]
 fn verifier_config_rejects_bad_settings() {
-    let empty_keys = std::iter::empty::<(String, [u8; 32])>;
+    let empty_keys = std::iter::empty::<(String, [u8; 32])>();
     assert_eq!(
         Verifier::new(AUD, ISS, empty_keys).unwrap_err(),
         ConfigError::EmptyKeys
