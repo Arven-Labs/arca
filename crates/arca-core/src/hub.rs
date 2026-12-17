@@ -7,7 +7,10 @@
 
 use crate::object::{ObjectId, ObjectKind};
 use crate::store::{BlobStore, Capabilities, StoreError};
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -40,15 +43,30 @@ const MAX_LIST_PAGE_BYTES: u64 = 1 << 20;
 /// Páginas que uma listagem pode somar (cada uma com `PAGE_LIMIT` ids no máximo).
 const MAX_LIST_PAGES: usize = 10_000;
 
+type TokenFuture = Pin<Box<dyn Future<Output = Result<String, StoreError>> + Send>>;
+type TokenProviderFn = dyn Fn() -> TokenFuture + Send + Sync;
+
+/// Estado do token compartilhado pelos clones do `HubStore`.
+struct TokenState {
+    /// O token zera ao sair da memória, mas o `reqwest` monta uma cópia (`String` e
+    /// `HeaderValue`) por requisição, sem zerar: o token é revogável, esse resíduo é aceito.
+    token: Option<Zeroizing<String>>,
+    /// Sobe a cada renovação; um `401` que chega com geração antiga reusa o token novo.
+    generation: u64,
+}
+
+struct Auth {
+    state: tokio::sync::Mutex<TokenState>,
+    provider: Option<Arc<TokenProviderFn>>,
+}
+
 /// O hub como um `BlobStore`.
 #[derive(Clone)]
 pub struct HubStore {
     client: reqwest::Client,
     /// URL base sem a barra final (`https://hub.example.com:8443`).
     base: String,
-    /// O token zera ao sair da memória, mas o `reqwest` monta uma cópia (`String` e
-    /// `HeaderValue`) por requisição, sem zerar: o token é revogável, esse resíduo é aceito.
-    token: Zeroizing<String>,
+    auth: Arc<Auth>,
     /// Teto de bytes por objeto; `None` = o padrão do tipo (`MAX_*_OBJECT_BYTES`).
     max_object_bytes: Option<u64>,
     max_list_ids: usize,
@@ -85,16 +103,50 @@ impl std::fmt::Debug for HubStore {
 impl HubStore {
     /// `https` em qualquer host, ou `http` só em loopback (`127.0.0.1`, `::1`, `localhost`).
     pub fn new(base_url: &str, token: &str) -> Result<HubStore, HubError> {
-        HubStore::build(base_url, token, false)
+        HubStore::build(base_url, Some(token), None, false)
     }
 
     /// Como `new`, mas aceita `http` em qualquer host (uma LAN sem TLS). O token anda em claro:
     /// o nome é de propósito.
     pub fn allow_insecure_http(base_url: &str, token: &str) -> Result<HubStore, HubError> {
-        HubStore::build(base_url, token, true)
+        HubStore::build(base_url, Some(token), None, true)
     }
 
-    fn build(base_url: &str, token: &str, insecure_ok: bool) -> Result<HubStore, HubError> {
+    /// Cria o store com um provedor de token (ADR 0019 §4.2): a primeira requisição e cada
+    /// `401` pedem um token novo a `provider`. Em `401`, o provedor deve forçar renovação e
+    /// devolver `Unavailable` para falha de rede/serviço ou `PermissionDenied` para recusa.
+    /// Renovações concorrentes são serializadas (single-flight). Token inválido (vazio ou com
+    /// byte fora de ASCII visível) vira `Unavailable(InvalidData)` sem ir à rede. O provedor
+    /// não pode chamar de volta o mesmo `HubStore` (o mutex fica preso durante a chamada) e
+    /// deve ter prazo próprio.
+    pub fn with_token_provider<F, Fut>(base_url: &str, provider: F) -> Result<HubStore, HubError>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<String, StoreError>> + Send + 'static,
+    {
+        let boxed: Arc<TokenProviderFn> = Arc::new(move || -> TokenFuture { Box::pin(provider()) });
+        HubStore::build(base_url, None, Some(boxed), false)
+    }
+
+    /// Como `with_token_provider`, mas aceita `http` em qualquer host (uma LAN sem TLS).
+    pub fn allow_insecure_http_with_token_provider<F, Fut>(
+        base_url: &str,
+        provider: F,
+    ) -> Result<HubStore, HubError>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<String, StoreError>> + Send + 'static,
+    {
+        let boxed: Arc<TokenProviderFn> = Arc::new(move || -> TokenFuture { Box::pin(provider()) });
+        HubStore::build(base_url, None, Some(boxed), true)
+    }
+
+    fn build(
+        base_url: &str,
+        token: Option<&str>,
+        provider: Option<Arc<TokenProviderFn>>,
+        insecure_ok: bool,
+    ) -> Result<HubStore, HubError> {
         let url = reqwest::Url::parse(base_url).map_err(|_| HubError::InvalidUrl)?;
         let plain = match url.scheme() {
             "https" => false,
@@ -115,8 +167,10 @@ impl HubStore {
             return Err(HubError::InsecureUrl);
         }
         // o token vira valor de cabeçalho: ASCII visível, sem espaço nem quebra de linha
-        if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-            return Err(HubError::InvalidToken);
+        if let Some(token) = token {
+            if !valid_token(token) {
+                return Err(HubError::InvalidToken);
+            }
         }
         let client = reqwest::Client::builder()
             // o token iria para o host do redirecionamento
@@ -130,14 +184,98 @@ impl HubStore {
             .user_agent(concat!("arca-core/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|_| HubError::Client)?;
+        let auth = Arc::new(Auth {
+            state: tokio::sync::Mutex::new(TokenState {
+                token: token.map(|t| Zeroizing::new(t.to_string())),
+                generation: 0,
+            }),
+            provider,
+        });
         Ok(HubStore {
             client,
             base: url.as_str().trim_end_matches('/').to_string(),
-            token: Zeroizing::new(token.to_string()),
+            auth,
             max_object_bytes: None,
             max_list_ids: MAX_LIST_IDS,
             timing: DEFAULT_TIMING,
         })
+    }
+
+    /// Token atual e geração; no modo provedor sem token ainda, busca o primeiro (single-flight).
+    async fn current_token(&self) -> Result<(Zeroizing<String>, u64), StoreError> {
+        let state = self.auth.state.lock().await;
+        if let Some(token) = &state.token {
+            return Ok((token.clone(), state.generation));
+        }
+        drop(state);
+        self.refresh_token(None).await
+    }
+
+    /// Renova pelo provedor. `seen == None`: primeira busca; `Some(gen)`: o token daquela
+    /// geração deu `401`. Se outra tarefa já trocou a geração, reusa o token novo sem chamar o
+    /// provedor (single-flight). O mutex fica preso durante a chamada do provedor de propósito.
+    async fn refresh_token(
+        &self,
+        seen: Option<u64>,
+    ) -> Result<(Zeroizing<String>, u64), StoreError> {
+        let Some(provider) = &self.auth.provider else {
+            return Err(unavailable(io::ErrorKind::PermissionDenied));
+        };
+        let mut state = self.auth.state.lock().await;
+        match (seen, &state.token) {
+            (Some(seen), Some(token)) if state.generation != seen => {
+                return Ok((token.clone(), state.generation));
+            }
+            (None, Some(token)) => return Ok((token.clone(), state.generation)),
+            _ => {}
+        }
+        let fresh = Zeroizing::new(provider().await?);
+        if !valid_token(fresh.as_str()) {
+            return Err(unavailable(io::ErrorKind::InvalidData));
+        }
+        state.generation = state.generation.wrapping_add(1);
+        state.token = Some(fresh.clone());
+        Ok((fresh, state.generation))
+    }
+
+    /// Envia a requisição com o token atual. Em `401` renova e repete uma vez com os mesmos
+    /// bytes/url; em `507`/`503` com `Retry-After` válido (≤ 60 s) espera e repete uma vez. Cada
+    /// classe tem no máximo um retry (até 3 tentativas no total).
+    async fn send_authed<F>(
+        &self,
+        upload_bytes: u64,
+        mut make: F,
+    ) -> Result<reqwest::Response, StoreError>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+    {
+        let (mut token, mut generation) = self.current_token().await?;
+        let mut auth_retried = false;
+        let mut retry_after_retried = false;
+        loop {
+            let request = make().bearer_auth(token.as_str());
+            let response = self.send(request, upload_bytes).await?;
+            let status = response.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED && !auth_retried {
+                auth_retried = true;
+                let (fresh, gen) = self.refresh_token(Some(generation)).await?;
+                token = fresh;
+                generation = gen;
+                continue;
+            }
+            if !retry_after_retried
+                && (status == reqwest::StatusCode::INSUFFICIENT_STORAGE
+                    || status == reqwest::StatusCode::SERVICE_UNAVAILABLE)
+            {
+                if let Some(delay) = retry_after_delay(&response) {
+                    retry_after_retried = true;
+                    drop(response);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            }
+            return Ok(response);
+        }
     }
 
     /// Só os testes encurtam os prazos.
@@ -150,7 +288,8 @@ impl HubStore {
         self
     }
 
-    /// Roda `work` com o prazo total de `bytes` bytes. Estourou: `TimedOut`.
+    /// Roda `work` com o prazo de uma tentativa para `bytes` bytes. Estourou: `TimedOut`.
+    /// `send_authed` pode repetir uma vez no `401` e uma vez no `Retry-After` (≤ 60 s de espera).
     async fn within<T>(
         &self,
         bytes: u64,
@@ -196,10 +335,12 @@ impl HubStore {
     }
 
     fn request(&self, method: reqwest::Method, url: String) -> reqwest::RequestBuilder {
-        self.client
-            .request(method, url)
-            .bearer_auth(self.token.as_str())
+        self.client.request(method, url)
     }
+}
+
+fn valid_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
 fn is_loopback(url: &reqwest::Url) -> bool {
@@ -250,19 +391,45 @@ fn is_tls_failure(e: &reqwest::Error) -> bool {
     false
 }
 
+/// `Retry-After` de delta-seconds: inteiro entre 0 e 60 s; o resto (data, inválido, acima do
+/// teto) não faz o cliente esperar.
+fn parse_retry_after(raw: Option<&str>) -> Option<Duration> {
+    let raw = raw?;
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs: u64 = raw.parse().ok()?;
+    if secs > 60 {
+        return None;
+    }
+    Some(Duration::from_secs(secs))
+}
+
+fn retry_after_delay(response: &reqwest::Response) -> Option<Duration> {
+    let raw = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok();
+    parse_retry_after(raw)
+}
+
 /// Estado HTTP -> erro. `Ok(true)` = 2xx, `Ok(false)` = 404.
 fn check_status(status: reqwest::StatusCode) -> Result<bool, StoreError> {
     use reqwest::StatusCode;
     match status {
         s if s.is_success() => Ok(true),
         StatusCode::NOT_FOUND => Ok(false),
-        // sem token, token errado, dispositivo pendente ou revogado
+        // sem token, token errado, dispositivo pendente ou revogado (o `401` renovável já foi
+        // tratado em `send_authed`; aqui chega o segundo `401` ou o `403` de escopo)
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             Err(unavailable(io::ErrorKind::PermissionDenied))
         }
         // o hub recusou o objeto (hash ou envelope)
         StatusCode::BAD_REQUEST => Err(unavailable(io::ErrorKind::InvalidData)),
         StatusCode::PAYLOAD_TOO_LARGE => Err(unavailable(io::ErrorKind::InvalidInput)),
+        // reserva recusada por cota no gateway (ADR 0019 item 6 e I-A)
+        StatusCode::INSUFFICIENT_STORAGE => Err(StoreError::QuotaExceeded),
         // 3xx (nunca seguido), 5xx e o resto
         _ => Err(unavailable(io::ErrorKind::Other)),
     }
@@ -297,17 +464,22 @@ impl BlobStore for HubStore {
         if bytes.len() as u64 > self.cap(id.kind) {
             return Err(unavailable(io::ErrorKind::InvalidInput));
         }
-        let request = self
-            .request(reqwest::Method::PUT, self.object_url(id))
-            .body(bytes.to_vec());
-        let response = self.send(request, bytes.len() as u64).await?;
+        let url = self.object_url(id);
+        let response = self
+            .send_authed(bytes.len() as u64, || {
+                self.request(reqwest::Method::PUT, url.clone())
+                    .body(bytes.to_vec())
+            })
+            .await?;
         check_status(response.status())?;
         Ok(())
     }
 
     async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
-        let request = self.request(reqwest::Method::GET, self.object_url(id));
-        let response = self.send(request, 0).await?;
+        let url = self.object_url(id);
+        let response = self
+            .send_authed(0, || self.request(reqwest::Method::GET, url.clone()))
+            .await?;
         if !check_status(response.status())? {
             return Ok(None);
         }
@@ -320,8 +492,10 @@ impl BlobStore for HubStore {
     }
 
     async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
-        let request = self.request(reqwest::Method::HEAD, self.object_url(id));
-        let response = self.send(request, 0).await?;
+        let url = self.object_url(id);
+        let response = self
+            .send_authed(0, || self.request(reqwest::Method::HEAD, url.clone()))
+            .await?;
         check_status(response.status())
     }
 
@@ -339,7 +513,7 @@ impl BlobStore for HubStore {
                 url.push_str(&format!("&after={after}"));
             }
             let response = self
-                .send(self.request(reqwest::Method::GET, url), 0)
+                .send_authed(0, || self.request(reqwest::Method::GET, url.clone()))
                 .await?;
             check_status(response.status())?;
             let body = self
@@ -604,6 +778,376 @@ mod tests {
             );
             assert!(!request.path.contains(TOKEN));
         }
+    }
+
+    // ---------- provedor de token (ADR 0019 §4.2) ----------
+
+    #[tokio::test]
+    async fn provider_is_called_for_the_first_request_and_token_goes_in_the_bearer() {
+        let hub = TestHub::start().await;
+        hub.approve("t0");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let store = HubStore::with_token_provider(&hub.url, move || {
+            let c = c.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok("t0".to_string())
+            }
+        })
+        .unwrap();
+        let id = obj(ObjectKind::Blob, b"x").0;
+        assert_eq!(store.has(&id).await, Ok(false));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let seen = hub.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].authorization.as_deref(), Some("Bearer t0"));
+    }
+
+    #[tokio::test]
+    async fn a_401_with_a_provider_renews_once_and_repeats_the_same_request() {
+        let hub = TestHub::start().await;
+        for i in 1..=4 {
+            hub.approve(&format!("t{i}"));
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let store = HubStore::with_token_provider(&hub.url, move || {
+            let c = c.clone();
+            async move {
+                let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(format!("t{n}"))
+            }
+        })
+        .unwrap();
+        let blob = obj(ObjectKind::Blob, b"conteudo");
+        assert_eq!(store.put(&blob.0, &blob.1).await, Ok(()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        hub.state.lock().unwrap().tokens.remove("t1");
+        let blob2 = obj(ObjectKind::Blob, b"outro");
+        store.put(&blob2.0, &blob2.1).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(hub.object_count(), 2);
+        let seen = hub.seen();
+        let last_two = &seen[seen.len() - 2..];
+        assert_eq!(last_two[0].authorization.as_deref(), Some("Bearer t1"));
+        assert_eq!(last_two[1].authorization.as_deref(), Some("Bearer t2"));
+        let path = format!("/arca/v1/objects/{}", blob2.0);
+        assert_eq!(last_two[0].path, path);
+        assert_eq!(last_two[1].path, path);
+
+        hub.state.lock().unwrap().tokens.remove("t2");
+        assert_eq!(store.get(&blob2.0).await, Ok(Some(blob2.1)));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        hub.state.lock().unwrap().tokens.remove("t3");
+        let mut got = store.list(ObjectKind::Blob).await.unwrap();
+        got.sort_by_key(|id| id.hash);
+        let mut expected = vec![blob.0, blob2.0];
+        expected.sort_by_key(|id| id.hash);
+        assert_eq!(got, expected);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_token_from_the_provider_is_refused_before_the_network() {
+        let hub = TestHub::start().await;
+        let id = obj(ObjectKind::Blob, b"x").0;
+        for bad in ["", "com espaço", "linha\n", "a\tb", "\u{7f}", "ação"] {
+            let bad = bad.to_string();
+            let given = bad.clone();
+            let store = HubStore::with_token_provider(&hub.url, move || {
+                let given = given.clone();
+                async move { Ok(given) }
+            })
+            .unwrap();
+            assert_eq!(
+                store.get(&id).await,
+                Err(StoreError::Unavailable(io::ErrorKind::InvalidData)),
+                "{bad:?}"
+            );
+        }
+        assert!(hub.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_token_on_renewal_is_refused_without_a_third_request() {
+        let hub = TestHub::start().await;
+        hub.approve("t1");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let store = HubStore::with_token_provider(&hub.url, move || {
+            let c = c.clone();
+            async move {
+                let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    Ok("t1".to_string())
+                } else {
+                    Ok(String::new())
+                }
+            }
+        })
+        .unwrap();
+        let blob = obj(ObjectKind::Blob, b"x");
+        assert_eq!(store.put(&blob.0, &blob.1).await, Ok(()));
+        assert_eq!(hub.seen().len(), 1);
+        hub.state.lock().unwrap().tokens.remove("t1");
+        assert_eq!(
+            store.get(&blob.0).await,
+            Err(StoreError::Unavailable(io::ErrorKind::InvalidData))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            hub.seen().len(),
+            2,
+            "o token inválido foi enviado ou houve 3ª tentativa"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_failure_on_401_is_propagated_without_another_request() {
+        let hub = TestHub::start().await;
+        hub.approve("t1");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let store = HubStore::with_token_provider(&hub.url, move || {
+            let c = c.clone();
+            async move {
+                let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    Ok("t1".to_string())
+                } else {
+                    Err(StoreError::Unavailable(io::ErrorKind::TimedOut))
+                }
+            }
+        })
+        .unwrap();
+        let blob = obj(ObjectKind::Blob, b"x");
+        assert_eq!(store.put(&blob.0, &blob.1).await, Ok(()));
+        hub.state.lock().unwrap().tokens.remove("t1");
+        assert_eq!(
+            store.get(&blob.0).await,
+            Err(StoreError::Unavailable(io::ErrorKind::TimedOut))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(hub.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn provider_errors_are_propagated() {
+        let hub = TestHub::start().await;
+        let id = obj(ObjectKind::Blob, b"x").0;
+        for erro in [
+            StoreError::Unavailable(io::ErrorKind::TimedOut),
+            StoreError::Unavailable(io::ErrorKind::PermissionDenied),
+        ] {
+            let esperado = erro.clone();
+            let store = HubStore::with_token_provider(&hub.url, move || {
+                let erro = erro.clone();
+                async move { Err::<String, StoreError>(erro) }
+            })
+            .unwrap();
+            assert_eq!(store.get(&id).await, Err(esperado));
+        }
+        assert!(hub.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_401s_renew_only_once() {
+        let hub = TestHub::start().await;
+        hub.approve("t1");
+        hub.approve("t2");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let store = HubStore::with_token_provider(&hub.url, move || {
+            let c = c.clone();
+            async move {
+                let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok(format!("t{n}"))
+            }
+        })
+        .unwrap();
+        let blob = obj(ObjectKind::Blob, b"x");
+        assert_eq!(store.put(&blob.0, &blob.1).await, Ok(()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        hub.state.lock().unwrap().tokens.remove("t1");
+        let store2 = store.clone();
+        let (got, has) = tokio::join!(store.get(&blob.0), store2.has(&blob.0));
+        assert_eq!(got, Ok(Some(blob.1)));
+        assert_eq!(has, Ok(true));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "renovou mais de uma vez");
+    }
+
+    #[tokio::test]
+    async fn a_second_401_is_permission_denied_without_repeating_again() {
+        let hub = TestHub::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let store = HubStore::with_token_provider(&hub.url, move || {
+            let c = c.clone();
+            async move {
+                let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(format!("desconhecido-{n}"))
+            }
+        })
+        .unwrap();
+        let id = obj(ObjectKind::Blob, b"x").0;
+        assert_eq!(
+            store.get(&id).await,
+            Err(StoreError::Unavailable(io::ErrorKind::PermissionDenied))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(hub.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_403_does_not_call_the_provider_and_is_permission_denied() {
+        let hub = TestHub::start().await;
+        hub.set_access("pendente", Access::Pending);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let store = HubStore::with_token_provider(&hub.url, move || {
+            let c = c.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok("pendente".to_string())
+            }
+        })
+        .unwrap();
+        let id = obj(ObjectKind::Blob, b"x").0;
+        assert_eq!(
+            store.get(&id).await,
+            Err(StoreError::Unavailable(io::ErrorKind::PermissionDenied))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hub.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn provider_constructors_validate_the_url_and_insecure_http() {
+        let provider = || async { Ok("t".to_string()) };
+        assert_eq!(
+            HubStore::with_token_provider("not a url", provider).unwrap_err(),
+            HubError::InvalidUrl
+        );
+        assert_eq!(
+            HubStore::with_token_provider("http://hub.example.com", provider).unwrap_err(),
+            HubError::InsecureUrl
+        );
+        assert!(HubStore::allow_insecure_http_with_token_provider(
+            "http://hub.example.com",
+            provider
+        )
+        .is_ok());
+    }
+
+    // ---------- cota e Retry-After ----------
+
+    #[tokio::test]
+    async fn a_507_is_quota_exceeded_and_not_retried_without_retry_after() {
+        let (hub, store) = setup().await;
+        hub.state.lock().unwrap().force_status = Some(507);
+        let blob = obj(ObjectKind::Blob, b"x");
+        assert_eq!(
+            store.put(&blob.0, &blob.1).await,
+            Err(StoreError::QuotaExceeded)
+        );
+        assert_eq!(store.get(&blob.0).await, Err(StoreError::QuotaExceeded));
+        assert_eq!(store.has(&blob.0).await, Err(StoreError::QuotaExceeded));
+        assert_eq!(
+            store.list(ObjectKind::Blob).await,
+            Err(StoreError::QuotaExceeded)
+        );
+        assert_eq!(hub.seen().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_507_with_retry_after_zero_repeats_once() {
+        let (hub, store) = setup().await;
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.force_status = Some(507);
+            state.force_retry_after = Some("0".to_string());
+        }
+        let id = obj(ObjectKind::Blob, b"x").0;
+        assert_eq!(store.get(&id).await, Err(StoreError::QuotaExceeded));
+        assert_eq!(hub.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_503_with_retry_after_zero_repeats_once_as_unavailable() {
+        let (hub, store) = setup().await;
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.force_status = Some(503);
+            state.force_retry_after = Some("0".to_string());
+        }
+        let id = obj(ObjectKind::Blob, b"x").0;
+        assert_eq!(
+            store.get(&id).await,
+            Err(StoreError::Unavailable(io::ErrorKind::Other))
+        );
+        assert_eq!(hub.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn retry_after_one_second_waits_before_repeating() {
+        let (hub, store) = setup().await;
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.force_status = Some(503);
+            state.force_retry_after = Some("1".to_string());
+            state.log.clear();
+        }
+        let id = obj(ObjectKind::Blob, b"x").0;
+        let started = Instant::now();
+        assert!(matches!(
+            store.get(&id).await,
+            Err(StoreError::Unavailable(_))
+        ));
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(hub.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_or_above_cap_retry_after_does_not_repeat() {
+        for value in ["61", "abc", "Wed, 21 Oct 2026 07:28:00 GMT"] {
+            let (hub, store) = setup().await;
+            {
+                let mut state = hub.state.lock().unwrap();
+                state.force_status = Some(507);
+                state.force_retry_after = Some(value.to_string());
+            }
+            let id = obj(ObjectKind::Blob, b"x").0;
+            assert_eq!(
+                store.get(&id).await,
+                Err(StoreError::QuotaExceeded),
+                "{value}"
+            );
+            assert_eq!(hub.seen().len(), 1, "{value}");
+        }
+    }
+
+    #[test]
+    fn parse_retry_after_accepts_only_delta_seconds_up_to_the_cap() {
+        assert_eq!(parse_retry_after(Some("0")), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after(Some("1")), Some(Duration::from_secs(1)));
+        assert_eq!(parse_retry_after(Some("60")), Some(Duration::from_secs(60)));
+        assert_eq!(parse_retry_after(Some("61")), None);
+        assert_eq!(parse_retry_after(Some("abc")), None);
+        assert_eq!(parse_retry_after(Some("-1")), None);
+        assert_eq!(parse_retry_after(Some("+5")), None);
+        assert_eq!(parse_retry_after(Some(" 5 ")), None);
+        assert_eq!(parse_retry_after(Some("")), None);
+        assert_eq!(parse_retry_after(Some("18446744073709551616")), None);
+        assert_eq!(parse_retry_after(None), None);
     }
 
     // ---------- rede ----------

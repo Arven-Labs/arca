@@ -55,7 +55,9 @@ pub async fn discover_epoch<S: BlobStore>(
     for id in ids {
         let bytes = match verified_get(store, &id).await {
             Ok(Some(bytes)) => bytes,
-            Err(e @ StoreError::Unavailable(_)) => return Err(e.into()),
+            Err(e @ (StoreError::Unavailable(_) | StoreError::QuotaExceeded)) => {
+                return Err(e.into())
+            }
             Ok(None) | Err(_) => continue,
         };
         let Ok((header, _)) = Header::decode(&bytes) else {
@@ -336,6 +338,49 @@ mod tests {
             Err(DiscoverError::Store(StoreError::Unavailable(
                 io::ErrorKind::TimedOut
             )))
+        );
+    }
+
+    struct QuotaDown;
+
+    impl BlobStore for QuotaDown {
+        fn put(
+            &self,
+            _: &ObjectId,
+            _: &[u8],
+        ) -> impl Future<Output = Result<(), StoreError>> + Send {
+            ready(Ok(()))
+        }
+        fn get(
+            &self,
+            _: &ObjectId,
+        ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send {
+            ready(Err(StoreError::QuotaExceeded))
+        }
+        fn has(&self, _: &ObjectId) -> impl Future<Output = Result<bool, StoreError>> + Send {
+            ready(Ok(false))
+        }
+        fn list(
+            &self,
+            _: ObjectKind,
+        ) -> impl Future<Output = Result<Vec<ObjectId>, StoreError>> + Send {
+            ready(Ok(vec![ObjectId::of(ObjectKind::Manifest, b"x")]))
+        }
+        fn delete(&self, _: &ObjectId) -> impl Future<Output = Result<(), StoreError>> + Send {
+            ready(Ok(()))
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                consistent_list: false,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_exceeded_on_get_aborts_instead_of_being_skipped() {
+        assert_eq!(
+            discover_epoch(&QuotaDown, &key(1)).await,
+            Err(DiscoverError::Store(StoreError::QuotaExceeded))
         );
     }
 

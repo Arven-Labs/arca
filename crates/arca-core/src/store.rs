@@ -18,6 +18,9 @@ pub enum StoreError {
     /// `put` com bytes que não têm o hash do id informado (bug do chamador).
     #[error("bytes do not match the object id")]
     IdMismatch,
+    /// O backend recusou a reserva por cota (`507` do gateway, ADR 0019 item 6 e I-A).
+    #[error("storage quota exceeded")]
+    QuotaExceeded,
 }
 
 /// O que um backend garante. A v1 não depende de nada aqui (SPEC-TECNICA §4).
@@ -256,6 +259,7 @@ mod tests {
             StoreError::Unavailable(io::ErrorKind::PermissionDenied),
             StoreError::Corrupt,
             StoreError::IdMismatch,
+            StoreError::QuotaExceeded,
         ] {
             let text = format!("{e} {e:?}");
             assert!(!text.contains('/'), "{text}");

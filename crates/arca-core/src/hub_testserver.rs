@@ -57,6 +57,8 @@ pub(crate) struct HubState {
     pub list_mode: ListMode,
     /// Responde isto a tudo (depois de logar).
     pub force_status: Option<u16>,
+    /// Cabeçalho `Retry-After` junto de `force_status`, quando definido.
+    pub force_retry_after: Option<String>,
     /// Responde `307` para `<isto><caminho>`.
     pub redirect_to: Option<String>,
     /// No `GET`, devolve bytes diferentes dos guardados.
@@ -145,7 +147,13 @@ fn gate(state: &Shared, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opti
         );
     }
     if let Some(code) = st.force_status {
-        return Some(StatusCode::from_u16(code).unwrap().into_response());
+        let mut response = StatusCode::from_u16(code).unwrap().into_response();
+        if let Some(value) = &st.force_retry_after {
+            if let Ok(value) = header::HeaderValue::from_str(value) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+        }
+        return Some(response);
     }
     let token = authorization
         .as_deref()

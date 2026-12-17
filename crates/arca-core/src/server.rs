@@ -91,6 +91,7 @@ fn from_store(error: StoreError) -> Reply {
         // `put` só vê `IdMismatch` se o chamador errou (conferimos antes); `Corrupt` é arquivo
         // que não bate com o id. Nos dois casos o hub não serve nem confia.
         StoreError::Corrupt | StoreError::IdMismatch => fail(500, "storage inconsistent"),
+        StoreError::QuotaExceeded => fail(507, "quota exceeded"),
     }
 }
 
@@ -741,6 +742,12 @@ mod tests {
                 consistent_list: true,
             }
         }
+    }
+
+    #[test]
+    fn quota_exceeded_maps_to_507() {
+        let reply = from_store(StoreError::QuotaExceeded);
+        assert_eq!(reply.status, 507);
     }
 
     #[tokio::test]
