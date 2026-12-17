@@ -4,6 +4,13 @@
 //! stores. `put` reserva (`QuotaExceeded` → `507`; `InFlight`/erro técnico → `Unavailable`) →
 //! chama `inner.put` → confirma ou libera. `get`/`has`/`list` passam; `delete` é
 //! `Unavailable(Unsupported)`; `capabilities` delega ao interno.
+//!
+//! Se o `confirm` falhar depois de um `inner.put` que deu `Ok`, ou se um `PUT` que deu `Err`
+//! deixar uma linha `pending` (porque `has` também falhou, ou porque o `confirm`/`release`
+//! seguinte falhou), a linha fica contada e o mesmo id responde `503` até a reconciliação da
+//! próxima subida (conservador: nada é perdido da cota). Num `inner.put` com erro, o store
+//! consulta `inner.has` antes de decidir: `true` confirma (o objeto pode ter sido gravado apesar
+//! do erro de resposta), `false` libera, e erro em `has` mantém `pending`.
 
 use crate::account::AccountLabel;
 use crate::ledger::{cost_bytes, ledger_to_store, Check, Ledger, ReconcileReport, Reserve};
@@ -11,8 +18,8 @@ use arca_core::object::ObjectId;
 use arca_core::store::{BlobStore, Capabilities, StoreError};
 use std::io;
 
-/// `BlobStore` com cota por conta. Clonável quando o store interno é clonável.
-#[derive(Clone)]
+/// `BlobStore` com cota por conta. Não é `Clone` de propósito: é construído por requisição
+/// para não reusar o `label`/a `cota` de um token noutra requisição.
 pub struct QuotaStore<S> {
     ledger: Ledger,
     label: AccountLabel,
@@ -79,7 +86,18 @@ impl<S: BlobStore + Sync> BlobStore for QuotaStore<S> {
                     }
                 }
                 Err(error) => {
-                    let _ = self.ledger.release(owner);
+                    // O backend pode ter gravado o objeto e ainda devolver erro (resposta
+                    // perdida/timeout/5xx). Só libera se o objeto não existe; `has` com erro
+                    // deixa `pending` contado para a reconciliação da subida decidir.
+                    match self.inner.has(id).await {
+                        Ok(true) => {
+                            let _ = self.ledger.confirm(owner);
+                        }
+                        Ok(false) => {
+                            let _ = self.ledger.release(owner);
+                        }
+                        Err(_) => {}
+                    }
                     Err(error)
                 }
             },
@@ -129,6 +147,8 @@ mod tests {
         puts: usize,
         deletes: usize,
         put_error: Option<StoreError>,
+        put_error_after_store: Option<StoreError>,
+        has_error: Option<StoreError>,
     }
 
     #[derive(Clone)]
@@ -160,6 +180,14 @@ mod tests {
             self.state.lock().unwrap().put_error = Some(error);
         }
 
+        fn fail_next_put_after_storing(&self, error: StoreError) {
+            self.state.lock().unwrap().put_error_after_store = Some(error);
+        }
+
+        fn fail_next_has(&self, error: StoreError) {
+            self.state.lock().unwrap().has_error = Some(error);
+        }
+
         fn puts(&self) -> usize {
             self.state.lock().unwrap().puts
         }
@@ -181,6 +209,9 @@ mod tests {
                 return Err(error);
             }
             state.objects.insert(*id, bytes.to_vec());
+            if let Some(error) = state.put_error_after_store.take() {
+                return Err(error);
+            }
             Ok(())
         }
 
@@ -189,7 +220,11 @@ mod tests {
         }
 
         async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
-            Ok(self.state.lock().unwrap().objects.contains_key(id))
+            let mut state = self.state.lock().unwrap();
+            if let Some(error) = state.has_error.take() {
+                return Err(error);
+            }
+            Ok(state.objects.contains_key(id))
         }
 
         async fn list(&self, kind: ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
@@ -340,6 +375,81 @@ mod tests {
             Some("committed")
         );
         assert_eq!(ledger.usage_for_test(&label).unwrap(), (4096, 1));
+    }
+
+    #[tokio::test]
+    async fn put_charges_more_than_one_block_for_a_large_envelope() {
+        let dir = TempDir::new();
+        let ledger = open_ledger(&dir);
+        let label = label_a();
+        let fake = FakeStore::new();
+        let (id, bytes) = obj(ObjectKind::Blob, &vec![7u8; 5000]);
+        assert!(bytes.len() > 4096);
+
+        let small = QuotaStore::new(ledger.clone(), label.clone(), 4096, fake.clone());
+        let reply = server::handle(&small, "PUT", &url(&id), &bytes).await;
+        assert_eq!(reply.status, 507);
+        assert_eq!(fake.puts(), 0);
+        assert_eq!(ledger.usage_for_test(&label).unwrap(), (0, 0));
+
+        let large = QuotaStore::new(ledger.clone(), label.clone(), 8192, fake.clone());
+        let reply = server::handle(&large, "PUT", &url(&id), &bytes).await;
+        assert_eq!(reply.status, 204);
+        assert_eq!(fake.puts(), 1);
+        assert_eq!(ledger.usage_for_test(&label).unwrap(), (8192, 1));
+    }
+
+    #[tokio::test]
+    async fn inner_put_error_after_storing_confirms_the_reservation() {
+        let dir = TempDir::new();
+        let ledger = open_ledger(&dir);
+        let label = label_a();
+        let fake = FakeStore::new();
+        fake.fail_next_put_after_storing(StoreError::Unavailable(io::ErrorKind::Other));
+        let store = QuotaStore::new(ledger.clone(), label.clone(), 4096, fake.clone());
+        let (id1, bytes1) = obj(ObjectKind::Blob, b"um");
+        let (id2, bytes2) = obj(ObjectKind::Blob, b"dois");
+
+        assert_eq!(
+            store.put(&id1, &bytes1).await,
+            Err(StoreError::Unavailable(io::ErrorKind::Other))
+        );
+        assert!(fake.has_object(&id1));
+        assert_eq!(
+            ledger.state_for_test(&label, &id1).unwrap().as_deref(),
+            Some("committed")
+        );
+        assert_eq!(ledger.usage_for_test(&label).unwrap(), (4096, 1));
+        let reply = server::handle(&store, "PUT", &url(&id2), &bytes2).await;
+        assert_eq!(reply.status, 507);
+        assert_eq!(fake.puts(), 1);
+    }
+
+    #[tokio::test]
+    async fn inner_put_error_with_a_failing_has_keeps_the_reservation_pending() {
+        let dir = TempDir::new();
+        let ledger = open_ledger(&dir);
+        let label = label_a();
+        let fake = FakeStore::new();
+        fake.fail_next_put(StoreError::Unavailable(io::ErrorKind::Other));
+        fake.fail_next_has(StoreError::Unavailable(io::ErrorKind::Other));
+        let store = QuotaStore::new(ledger.clone(), label.clone(), 4096, fake.clone());
+        let (id, bytes) = obj(ObjectKind::Blob, b"um");
+
+        assert_eq!(
+            store.put(&id, &bytes).await,
+            Err(StoreError::Unavailable(io::ErrorKind::Other))
+        );
+        assert_eq!(
+            ledger.state_for_test(&label, &id).unwrap().as_deref(),
+            Some("pending")
+        );
+        assert_eq!(ledger.usage_for_test(&label).unwrap(), (4096, 1));
+        assert_eq!(
+            store.put(&id, &bytes).await,
+            Err(StoreError::Unavailable(io::ErrorKind::WouldBlock))
+        );
+        assert_eq!(fake.puts(), 1);
     }
 
     #[tokio::test]

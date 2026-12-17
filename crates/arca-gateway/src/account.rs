@@ -80,6 +80,20 @@ impl AccountLabel {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Reconstrói um rótulo validado (para ler do ledger ou do armazenamento): aceita só
+    /// `acct-<64 hex minúsculos>/`, sem normalização. Fora disso é `None`.
+    pub fn parse(text: &str) -> Option<AccountLabel> {
+        let rest = text.strip_prefix("acct-")?.strip_suffix('/')?;
+        if rest.len() != 64
+            || !rest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        {
+            return None;
+        }
+        Some(AccountLabel(text.to_string()))
+    }
 }
 
 impl fmt::Debug for AccountLabel {
@@ -108,5 +122,33 @@ mod tests {
             AccountLabel::of(&id).as_str(),
             "acct-aa2659ddc1af09ec68cc308a74ac038d6eaa25fe912373985328a102dbc4a6c8/"
         );
+    }
+
+    #[test]
+    fn account_label_parse_accepts_only_the_exact_format() {
+        let valid =
+            AccountLabel::of(&AccountId::parse("0190f3a2-7c1b-7d2e-8a3f-4b5c6d7e8f90").unwrap());
+        assert_eq!(
+            AccountLabel::parse(valid.as_str()).unwrap().as_str(),
+            valid.as_str()
+        );
+        let hex = "a".repeat(64);
+        let ruins = [
+            String::new(),
+            "acct-/".to_string(),
+            format!("acct-{}/", "a".repeat(63)),
+            format!("acct-{}/", "a".repeat(65)),
+            format!("acct-{hex}/ "),
+            format!("acct-{}", "a".repeat(64)),
+            format!("acct-{}/", "a".repeat(63) + "A"),
+            format!("acct-{}/", "a".repeat(63) + "g"),
+            format!("Acct-{hex}/"),
+            "0190f3a2-7c1b-7d2e-8a3f-4b5c6d7e8f90".to_string(),
+        ];
+        let aceitos: Vec<&String> = ruins
+            .iter()
+            .filter(|text| AccountLabel::parse(text).is_some())
+            .collect();
+        assert!(aceitos.is_empty(), "aceitos: {aceitos:#?}");
     }
 }

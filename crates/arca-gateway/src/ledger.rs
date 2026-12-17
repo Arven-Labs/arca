@@ -14,7 +14,13 @@
 //! aceito para uma queda não perder linha confirmada com objeto no S3) e `busy_timeout` de 5 s.
 //! A reconciliação é só na subida: linha `pending` vira `committed` se o objeto existe no store
 //! (consultado por `has`) ou é apagada se não existe; erro do store aborta a subida e mantém as
-//! linhas. `committed` não é tocado.
+//! linhas ainda não processadas. `committed` não é tocado. O `Ledger` recusa reconciliação
+//! depois que a primeira operação de serviço (`reserve`/`check`) começa e serializa chamadas
+//! concorrentes de reconciliação (`pending_labels` lista as contas com `pending` para o host
+//! reconciliar todas antes de aceitar requisições).
+//!
+//! Limites: o arquivo SQLite é local confiável do operador (quem tem escrita no disco pode
+//! editar a cota; o gateway é instância única).
 
 use crate::account::AccountLabel;
 use arca_core::object::{ObjectId, ObjectKind};
@@ -100,12 +106,21 @@ pub struct ReconcileReport {
     pub released: u64,
 }
 
+/// Fase do ledger: antes de servir à primeira operação de requisição (`Startup`), ou servindo
+/// (`Serving`). `reconciling` impede duas reconciliações concorrentes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Startup { reconciling: bool },
+    Serving,
+}
+
 /// Ledger do gateway. Clonável (o `Connection` fica atrás de `Arc<Mutex<_>>`); o `Mutex`
 /// serializa as operações dentro da instância única do gateway.
 #[derive(Clone)]
 pub struct Ledger {
     conn: Arc<Mutex<Connection>>,
     max_objects: u64,
+    phase: Arc<Mutex<Phase>>,
 }
 
 fn kind_name(kind: ObjectKind) -> &'static str {
@@ -196,11 +211,26 @@ impl Ledger {
         Ok(Ledger {
             conn: Arc::new(Mutex::new(conn)),
             max_objects: MAX_OBJECTS_PER_ACCOUNT,
+            phase: Arc::new(Mutex::new(Phase::Startup { reconciling: false })),
         })
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, LedgerError> {
         self.conn.lock().map_err(|_| LedgerError::Failed)
+    }
+
+    /// Marca que o serviço começou (recusa reconciliação depois) e recusa operação de serviço
+    /// durante uma reconciliação em curso. Chamado por `reserve` e `check`.
+    fn begin_serving(&self) -> Result<(), LedgerError> {
+        let mut phase = self.phase.lock().map_err(|_| LedgerError::Failed)?;
+        match *phase {
+            Phase::Startup { reconciling: false } => {
+                *phase = Phase::Serving;
+                Ok(())
+            }
+            Phase::Startup { reconciling: true } => Err(LedgerError::Failed),
+            Phase::Serving => Ok(()),
+        }
     }
 
     /// Reserva o objeto `id` para a conta `label` (transação `BEGIN IMMEDIATE`).
@@ -214,6 +244,7 @@ impl Ledger {
         if cost == 0 {
             return Err(LedgerError::Failed);
         }
+        self.begin_serving()?;
         let mut guard = self.lock()?;
         let tx = guard
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -266,6 +297,7 @@ impl Ledger {
         if cost == 0 {
             return Err(LedgerError::Failed);
         }
+        self.begin_serving()?;
         let mut guard = self.lock()?;
         let tx = guard
             .transaction_with_behavior(TransactionBehavior::Deferred)
@@ -342,10 +374,68 @@ impl Ledger {
         Ok(pending)
     }
 
+    /// As contas (em ordem do rótulo) que têm alguma linha `pending` no ledger. O host chama
+    /// isso na subida para reconciliar todas elas antes de aceitar requisições.
+    pub fn pending_labels(&self) -> Result<Vec<AccountLabel>, LedgerError> {
+        let guard = self.lock()?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT DISTINCT account_label FROM objects
+                 WHERE state = 'pending'
+                 ORDER BY account_label",
+            )
+            .map_err(|_| LedgerError::Failed)?;
+        let rows = stmt
+            .query_map((), |row| row.get::<_, String>(0))
+            .map_err(|_| LedgerError::Failed)?;
+        let mut labels = Vec::new();
+        for row in rows {
+            let text = row.map_err(|_| LedgerError::Failed)?;
+            let label = AccountLabel::parse(&text).ok_or(LedgerError::Failed)?;
+            labels.push(label);
+        }
+        Ok(labels)
+    }
+
     /// Reconciliação da subida para a conta `label`: cada linha `pending` vira `committed` se
     /// `store.has` disser que o objeto existe, ou é apagada se não existe. Erro do store é
-    /// propagado sem tocar na linha pendente; `committed` não é consultado nem tocado.
+    /// propagado sem tocar na linha pendente; linhas já processadas antes do erro ficam como
+    /// ficaram (repetir é idempotente). `committed` não é consultado nem tocado.
+    ///
+    /// Só vale antes de servir: depois do primeiro `reserve`/`check` (ou de outra
+    /// reconciliação em curso) devolve `Unavailable(Other)` sem consultar nem tocar em nada.
+    /// Para várias contas, chame em sequência (antes de servir) usando [`Self::pending_labels`].
     pub async fn reconcile<S: BlobStore>(
+        &self,
+        label: &AccountLabel,
+        store: &S,
+    ) -> Result<ReconcileReport, StoreError> {
+        {
+            let mut phase = self
+                .phase
+                .lock()
+                .map_err(|_| StoreError::Unavailable(io::ErrorKind::Other))?;
+            match *phase {
+                Phase::Startup { reconciling: false } => {
+                    *phase = Phase::Startup { reconciling: true };
+                }
+                Phase::Startup { reconciling: true } | Phase::Serving => {
+                    return Err(StoreError::Unavailable(io::ErrorKind::Other));
+                }
+            }
+        }
+        let outcome = self.reconcile_inner(label, store).await;
+        {
+            let mut phase = self
+                .phase
+                .lock()
+                .map_err(|_| StoreError::Unavailable(io::ErrorKind::Other))?;
+            *phase = Phase::Startup { reconciling: false };
+        }
+        outcome
+    }
+
+    async fn reconcile_inner<S: BlobStore>(
         &self,
         label: &AccountLabel,
         store: &S,
@@ -429,7 +519,7 @@ mod tests {
     use arca_core::store::Capabilities;
     use rusqlite::{params, Connection};
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
     fn temp_ledger() -> (TempDir, Ledger) {
@@ -1001,10 +1091,46 @@ mod tests {
         assert!(MAX_OBJECTS_PER_ACCOUNT < arca_core::s3::MAX_LIST_IDS as u64);
     }
 
+    #[test]
+    fn two_ledger_instances_serialize_reservations_with_begin_immediate() {
+        let (dir, ledger) = temp_ledger();
+        let path = dir.path().join("ledger.sqlite");
+        let label = label_a();
+        let quota = 3 * 4096;
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for i in 0..4u8 {
+            let instance = Ledger::open(&path).unwrap();
+            let label = label.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                instance.reserve(&label, &id(i), 4096, quota).unwrap()
+            }));
+        }
+        let outcomes: Vec<Reserve> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        let reserved = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, Reserve::Reserved(_)))
+            .count();
+        let refused = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, Reserve::QuotaExceeded))
+            .count();
+        assert_eq!(reserved, 3);
+        assert_eq!(refused, 1);
+        let (sum, count) = raw_usage(&ledger, &label);
+        assert_eq!(sum, i64::try_from(quota).unwrap());
+        assert_eq!(count, 3);
+    }
+
     struct FakeBlobStore {
         present: Mutex<HashSet<ObjectId>>,
         has_calls: AtomicUsize,
-        fail_has: AtomicBool,
+        fail_on_call: AtomicUsize,
     }
 
     impl Default for FakeBlobStore {
@@ -1018,7 +1144,7 @@ mod tests {
             FakeBlobStore {
                 present: Mutex::new(HashSet::new()),
                 has_calls: AtomicUsize::new(0),
-                fail_has: AtomicBool::new(false),
+                fail_on_call: AtomicUsize::new(0),
             }
         }
 
@@ -1026,8 +1152,8 @@ mod tests {
             self.present.lock().unwrap().insert(id);
         }
 
-        fn fail_has(&self) {
-            self.fail_has.store(true, Ordering::SeqCst);
+        fn fail_on_call(&self, call: usize) {
+            self.fail_on_call.store(call, Ordering::SeqCst);
         }
 
         fn has_calls(&self) -> usize {
@@ -1045,8 +1171,8 @@ mod tests {
         }
 
         async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
-            self.has_calls.fetch_add(1, Ordering::SeqCst);
-            if self.fail_has.load(Ordering::SeqCst) {
+            let call = self.has_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fail_on_call.load(Ordering::SeqCst) == call {
                 return Err(StoreError::Unavailable(io::ErrorKind::Other));
             }
             Ok(self.present.lock().unwrap().contains(id))
@@ -1067,19 +1193,23 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_confirms_pending_objects_that_exist_and_deletes_the_missing_ones() {
-        let (_dir, ledger) = temp_ledger();
+        let dir = TempDir::new();
+        let path = dir.path().join("ledger.sqlite");
         let label = label_a();
         let present = id(1);
         let absent = id(2);
-        let reserve_owner = |object| {
-            let Reserve::Reserved(owner) = ledger.reserve(&label, &object, 4096, 100_000).unwrap()
-            else {
-                panic!("esperava Reserved");
-            };
-            owner
-        };
-        let _owner_present = reserve_owner(present);
-        let _owner_absent = reserve_owner(absent);
+        {
+            let ledger = Ledger::open(&path).unwrap();
+            assert!(matches!(
+                ledger.reserve(&label, &present, 4096, 100_000).unwrap(),
+                Reserve::Reserved(_)
+            ));
+            assert!(matches!(
+                ledger.reserve(&label, &absent, 4096, 100_000).unwrap(),
+                Reserve::Reserved(_)
+            ));
+        }
+        let ledger = Ledger::open(&path).unwrap();
         let fake = FakeBlobStore::new();
         fake.mark_present(present);
         let report = ledger.reconcile(&label, &fake).await.unwrap();
@@ -1101,18 +1231,25 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_does_not_touch_committed_rows_and_is_idempotent() {
-        let (_dir, ledger) = temp_ledger();
+        let dir = TempDir::new();
+        let path = dir.path().join("ledger.sqlite");
         let label = label_a();
         let committed = id(1);
         let pending = id(2);
-        let Reserve::Reserved(owner) = ledger.reserve(&label, &committed, 4096, 100_000).unwrap()
-        else {
-            panic!("esperava Reserved");
-        };
-        assert!(ledger.confirm(owner).unwrap());
-        let Reserve::Reserved(_) = ledger.reserve(&label, &pending, 4096, 100_000).unwrap() else {
-            panic!("esperava Reserved");
-        };
+        {
+            let ledger = Ledger::open(&path).unwrap();
+            let Reserve::Reserved(owner) =
+                ledger.reserve(&label, &committed, 4096, 100_000).unwrap()
+            else {
+                panic!("esperava Reserved");
+            };
+            assert!(ledger.confirm(owner).unwrap());
+            assert!(matches!(
+                ledger.reserve(&label, &pending, 4096, 100_000).unwrap(),
+                Reserve::Reserved(_)
+            ));
+        }
+        let ledger = Ledger::open(&path).unwrap();
         let fake = FakeBlobStore::new();
         fake.mark_present(pending);
         let report = ledger.reconcile(&label, &fake).await.unwrap();
@@ -1146,6 +1283,85 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_fails_closed_when_the_store_errors_and_keeps_pending_rows() {
+        let dir = TempDir::new();
+        let path = dir.path().join("ledger.sqlite");
+        let label = label_a();
+        let object = id(1);
+        {
+            let ledger = Ledger::open(&path).unwrap();
+            assert!(matches!(
+                ledger.reserve(&label, &object, 4096, 100_000).unwrap(),
+                Reserve::Reserved(_)
+            ));
+        }
+        let ledger = Ledger::open(&path).unwrap();
+        let fake = FakeBlobStore::new();
+        fake.fail_on_call(1);
+        let error = ledger.reconcile(&label, &fake).await.unwrap_err();
+        assert_eq!(error, StoreError::Unavailable(io::ErrorKind::Other));
+        assert_eq!(state(&ledger, &label, &object).as_deref(), Some("pending"));
+        assert_eq!(usage(&ledger, &label), (4096, 1));
+        assert_eq!(fake.has_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn reconcile_reports_partial_progress_and_retry_finishes() {
+        let dir = TempDir::new();
+        let path = dir.path().join("ledger.sqlite");
+        let label = label_a();
+        {
+            let ledger = Ledger::open(&path).unwrap();
+            for object in [id(1), id(2)] {
+                assert!(matches!(
+                    ledger.reserve(&label, &object, 4096, 100_000).unwrap(),
+                    Reserve::Reserved(_)
+                ));
+            }
+        }
+        let ledger = Ledger::open(&path).unwrap();
+        let fake = FakeBlobStore::new();
+        fake.mark_present(id(1));
+        fake.mark_present(id(2));
+        fake.fail_on_call(2);
+        let error = ledger.reconcile(&label, &fake).await.unwrap_err();
+        assert_eq!(error, StoreError::Unavailable(io::ErrorKind::Other));
+        assert_eq!(fake.has_calls(), 2);
+        let states: Vec<Option<String>> = [id(1), id(2)]
+            .iter()
+            .map(|object| state(&ledger, &label, object))
+            .collect();
+        assert_eq!(
+            states
+                .iter()
+                .filter(|s| s.as_deref() == Some("committed"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            states
+                .iter()
+                .filter(|s| s.as_deref() == Some("pending"))
+                .count(),
+            1
+        );
+        assert_eq!(usage(&ledger, &label), (8192, 2));
+
+        let report = ledger.reconcile(&label, &fake).await.unwrap();
+        assert_eq!(
+            report,
+            ReconcileReport {
+                confirmed: 1,
+                released: 0
+            }
+        );
+        assert_eq!(fake.has_calls(), 3);
+        assert_eq!(state(&ledger, &label, &id(1)).as_deref(), Some("committed"));
+        assert_eq!(state(&ledger, &label, &id(2)).as_deref(), Some("committed"));
+        assert_eq!(usage(&ledger, &label), (8192, 2));
+    }
+
+    #[tokio::test]
+    async fn reconcile_is_refused_after_serving_starts() {
         let (_dir, ledger) = temp_ledger();
         let label = label_a();
         let object = id(1);
@@ -1154,12 +1370,89 @@ mod tests {
             Reserve::Reserved(_)
         ));
         let fake = FakeBlobStore::new();
-        fake.fail_has();
+        fake.mark_present(object);
         let error = ledger.reconcile(&label, &fake).await.unwrap_err();
         assert_eq!(error, StoreError::Unavailable(io::ErrorKind::Other));
+        assert_eq!(fake.has_calls(), 0);
         assert_eq!(state(&ledger, &label, &object).as_deref(), Some("pending"));
-        assert_eq!(usage(&ledger, &label), (4096, 1));
+    }
+
+    #[tokio::test]
+    async fn reconcile_of_one_label_does_not_touch_another_labels_pending_row() {
+        let dir = TempDir::new();
+        let path = dir.path().join("ledger.sqlite");
+        let a = label_a();
+        let b = label_b();
+        let object = id(1);
+        {
+            let ledger = Ledger::open(&path).unwrap();
+            assert!(matches!(
+                ledger.reserve(&a, &object, 4096, 4096).unwrap(),
+                Reserve::Reserved(_)
+            ));
+            assert!(matches!(
+                ledger.reserve(&b, &object, 4096, 4096).unwrap(),
+                Reserve::Reserved(_)
+            ));
+        }
+        let ledger = Ledger::open(&path).unwrap();
+        let fake = FakeBlobStore::new();
+        fake.mark_present(object);
+
+        let report = ledger.reconcile(&a, &fake).await.unwrap();
+        assert_eq!(
+            report,
+            ReconcileReport {
+                confirmed: 1,
+                released: 0
+            }
+        );
+        assert_eq!(state(&ledger, &a, &object).as_deref(), Some("committed"));
+        assert_eq!(state(&ledger, &b, &object).as_deref(), Some("pending"));
+        assert_eq!(usage(&ledger, &a), (4096, 1));
+        assert_eq!(usage(&ledger, &b), (4096, 1));
         assert_eq!(fake.has_calls(), 1);
+
+        let report = ledger.reconcile(&b, &fake).await.unwrap();
+        assert_eq!(
+            report,
+            ReconcileReport {
+                confirmed: 1,
+                released: 0
+            }
+        );
+        assert_eq!(state(&ledger, &b, &object).as_deref(), Some("committed"));
+        assert_eq!(fake.has_calls(), 2);
+    }
+
+    #[test]
+    fn pending_labels_lists_each_account_with_pending_rows_once() {
+        let (_dir, ledger) = temp_ledger();
+        let a = label_a();
+        let b = label_b();
+        let committed_only = AccountLabel::parse(&format!("acct-{}/", "b".repeat(64))).unwrap();
+        assert!(matches!(
+            ledger.reserve(&a, &id(1), 4096, 100_000).unwrap(),
+            Reserve::Reserved(_)
+        ));
+        assert!(matches!(
+            ledger.reserve(&a, &id(2), 4096, 100_000).unwrap(),
+            Reserve::Reserved(_)
+        ));
+        assert!(matches!(
+            ledger.reserve(&b, &id(1), 4096, 100_000).unwrap(),
+            Reserve::Reserved(_)
+        ));
+        let Reserve::Reserved(owner) = ledger
+            .reserve(&committed_only, &id(1), 4096, 100_000)
+            .unwrap()
+        else {
+            panic!("esperava Reserved");
+        };
+        assert!(ledger.confirm(owner).unwrap());
+        let listed: HashSet<AccountLabel> = ledger.pending_labels().unwrap().into_iter().collect();
+        let expected: HashSet<AccountLabel> = [a, b].into_iter().collect();
+        assert_eq!(listed, expected);
     }
 
     #[test]
@@ -1213,6 +1506,26 @@ mod tests {
             ledger.reserve(&label, &id(1), 4096, 100_000).unwrap(),
             Reserve::Reserved(_)
         ));
+    }
+
+    #[test]
+    fn same_object_id_is_independent_per_account_label() {
+        let (_dir, ledger) = temp_ledger();
+        let a = label_a();
+        let b = label_b();
+        let object = id(1);
+        assert!(matches!(
+            ledger.reserve(&a, &object, 4096, 4096).unwrap(),
+            Reserve::Reserved(_)
+        ));
+        assert!(matches!(
+            ledger.reserve(&b, &object, 4096, 4096).unwrap(),
+            Reserve::Reserved(_)
+        ));
+        assert_eq!(state(&ledger, &a, &object).as_deref(), Some("pending"));
+        assert_eq!(state(&ledger, &b, &object).as_deref(), Some("pending"));
+        assert_eq!(usage(&ledger, &a), (4096, 1));
+        assert_eq!(usage(&ledger, &b), (4096, 1));
     }
 
     #[test]
