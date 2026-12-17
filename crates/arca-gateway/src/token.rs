@@ -307,7 +307,7 @@ impl Verifier {
             "backup:ro" => Scope::BackupRo,
             _ => return Err(Recusa::BadClaim("scope")),
         };
-        if claims.cota > i64::MAX as u64 {
+        if claims.cota > (i64::MAX as u64) + 1 {
             return Err(Recusa::BadClaim("cota"));
         }
         if agora >= claims.exp {
