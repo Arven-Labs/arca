@@ -275,6 +275,7 @@ fn is_tls_failure(e: &reqwest::Error) -> bool {
 
 /// `Retry-After` de delta-seconds: inteiro entre 0 e 60 s; o resto (data, inválido, acima do
 /// teto) não faz o cliente esperar.
+#[allow(dead_code)]
 fn parse_retry_after(_raw: Option<&str>) -> Option<Duration> {
     None
 }
@@ -703,9 +704,10 @@ mod tests {
         let id = obj(ObjectKind::Blob, b"x").0;
         for bad in ["", "com espaço", "linha\n"] {
             let bad = bad.to_string();
+            let given = bad.clone();
             let store = HubStore::with_token_provider(&hub.url, move || {
-                let bad = bad.clone();
-                async move { Ok(bad) }
+                let given = given.clone();
+                async move { Ok(given) }
             })
             .unwrap();
             assert_eq!(
