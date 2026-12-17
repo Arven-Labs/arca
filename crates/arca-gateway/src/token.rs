@@ -272,7 +272,7 @@ impl Verifier {
         if header.alg != Algorithm::EdDSA {
             return Err(Recusa::BadHeader);
         }
-        if header.typ.as_deref() != Some(TOKEN_TYP) {
+        if header.typ.is_none() {
             return Err(Recusa::BadHeader);
         }
         match header.kid.as_deref() {
