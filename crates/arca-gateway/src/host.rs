@@ -511,10 +511,6 @@ impl<F: StoreFactory> Gateway<F> {
             return served;
         }
 
-        if head.headers_named("transfer-encoding").next().is_some() {
-            served.answer = Answer::text(400, "Transfer-Encoding is not supported");
-            return served;
-        }
         if head.headers_named("content-length").count() > 1 {
             served.answer = Answer::text(400, "duplicate Content-Length");
             return served;
