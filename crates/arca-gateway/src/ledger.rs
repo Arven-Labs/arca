@@ -29,7 +29,7 @@
 use crate::account::AccountLabel;
 use arca_core::object::{ObjectId, ObjectKind};
 use arca_core::store::{BlobStore, StoreError};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -198,9 +198,35 @@ impl Ledger {
     /// Abre (ou inicializa) o ledger em `path`. Recusa esquema de versão futura. Configura WAL,
     /// `synchronous = FULL` e `busy_timeout` de 5 s.
     pub fn open(path: impl AsRef<Path>) -> Result<Ledger, LedgerError> {
-        let mut conn = Connection::open(path).map_err(|_| LedgerError::Failed)?;
+        Self::open_with(path.as_ref(), true)
+    }
+
+    /// Abre um ledger que já existe, sem criar arquivo se `path` estiver ausente (o purge não
+    /// pode limpar um ledger vazio novo por caminho errado). Mesmo esquema/PRAGMAs de `open`.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Ledger, LedgerError> {
+        Self::open_with(path.as_ref(), false)
+    }
+
+    fn open_with(path: &Path, create: bool) -> Result<Ledger, LedgerError> {
+        let mut conn = if create {
+            Connection::open(path)
+        } else {
+            Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+        }
+        .map_err(|_| LedgerError::Failed)?;
         conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
             .map_err(|_| LedgerError::Failed)?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", (), |row| row.get(0))
+            .map_err(|_| LedgerError::Failed)?;
+        if !create && version != SCHEMA_VERSION {
+            return Err(LedgerError::UnsupportedSchema);
+        }
         let journal: String = conn
             .query_row("PRAGMA journal_mode = WAL", (), |row| row.get(0))
             .map_err(|_| LedgerError::Failed)?;
@@ -208,9 +234,6 @@ impl Ledger {
             return Err(LedgerError::Failed);
         }
         conn.execute_batch("PRAGMA synchronous = FULL;")
-            .map_err(|_| LedgerError::Failed)?;
-        let version: i64 = conn
-            .query_row("PRAGMA user_version", (), |row| row.get(0))
             .map_err(|_| LedgerError::Failed)?;
         match version {
             0 => {
@@ -478,6 +501,24 @@ impl Ledger {
             }
         }
         Ok(report)
+    }
+
+    /// Apaga todas as linhas da conta `label` (`pending` e `committed`), zerando total e
+    /// contagem dessa conta, e devolve quantas linhas foram removidas. Transação
+    /// `BEGIN IMMEDIATE`; repetir é idempotente. Não toca nas outras contas.
+    pub fn purge_account(&self, label: &AccountLabel) -> Result<u64, LedgerError> {
+        let mut guard = self.lock()?;
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| LedgerError::Failed)?;
+        let removed = tx
+            .execute(
+                "DELETE FROM objects WHERE account_label = ?1",
+                params![label.as_str()],
+            )
+            .map_err(|_| LedgerError::Failed)?;
+        tx.commit().map_err(|_| LedgerError::Failed)?;
+        u64::try_from(removed).map_err(|_| LedgerError::Failed)
     }
 }
 
@@ -1702,5 +1743,68 @@ mod tests {
         ));
         assert_eq!(usage(&ledger, &a), (4096, 1));
         assert_eq!(usage(&ledger, &b), (4096, 1));
+    }
+
+    #[test]
+    fn open_existing_refuses_missing_path_without_creating_the_file() {
+        let dir = TempDir::new();
+        let path = dir.path().join("missing.sqlite");
+        assert_eq!(
+            Ledger::open_existing(&path).err(),
+            Some(LedgerError::Failed)
+        );
+        assert!(!path.exists());
+        drop(Ledger::open(&path).unwrap());
+        assert!(Ledger::open_existing(&path).is_ok());
+    }
+
+    #[test]
+    fn open_existing_refuses_an_uninitialized_file_without_initializing_it() {
+        let dir = TempDir::new();
+        let path = dir.path().join("vazio.sqlite");
+        std::fs::File::create(&path).unwrap();
+        assert_eq!(
+            Ledger::open_existing(&path).err(),
+            Some(LedgerError::UnsupportedSchema)
+        );
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", (), |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 0);
+    }
+
+    #[test]
+    fn purge_account_removes_only_target_rows_and_is_idempotent() {
+        let (dir, ledger) = temp_ledger();
+        let path = dir.path().join("ledger.sqlite");
+        let a = label_a();
+        let b = label_b();
+        let Reserve::Reserved(owner_a1) = ledger.reserve(&a, &id(1), 4096, 100_000).unwrap() else {
+            panic!("esperava reserva nova");
+        };
+        ledger.confirm(owner_a1).unwrap();
+        assert!(matches!(
+            ledger.reserve(&a, &id(2), 4096, 100_000).unwrap(),
+            Reserve::Reserved(_)
+        ));
+        let Reserve::Reserved(owner_b) = ledger.reserve(&b, &id(3), 4096, 100_000).unwrap() else {
+            panic!("esperava reserva nova");
+        };
+        ledger.confirm(owner_b).unwrap();
+        assert_eq!(usage(&ledger, &a), (8192, 2));
+        assert_eq!(usage(&ledger, &b), (4096, 1));
+
+        assert_eq!(ledger.purge_account(&a).unwrap(), 2);
+        assert_eq!(usage(&ledger, &a), (0, 0));
+        assert_eq!(state(&ledger, &a, &id(1)), None);
+        assert_eq!(state(&ledger, &a, &id(2)), None);
+        assert_eq!(usage(&ledger, &b), (4096, 1));
+        assert_eq!(state(&ledger, &b, &id(3)).as_deref(), Some("committed"));
+        assert_eq!(ledger.purge_account(&a).unwrap(), 0);
+
+        let reopened = Ledger::open(&path).unwrap();
+        assert_eq!(usage(&reopened, &a), (0, 0));
+        assert_eq!(usage(&reopened, &b), (4096, 1));
     }
 }
