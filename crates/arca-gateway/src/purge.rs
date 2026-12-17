@@ -4,7 +4,9 @@
 //! `acct-<sha256>/` é derivado por `AccountLabel::of`. A exclusão faz duas passadas de
 //! listagem sob o prefixo da conta: a primeira valida todas as chaves sem apagar nada; a
 //! segunda relê a listagem e revalida cada chave antes de cada `delete`; uma listagem final
-//! confirma que o prefixo ficou vazio. Qualquer chave fora do padrão
+//! confirma que o prefixo ficou vazio (depende da consistência do `list` do provedor; em
+//! listagem eventualmente consistente a recusa é conservadora, e o comportamento não foi
+//! medido em S3/Garage/B2 reais). Qualquer chave fora do padrão
 //! `acct-<64 hex>/(blob|manifest)/<64 hex>` aborta a operação. Só depois da listagem final
 //! vazia o ledger SQLite tem as linhas daquela conta apagadas. Uma execução interrompida pode
 //! ser repetida: chaves já ausentes são consideradas apagadas e o `DELETE` no SQLite é
@@ -774,6 +776,34 @@ mod tests {
         let result = runtime.block_on(adapter.delete_key(&a, &key_b));
         assert_eq!(result, Err(PurgeError::InvalidKey));
         assert!(runtime.block_on(raw_exists(&mem, &key_b)));
+    }
+
+    #[test]
+    fn list_error_in_final_pass_keeps_ledger_and_fails() {
+        let a = label_a();
+        let good = valid_key(&a, "blob", &hex_of(11));
+        let store = FakeStore::with_passes(vec![
+            vec![Ok(good.clone())],
+            vec![Ok(good.clone())],
+            vec![Err(PurgeError::Storage)],
+        ]);
+        let cleaned = AtomicBool::new(false);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(purge_account(
+            &store,
+            &a,
+            |_| true,
+            || {
+                cleaned.store(true, Ordering::SeqCst);
+                Ok(0)
+            },
+        ));
+        assert_eq!(result, Err(PurgeError::Storage));
+        assert_eq!(store.deleted(), vec![good]);
+        assert!(!cleaned.load(Ordering::SeqCst));
     }
 
     #[test]

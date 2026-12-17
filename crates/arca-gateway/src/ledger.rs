@@ -221,6 +221,12 @@ impl Ledger {
         .map_err(|_| LedgerError::Failed)?;
         conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
             .map_err(|_| LedgerError::Failed)?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", (), |row| row.get(0))
+            .map_err(|_| LedgerError::Failed)?;
+        if !create && version != SCHEMA_VERSION {
+            return Err(LedgerError::UnsupportedSchema);
+        }
         let journal: String = conn
             .query_row("PRAGMA journal_mode = WAL", (), |row| row.get(0))
             .map_err(|_| LedgerError::Failed)?;
@@ -228,9 +234,6 @@ impl Ledger {
             return Err(LedgerError::Failed);
         }
         conn.execute_batch("PRAGMA synchronous = FULL;")
-            .map_err(|_| LedgerError::Failed)?;
-        let version: i64 = conn
-            .query_row("PRAGMA user_version", (), |row| row.get(0))
             .map_err(|_| LedgerError::Failed)?;
         match version {
             0 => {
@@ -1753,6 +1756,22 @@ mod tests {
         assert!(!path.exists());
         drop(Ledger::open(&path).unwrap());
         assert!(Ledger::open_existing(&path).is_ok());
+    }
+
+    #[test]
+    fn open_existing_refuses_an_uninitialized_file_without_initializing_it() {
+        let dir = TempDir::new();
+        let path = dir.path().join("vazio.sqlite");
+        std::fs::File::create(&path).unwrap();
+        assert_eq!(
+            Ledger::open_existing(&path).err(),
+            Some(LedgerError::UnsupportedSchema)
+        );
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", (), |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 0);
     }
 
     #[test]
