@@ -127,7 +127,7 @@ struct ReconcileGuard {
 impl Drop for ReconcileGuard {
     fn drop(&mut self) {
         if let Ok(mut phase) = self.phase.lock() {
-            *phase = Phase::Startup { reconciling: false };
+            *phase = Phase::Serving;
         }
     }
 }
