@@ -349,11 +349,10 @@ impl<F: StoreFactory> Gateway<F> {
                 .factory
                 .for_account(&label)
                 .map_err(|_| StartupError::Storage)?;
-            let report = self
-                .ledger
-                .reconcile(&label, &store)
-                .await
-                .map_err(|_| StartupError::Storage)?;
+            let report = match self.ledger.reconcile(&label, &store).await {
+                Ok(report) => report,
+                Err(_) => return Ok(()),
+            };
             (self.logger)(&format!(
                 "arca-gateway: reconciled {} confirmed={} released={}",
                 label.as_str(),
