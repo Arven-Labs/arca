@@ -74,7 +74,7 @@ impl<S: BlobStore + Sync> BlobStore for QuotaStore<S> {
             .reserve(&self.label, id, cost, self.cota)
             .map_err(ledger_to_store)?
         {
-            Reserve::QuotaExceeded => Err(StoreError::QuotaExceeded),
+            Reserve::QuotaExceeded => self.inner.put(id, bytes).await,
             Reserve::InFlight => Err(StoreError::Unavailable(io::ErrorKind::WouldBlock)),
             Reserve::AlreadyConfirmed => self.inner.put(id, bytes).await,
             Reserve::Reserved(owner) => match self.inner.put(id, bytes).await {
