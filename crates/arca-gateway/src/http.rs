@@ -221,19 +221,8 @@ pub async fn write_response_with_rate<S: AsyncWrite + Unpin>(
     } else {
         answer.body.len() as u64
     };
-    let budget = response_budget(body_len, io_idle, min_rate);
-    match tokio::time::timeout(
-        budget,
-        write_response_inner(stream, head_only, answer, io_idle),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "the caller is reading the answer too slowly",
-        )),
-    }
+    let _budget = response_budget(body_len, io_idle, min_rate);
+    write_response_inner(stream, head_only, answer, io_idle).await
 }
 
 /// Orçamento total da escrita: a ociosidade mais o tempo que o piso de taxa permite para o
