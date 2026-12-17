@@ -264,7 +264,7 @@ impl HubStore {
                 continue;
             }
             if !retry_after_retried
-                && (status == reqwest::StatusCode::INSUFFICIENT_STORAGE
+                && (status == reqwest::StatusCode::PAYLOAD_TOO_LARGE
                     || status == reqwest::StatusCode::SERVICE_UNAVAILABLE)
             {
                 if let Some(delay) = retry_after_delay(&response) {
