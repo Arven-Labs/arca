@@ -29,7 +29,7 @@
 use crate::account::AccountLabel;
 use arca_core::object::{ObjectId, ObjectKind};
 use arca_core::store::{BlobStore, StoreError};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -198,7 +198,27 @@ impl Ledger {
     /// Abre (ou inicializa) o ledger em `path`. Recusa esquema de versão futura. Configura WAL,
     /// `synchronous = FULL` e `busy_timeout` de 5 s.
     pub fn open(path: impl AsRef<Path>) -> Result<Ledger, LedgerError> {
-        let mut conn = Connection::open(path).map_err(|_| LedgerError::Failed)?;
+        Self::open_with(path.as_ref(), true)
+    }
+
+    /// Abre um ledger que já existe, sem criar arquivo se `path` estiver ausente (o purge não
+    /// pode limpar um ledger vazio novo por caminho errado). Mesmo esquema/PRAGMAs de `open`.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Ledger, LedgerError> {
+        Self::open_with(path.as_ref(), false)
+    }
+
+    fn open_with(path: &Path, create: bool) -> Result<Ledger, LedgerError> {
+        let mut conn = if create {
+            Connection::open(path)
+        } else {
+            Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+        }
+        .map_err(|_| LedgerError::Failed)?;
         conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
             .map_err(|_| LedgerError::Failed)?;
         let journal: String = conn
@@ -1720,6 +1740,19 @@ mod tests {
         ));
         assert_eq!(usage(&ledger, &a), (4096, 1));
         assert_eq!(usage(&ledger, &b), (4096, 1));
+    }
+
+    #[test]
+    fn open_existing_refuses_missing_path_without_creating_the_file() {
+        let dir = TempDir::new();
+        let path = dir.path().join("missing.sqlite");
+        assert_eq!(
+            Ledger::open_existing(&path).err(),
+            Some(LedgerError::Failed)
+        );
+        assert!(!path.exists());
+        drop(Ledger::open(&path).unwrap());
+        assert!(Ledger::open_existing(&path).is_ok());
     }
 
     #[test]

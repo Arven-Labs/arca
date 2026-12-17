@@ -6,7 +6,7 @@ use arca_gateway::config::remove_proxy_env;
 use arca_gateway::ledger::Ledger;
 use arca_gateway::purge::{
     confirmation_matches, label_from_account_id, purge_account, ObjectStorePurge, PurgeConfig,
-    PurgeError,
+    PurgeConfigError, PurgeError,
 };
 use std::fmt;
 use std::io::{self, BufRead, Write};
@@ -14,7 +14,7 @@ use std::io::{self, BufRead, Write};
 #[derive(Debug)]
 enum MainError {
     Args,
-    Config,
+    Config(PurgeConfigError),
     Ledger,
     Runtime,
     Purge(PurgeError),
@@ -24,7 +24,7 @@ impl fmt::Display for MainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             MainError::Args => write!(f, "usage: arca-gateway-purge <account-id>"),
-            MainError::Config => write!(f, "invalid configuration"),
+            MainError::Config(error) => write!(f, "{error}"),
             MainError::Ledger => write!(f, "ledger could not be opened"),
             MainError::Runtime => write!(f, "runtime could not be started"),
             MainError::Purge(error) => write!(f, "{error}"),
@@ -40,9 +40,9 @@ fn run() -> Result<(), MainError> {
         return Err(MainError::Args);
     }
     let label = label_from_account_id(&account_text).ok_or(MainError::Args)?;
-    let config = PurgeConfig::from_env().map_err(|_| MainError::Config)?;
-    let ledger = Ledger::open(&config.ledger_path).map_err(|_| MainError::Ledger)?;
-    let store = config.build_store().map_err(|_| MainError::Config)?;
+    let config = PurgeConfig::from_env().map_err(MainError::Config)?;
+    let ledger = Ledger::open_existing(&config.ledger_path).map_err(|_| MainError::Ledger)?;
+    let store = config.build_store().map_err(MainError::Config)?;
     let adapter = ObjectStorePurge::new(store);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

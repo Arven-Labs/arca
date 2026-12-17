@@ -3,15 +3,25 @@
 //! O alvo é sempre uma conta identificada pelo `account_id` canônico (UUID v7); o prefixo
 //! `acct-<sha256>/` é derivado por `AccountLabel::of`. A exclusão faz duas passadas de
 //! listagem sob o prefixo da conta: a primeira valida todas as chaves sem apagar nada; a
-//! segunda relê a listagem e revalida cada chave antes de cada `delete`. Qualquer chave fora
-//! do padrão `acct-<64 hex>/(blob|manifest)/<64 hex>` aborta a operação. Só depois da segunda
-//! passada completa o ledger SQLite tem as linhas daquela conta apagadas. Uma execução
-//! interrompida pode ser repetida: chaves já ausentes são consideradas apagadas e o
-//! `DELETE` no SQLite é idempotente.
+//! segunda relê a listagem e revalida cada chave antes de cada `delete`; uma listagem final
+//! confirma que o prefixo ficou vazio. Qualquer chave fora do padrão
+//! `acct-<64 hex>/(blob|manifest)/<64 hex>` aborta a operação. Só depois da listagem final
+//! vazia o ledger SQLite tem as linhas daquela conta apagadas. Uma execução interrompida pode
+//! ser repetida: chaves já ausentes são consideradas apagadas e o `DELETE` no SQLite é
+//! idempotente.
 //!
 //! A credencial S3 de exclusão é lida só de variáveis próprias (`ARCA_GATEWAY_PURGE_*`), nunca
 //! das variáveis do gateway, e `Debug` da configuração não mostra segredo. O gateway continua
 //! sem permissão de apagar.
+//!
+//! Limites operacionais: rode com o gateway parado e sem `PUT` em voo da conta alvo (não há
+//! coordenação entre processos; um `PUT` concorrente pode gravar objeto depois da listagem e
+//! deixá-lo fora da exclusão ou fora do ledger). Uma chave fora do padrão que só apareça na
+//! segunda passada aborta a execução depois de apagar as anteriores e, por ser recusada de novo
+//! na primeira passada de qualquer retentativa, precisa ser removida manualmente. `deleted`
+//! conta chaves processadas, inclusive as que já não existiam (tratadas como já apagadas).
+//! Versionamento/Object Lock, logs externos e cópias do bucket não são apagados por esta
+//! ferramenta.
 
 use crate::account::{AccountId, AccountLabel};
 use futures_util::{Stream, StreamExt};
@@ -76,6 +86,8 @@ pub enum PurgeError {
     InvalidKey,
     #[error("storage operation failed")]
     Storage,
+    #[error("objects remain under the account prefix after delete")]
+    Incomplete,
     #[error("ledger operation failed")]
     Ledger,
     #[error("purge was not confirmed; nothing was deleted")]
@@ -100,8 +112,18 @@ pub trait PurgeStore {
 
     fn delete_key<'a>(
         &'a self,
+        label: &'a AccountLabel,
         key: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), PurgeError>> + Send + 'a>>;
+}
+
+fn map_list_item(
+    item: Result<object_store::ObjectMeta, object_store::Error>,
+) -> Result<String, PurgeError> {
+    match item {
+        Ok(meta) => Ok(meta.location.as_ref().to_string()),
+        Err(_) => Err(PurgeError::Storage),
+    }
 }
 
 /// Adaptador do `object_store` direto (ADR 0019 item 7: a ferramenta usa o cliente S3 sem
@@ -121,27 +143,33 @@ impl PurgeStore for ObjectStorePurge {
         &'a self,
         label: &'a AccountLabel,
     ) -> Pin<Box<dyn Stream<Item = Result<String, PurgeError>> + Send + 'a>> {
+        // `Path` normaliza a barra final; a listagem é por segmento e `is_valid_key` confere o
+        // prefixo completo em cada chave antes de qualquer uso.
         let prefix = Path::from(label.as_str().trim_end_matches('/'));
         let stream = self.store.list(Some(&prefix));
-        Box::pin(stream.map(|item| match item {
-            Ok(meta) => Ok(meta.location.as_ref().to_string()),
-            Err(_) => Err(PurgeError::Storage),
-        }))
+        Box::pin(stream.map(map_list_item))
     }
 
     fn delete_key<'a>(
         &'a self,
+        label: &'a AccountLabel,
         key: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), PurgeError>> + Send + 'a>> {
         let store = Arc::clone(&self.store);
         Box::pin(async move {
-            let path = Path::parse(key).map_err(|_| PurgeError::Storage)?;
-            match store.delete(&path).await {
-                Ok(()) => Ok(()),
-                Err(object_store::Error::NotFound { .. }) => Ok(()),
-                Err(_) => Err(PurgeError::Storage),
+            if !is_valid_key(key, label) {
+                return Err(PurgeError::InvalidKey);
             }
+            let path = Path::parse(key).map_err(|_| PurgeError::Storage)?;
+            map_delete_result(store.delete(&path).await)
         })
+    }
+}
+
+fn map_delete_result(result: Result<(), object_store::Error>) -> Result<(), PurgeError> {
+    match result {
+        Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+        Err(_) => Err(PurgeError::Storage),
     }
 }
 
@@ -169,7 +197,11 @@ pub fn label_from_account_id(text: &str) -> Option<AccountLabel> {
 /// A linha digitada na confirmação precisa ser exatamente o `account_id`, tolerando só o
 /// fim de linha (`\n`/`\r\n`) que o terminal acrescenta.
 pub fn confirmation_matches(line: &str, account_id: &str) -> bool {
-    line.trim_end_matches(|c| c == '\r' || c == '\n') == account_id
+    let line = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line);
+    line == account_id
 }
 
 /// Primeira passada: lista e valida todas as chaves sob o prefixo da conta, sem apagar nada.
@@ -214,8 +246,20 @@ where
             if !is_valid_key(&key, label) {
                 return Err(PurgeError::InvalidKey);
             }
-            store.delete_key(&key).await?;
+            store.delete_key(label, &key).await?;
             deleted += 1;
+        }
+    }
+    // Listagem final: se um provedor de listagem paginada pular chaves ao apagar durante a
+    // paginação, ou se alguma chave sobreviver ao delete, o ledger não é limpo.
+    {
+        let mut stream = store.list_keys(label);
+        if let Some(item) = stream.next().await {
+            let key = item?;
+            if !is_valid_key(&key, label) {
+                return Err(PurgeError::InvalidKey);
+            }
+            return Err(PurgeError::Incomplete);
         }
     }
     let ledger_rows = cleanup()?;
@@ -298,6 +342,16 @@ impl PurgeConfig {
     }
 
     pub fn build_store(&self) -> Result<Arc<dyn ObjectStore>, PurgeConfigError> {
+        // Revalida o que os campos públicos poderiam ter contornado (mesmas regras de
+        // `S3Store::new`; duplicadas para não expor um cliente com delete pelo `arca-core`).
+        if !plain(&self.region)
+            || !plain(&self.bucket)
+            || !plain(&self.access_key_id)
+            || !plain(self.secret_access_key.as_str())
+            || !valid_endpoint(&self.endpoint, self.allow_http)
+        {
+            return Err(PurgeConfigError::InvalidS3Config);
+        }
         let retry = RetryConfig {
             max_retries: MAX_RETRIES,
             retry_timeout: RETRY_TIMEOUT,
@@ -411,6 +465,7 @@ mod tests {
 
         fn delete_key<'a>(
             &'a self,
+            _label: &'a AccountLabel,
             key: &'a str,
         ) -> Pin<Box<dyn Future<Output = Result<(), PurgeError>> + Send + 'a>> {
             let mut state = self.state.lock().unwrap();
@@ -492,6 +547,9 @@ mod tests {
             format!("{account} \n"),
             format!(" {account}\n"),
             format!("{account}x\n"),
+            format!("{account}\n\n"),
+            format!("{account}\r\r"),
+            format!("{account}\r"),
             "0190f3a2-7c1b-7d2e-8a3f-4b5c6d7e8f91\n".to_string(),
             String::new(),
             "\n".to_string(),
@@ -523,6 +581,88 @@ mod tests {
         let count = runtime.block_on(scan_account(&store, &a)).unwrap();
         assert_eq!(count, 2);
         assert!(store.deleted().is_empty());
+    }
+
+    #[test]
+    fn purge_with_invalid_key_in_first_pass_does_not_confirm_or_delete() {
+        let a = label_a();
+        let invalid = format!("{}blob/not-hex", a.as_str());
+        let store = FakeStore::with_passes(vec![vec![Ok(invalid)]]);
+        let confirmed = AtomicBool::new(false);
+        let cleaned = AtomicBool::new(false);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(purge_account(
+            &store,
+            &a,
+            |_| {
+                confirmed.store(true, Ordering::SeqCst);
+                true
+            },
+            || {
+                cleaned.store(true, Ordering::SeqCst);
+                Ok(0)
+            },
+        ));
+        assert_eq!(result, Err(PurgeError::InvalidKey));
+        assert!(!confirmed.load(Ordering::SeqCst));
+        assert!(store.deleted().is_empty());
+        assert!(!cleaned.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn list_error_in_first_pass_does_not_confirm_delete_or_clean() {
+        let a = label_a();
+        let good = valid_key(&a, "blob", &hex_of(9));
+        let store = FakeStore::with_passes(vec![vec![Ok(good), Err(PurgeError::Storage)]]);
+        let confirmed = AtomicBool::new(false);
+        let cleaned = AtomicBool::new(false);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(purge_account(
+            &store,
+            &a,
+            |_| {
+                confirmed.store(true, Ordering::SeqCst);
+                true
+            },
+            || {
+                cleaned.store(true, Ordering::SeqCst);
+                Ok(0)
+            },
+        ));
+        assert_eq!(result, Err(PurgeError::Storage));
+        assert!(!confirmed.load(Ordering::SeqCst));
+        assert!(store.deleted().is_empty());
+        assert!(!cleaned.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn list_error_in_second_pass_keeps_ledger_and_deletes_nothing() {
+        let a = label_a();
+        let good = valid_key(&a, "blob", &hex_of(8));
+        let store = FakeStore::with_passes(vec![vec![Ok(good)], vec![Err(PurgeError::Storage)]]);
+        let cleaned = AtomicBool::new(false);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(purge_account(
+            &store,
+            &a,
+            |_| true,
+            || {
+                cleaned.store(true, Ordering::SeqCst);
+                Ok(0)
+            },
+        ));
+        assert_eq!(result, Err(PurgeError::Storage));
+        assert!(store.deleted().is_empty());
+        assert!(!cleaned.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -615,8 +755,74 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let result = runtime.block_on(adapter.delete_key(&key));
+        let result = runtime.block_on(adapter.delete_key(&a, &key));
         assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn adapter_refuses_key_outside_label_without_touching_the_store() {
+        let a = label_a();
+        let b = label_b();
+        let (key_b, _) = key_for(&b, ObjectKind::Blob, b"de-outra-conta");
+        let mem = Arc::new(InMemory::new());
+        let adapter = ObjectStorePurge::new(mem.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(raw_put(&mem, &key_b, b"de-outra-conta"));
+        let result = runtime.block_on(adapter.delete_key(&a, &key_b));
+        assert_eq!(result, Err(PurgeError::InvalidKey));
+        assert!(runtime.block_on(raw_exists(&mem, &key_b)));
+    }
+
+    #[test]
+    fn leftover_after_delete_keeps_ledger_and_fails() {
+        let a = label_a();
+        let good = valid_key(&a, "blob", &hex_of(10));
+        let store = FakeStore::with_passes(vec![
+            vec![Ok(good.clone())],
+            vec![Ok(good.clone())],
+            vec![Ok(good.clone())],
+        ]);
+        let cleaned = AtomicBool::new(false);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(purge_account(
+            &store,
+            &a,
+            |_| true,
+            || {
+                cleaned.store(true, Ordering::SeqCst);
+                Ok(0)
+            },
+        ));
+        assert_eq!(result, Err(PurgeError::Incomplete));
+        assert_eq!(store.deleted(), vec![good]);
+        assert!(!cleaned.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn delete_result_treats_not_found_as_gone_and_other_errors_as_storage() {
+        assert_eq!(map_delete_result(Ok(())), Ok(()));
+        let not_found = object_store::Error::NotFound {
+            path: "x".to_string(),
+            source: Box::new(std::io::Error::other("x")),
+        };
+        assert_eq!(map_delete_result(Err(not_found)), Ok(()));
+        let unsupported = object_store::Error::NotSupported {
+            source: Box::new(std::io::Error::other("x")),
+        };
+        assert_eq!(
+            map_delete_result(Err(unsupported)),
+            Err(PurgeError::Storage)
+        );
+        let list_error = object_store::Error::NotSupported {
+            source: Box::new(std::io::Error::other("x")),
+        };
+        assert_eq!(map_list_item(Err(list_error)), Err(PurgeError::Storage));
     }
 
     #[test]
@@ -725,6 +931,44 @@ mod tests {
     }
 
     #[test]
+    fn empty_bucket_still_cleans_the_ledger_rows() {
+        let a = label_a();
+        let (_, id1) = key_for(&a, ObjectKind::Blob, b"z1");
+        let (_, id2) = key_for(&a, ObjectKind::Manifest, b"z2");
+        let dir = TempDir::new();
+        let ledger = Ledger::open(dir.path().join("ledger.sqlite")).unwrap();
+        let Reserve::Reserved(owner1) = ledger.reserve(&a, &id1, cost_bytes(2), 1_000_000).unwrap()
+        else {
+            panic!("esperava reserva nova");
+        };
+        ledger.confirm(owner1).unwrap();
+        let _pending = ledger.reserve(&a, &id2, cost_bytes(2), 1_000_000).unwrap();
+        let mem = Arc::new(InMemory::new());
+        let adapter = ObjectStorePurge::new(mem);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let report = runtime
+            .block_on(purge_account(
+                &adapter,
+                &a,
+                |scanned| scanned == 0,
+                || ledger.purge_account(&a).map_err(|_| PurgeError::Ledger),
+            ))
+            .unwrap();
+        assert_eq!(
+            report,
+            PurgeReport {
+                scanned: 0,
+                deleted: 0,
+                ledger_rows: 2,
+            }
+        );
+        assert_eq!(ledger.usage_for_test(&a).unwrap(), (0, 0));
+    }
+
+    #[test]
     fn running_the_same_purge_twice_is_idempotent() {
         let a = label_a();
         let (key1, id1) = key_for(&a, ObjectKind::Blob, b"y1");
@@ -788,7 +1032,10 @@ mod tests {
             ),
             (PURGE_ENV_S3_REGION.to_string(), "us-west-004".to_string()),
             (PURGE_ENV_S3_BUCKET.to_string(), "arca-backup".to_string()),
-            (PURGE_ENV_S3_ACCESS_KEY_ID.to_string(), "id".to_string()),
+            (
+                PURGE_ENV_S3_ACCESS_KEY_ID.to_string(),
+                "id-unico".to_string(),
+            ),
             (
                 PURGE_ENV_S3_SECRET_ACCESS_KEY.to_string(),
                 "segredo-muito-secreto".to_string(),
@@ -808,9 +1055,79 @@ mod tests {
         assert_eq!(config.secret_access_key.as_str(), "segredo-muito-secreto");
         assert!(!config.allow_http);
         let debug = format!("{config:?}");
-        assert!(!debug.contains("segredo-muito-secreto"), "{debug}");
-        assert!(!debug.contains("s3.example"), "{debug}");
-        assert!(!debug.contains("id\""), "{debug}");
+        for forbidden in [
+            "segredo-muito-secreto",
+            "s3.example",
+            "arca-backup",
+            "us-west-004",
+            "arca-ledger.sqlite",
+            "id-unico",
+        ] {
+            assert!(!debug.contains(forbidden), "{forbidden} em {debug}");
+        }
+    }
+
+    #[test]
+    fn build_store_revalidates_public_fields() {
+        let map = valid_env();
+        let mut config = PurgeConfig::from_lookup(|name| map.get(name).cloned()).unwrap();
+        config.endpoint = "http://s3.example".to_string();
+        config.allow_http = false;
+        assert_eq!(
+            config.build_store().err(),
+            Some(PurgeConfigError::InvalidS3Config)
+        );
+        let mut config = PurgeConfig::from_lookup(|name| map.get(name).cloned()).unwrap();
+        config.region = String::new();
+        assert_eq!(
+            config.build_store().err(),
+            Some(PurgeConfigError::InvalidS3Config)
+        );
+    }
+
+    #[test]
+    fn config_accepts_http_only_with_allow_http_and_parses_explicit_booleans() {
+        let mut map = valid_env();
+        map.insert(
+            PURGE_ENV_S3_ENDPOINT.to_string(),
+            "http://127.0.0.1:3900".to_string(),
+        );
+        map.insert(PURGE_ENV_S3_ALLOW_HTTP.to_string(), "true".to_string());
+        let config = PurgeConfig::from_lookup(|name| map.get(name).cloned()).unwrap();
+        assert!(config.allow_http);
+
+        map.insert(
+            PURGE_ENV_S3_ENDPOINT.to_string(),
+            "https://s3.example".to_string(),
+        );
+        map.insert(PURGE_ENV_S3_ALLOW_HTTP.to_string(), "false".to_string());
+        let config = PurgeConfig::from_lookup(|name| map.get(name).cloned()).unwrap();
+        assert!(!config.allow_http);
+    }
+
+    #[test]
+    fn purge_config_does_not_fall_back_to_gateway_env_names() {
+        let pairs = [
+            (PURGE_ENV_LEDGER_PATH, "ARCA_GATEWAY_LEDGER_PATH"),
+            (PURGE_ENV_S3_ENDPOINT, "ARCA_GATEWAY_S3_ENDPOINT"),
+            (PURGE_ENV_S3_REGION, "ARCA_GATEWAY_S3_REGION"),
+            (PURGE_ENV_S3_BUCKET, "ARCA_GATEWAY_S3_BUCKET"),
+            (PURGE_ENV_S3_ACCESS_KEY_ID, "ARCA_GATEWAY_S3_ACCESS_KEY_ID"),
+            (
+                PURGE_ENV_S3_SECRET_ACCESS_KEY,
+                "ARCA_GATEWAY_S3_SECRET_ACCESS_KEY",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (purge_key, gateway_key) in pairs {
+            let mut map = valid_env();
+            let value = map.remove(purge_key).unwrap();
+            map.insert(gateway_key.to_string(), value);
+            if PurgeConfig::from_lookup(|name| map.get(name).cloned()).is_ok() {
+                failures.push(format!("aceitou {gateway_key} no lugar de {purge_key}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -830,6 +1147,23 @@ mod tests {
             let result = PurgeConfig::from_lookup(|name| map.get(name).cloned());
             if result.is_ok() {
                 failures.push(format!("aceitou sem {missing}"));
+            }
+            let mut empty = valid_env();
+            empty.insert(missing.to_string(), String::new());
+            if PurgeConfig::from_lookup(|name| empty.get(name).cloned()).is_ok() {
+                failures.push(format!("aceitou vazio em {missing}"));
+            }
+        }
+        for endpoint in [
+            "https://",
+            "ftp://s3.example",
+            "https://a b",
+            "https://s3.example@x",
+        ] {
+            let mut map = valid_env();
+            map.insert(PURGE_ENV_S3_ENDPOINT.to_string(), endpoint.to_string());
+            if PurgeConfig::from_lookup(|name| map.get(name).cloned()).is_ok() {
+                failures.push(format!("aceitou endpoint inválido {endpoint}"));
             }
         }
         let mut http = valid_env();
