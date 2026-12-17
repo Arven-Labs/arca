@@ -437,10 +437,10 @@ impl Ledger {
                 .lock()
                 .map_err(|_| StoreError::Unavailable(io::ErrorKind::Other))?;
             match *phase {
-                Phase::Startup { reconciling: false } => {
+                Phase::Startup { reconciling: false } | Phase::Serving => {
                     *phase = Phase::Startup { reconciling: true };
                 }
-                Phase::Startup { reconciling: true } | Phase::Serving => {
+                Phase::Startup { reconciling: true } => {
                     return Err(StoreError::Unavailable(io::ErrorKind::Other));
                 }
             }
