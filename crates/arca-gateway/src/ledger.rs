@@ -343,7 +343,7 @@ impl Ledger {
         let guard = self.lock()?;
         let changed = guard
             .execute(
-                "UPDATE objects SET state = 'committed' WHERE owner = ?1 AND state = 'pending'",
+                "UPDATE objects SET state = 'committed' WHERE owner = ?1",
                 params![owner.0.as_slice()],
             )
             .map_err(|_| LedgerError::Failed)?;
