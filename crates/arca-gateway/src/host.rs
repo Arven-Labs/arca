@@ -458,6 +458,11 @@ impl<F: StoreFactory> Gateway<F> {
         if let Some(account) = &account {
             let label = AccountLabel::of(account);
             if let Err(wait) = self.account_limiter.try_request(&label) {
+                if verdict.is_ok() {
+                    // Token autêntico acima do limite da própria conta não é palpite de chave:
+                    // não consome tentativa do IP (que atrás do proxy é o proxy inteiro).
+                    ticket.release();
+                }
                 return Served::new(
                     Answer::text(429, "this account is sending requests too fast")
                         .with_retry_after(http::retry_after_seconds(wait)),
@@ -465,14 +470,16 @@ impl<F: StoreFactory> Gateway<F> {
             }
         }
         let entitlement = match verdict {
-            Ok(entitlement) => entitlement,
+            Ok(entitlement) => {
+                ticket.release();
+                entitlement
+            }
             Err(recusa) => {
                 self.log_auth_refused(Some(&recusa));
                 self.delay_401().await;
                 return Served::text(401, "invalid token");
             }
         };
-        ticket.release();
 
         if method == "PUT" && !entitlement.scope.can_write() {
             return Served::text(403, "this token cannot write");
@@ -566,7 +573,14 @@ impl<F: StoreFactory> Gateway<F> {
                     return served;
                 }
             };
-            served.answer = run_handle(store, method.to_string(), target.to_string(), body).await;
+            served.answer = run_handle(
+                store,
+                method.to_string(),
+                target.to_string(),
+                body,
+                self.limits.retry_after_secs,
+            )
+            .await;
             return served;
         }
 
@@ -577,7 +591,14 @@ impl<F: StoreFactory> Gateway<F> {
                 return served;
             }
         };
-        served.answer = run_handle(store, method.to_string(), target.to_string(), Vec::new()).await;
+        served.answer = run_handle(
+            store,
+            method.to_string(),
+            target.to_string(),
+            Vec::new(),
+            self.limits.retry_after_secs,
+        )
+        .await;
         served
     }
 
@@ -734,6 +755,7 @@ async fn run_handle<S: BlobStore + Send + Sync + 'static>(
     method: String,
     target: String,
     body: Vec<u8>,
+    retry_after_secs: u64,
 ) -> Answer {
     let handle = tokio::runtime::Handle::current();
     let worked = tokio::task::spawn_blocking(move || {
@@ -741,7 +763,7 @@ async fn run_handle<S: BlobStore + Send + Sync + 'static>(
     })
     .await;
     match worked {
-        Ok(reply) => Answer::from_reply(reply),
+        Ok(reply) => Answer::from_reply_with_retry(reply, retry_after_secs),
         Err(_) => Answer::text(500, "the request failed"),
     }
 }
@@ -1813,6 +1835,41 @@ mod tests {
         let blocked = send_ok(addr, &request("GET", &url(&id), Some(&rw), &[])).await;
         assert_eq!(blocked.status, 429);
         assert!(blocked.headers.contains_key("retry-after"));
+    }
+
+    #[tokio::test]
+    async fn valid_token_over_account_limit_does_not_consume_an_auth_attempt() {
+        let setup = Setup::new();
+        let limits = Limits {
+            auth_attempts: AttemptRule {
+                max_attempts: 1,
+                window: Duration::from_secs(60),
+                lockout: Duration::from_secs(60),
+            },
+            account_requests: AccountRule {
+                max_requests: 1,
+                window: Duration::from_secs(60),
+            },
+            ..test_limits()
+        };
+        let gateway = setup.gateway(limits, vec![]);
+        let addr = serve(gateway).await;
+        let (id, _) = obj(ObjectKind::Blob, b"x");
+        let rw = rw_token(SUB_A, 1_000_000);
+        assert_eq!(
+            send_ok(addr, &request("GET", &url(&id), Some(&rw), &[]))
+                .await
+                .status,
+            404
+        );
+        let second = send_ok(addr, &request("GET", &url(&id), Some(&rw), &[])).await;
+        assert_eq!(second.status, 429);
+        let third = send_ok(addr, &request("GET", &url(&id), Some(&rw), &[])).await;
+        assert_eq!(third.status, 429);
+        assert_eq!(
+            String::from_utf8(third.body).unwrap(),
+            "this account is sending requests too fast"
+        );
     }
 
     #[tokio::test]

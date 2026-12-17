@@ -143,7 +143,11 @@ impl Answer {
     }
 
     pub fn from_reply(reply: Reply) -> Answer {
-        let retry_after = matches!(reply.status, 503 | 507).then_some(DEFAULT_RETRY_AFTER_SECS);
+        Answer::from_reply_with_retry(reply, DEFAULT_RETRY_AFTER_SECS)
+    }
+
+    pub fn from_reply_with_retry(reply: Reply, retry_after_secs: u64) -> Answer {
+        let retry_after = matches!(reply.status, 503 | 507).then_some(retry_after_secs);
         Answer {
             status: reply.status,
             content_type: reply.content_type,
@@ -237,7 +241,7 @@ pub async fn read_body<S: AsyncRead + Unpin>(
     min_rate: u64,
 ) -> Result<Vec<u8>, BodyError> {
     let length = usize::try_from(length).map_err(|_| BodyError::Closed)?;
-    let mut body = Vec::with_capacity(length);
+    let mut body = Vec::with_capacity(length.min(CHUNK));
     let arrived = head.raw.get(head.body_start..).unwrap_or(&[]);
     let take = arrived.len().min(length);
     body.extend_from_slice(&arrived[..take]);

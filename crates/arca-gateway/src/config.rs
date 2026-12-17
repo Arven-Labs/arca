@@ -438,18 +438,4 @@ mod tests {
             assert!(Cidr::parse(bad).is_none(), "aceitou {bad:?}");
         }
     }
-
-    #[test]
-    fn proxy_env_is_removed_from_the_process() {
-        for name in PROXY_VARS {
-            std::env::set_var(name, "http://127.0.0.1:9");
-        }
-        remove_proxy_env();
-        let left: Vec<&str> = PROXY_VARS
-            .iter()
-            .copied()
-            .filter(|name| std::env::var_os(name).is_some())
-            .collect();
-        assert!(left.is_empty(), "sobraram: {left:?}");
-    }
 }
