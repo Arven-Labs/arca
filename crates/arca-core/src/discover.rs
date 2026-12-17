@@ -55,9 +55,7 @@ pub async fn discover_epoch<S: BlobStore>(
     for id in ids {
         let bytes = match verified_get(store, &id).await {
             Ok(Some(bytes)) => bytes,
-            Err(e @ (StoreError::Unavailable(_) | StoreError::QuotaExceeded)) => {
-                return Err(e.into())
-            }
+            Err(e @ StoreError::Unavailable(_)) => return Err(e.into()),
             Ok(None) | Err(_) => continue,
         };
         let Ok((header, _)) = Header::decode(&bytes) else {
