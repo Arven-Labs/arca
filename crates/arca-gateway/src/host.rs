@@ -1433,7 +1433,12 @@ mod tests {
             "PUT {} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {rw}\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n",
             url(&id)
         );
-        assert_eq!(send_ok(addr, dup.as_bytes()).await.status, 400);
+        let resp = send_ok(addr, dup.as_bytes()).await;
+        assert_eq!(resp.status, 400);
+        assert_eq!(
+            String::from_utf8(resp.body).unwrap(),
+            "duplicate Content-Length"
+        );
         let bad = format!(
             "PUT {} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {rw}\r\nContent-Length: 2x\r\n\r\n",
             url(&id)
@@ -1576,6 +1581,14 @@ mod tests {
         let long_req = format!("GET {long_target} HTTP/1.1\r\nHost: x\r\n\r\n");
         let resp = send_ok(addr, long_req.as_bytes()).await;
         assert_eq!(resp.status, 414);
+        // 512 bytes ainda passam (cai na falta de token = 401); 513 não.
+        let max_target = format!("/{}", "a".repeat(511));
+        assert_eq!(max_target.len(), 512);
+        let at_limit = format!("GET {max_target} HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(send_ok(addr, at_limit.as_bytes()).await.status, 401);
+        let over_limit = format!("/{}", "a".repeat(512));
+        let over_req = format!("GET {over_limit} HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(send_ok(addr, over_req.as_bytes()).await.status, 414);
 
         let mut many = "GET /arca/v1/objects?kind=blob HTTP/1.1\r\nHost: x\r\n".to_string();
         for i in 0..=64 {

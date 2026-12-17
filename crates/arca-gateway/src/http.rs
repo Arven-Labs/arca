@@ -221,7 +221,7 @@ pub async fn write_response_with_rate<S: AsyncWrite + Unpin>(
     } else {
         answer.body.len() as u64
     };
-    let budget = io_idle + Duration::from_secs_f64(body_len as f64 / min_rate.max(1) as f64);
+    let budget = response_budget(body_len, io_idle, min_rate);
     match tokio::time::timeout(
         budget,
         write_response_inner(stream, head_only, answer, io_idle),
@@ -234,6 +234,12 @@ pub async fn write_response_with_rate<S: AsyncWrite + Unpin>(
             "the caller is reading the answer too slowly",
         )),
     }
+}
+
+/// Orçamento total da escrita: a ociosidade mais o tempo que o piso de taxa permite para o
+/// corpo que será enviado.
+pub fn response_budget(body_len: u64, io_idle: Duration, min_rate: u64) -> Duration {
+    io_idle + Duration::from_secs_f64(body_len as f64 / min_rate.max(1) as f64)
 }
 
 async fn write_response_inner<S: AsyncWrite + Unpin>(
@@ -402,6 +408,17 @@ mod tests {
             read_head(&mut server, Duration::from_secs(1)).await,
             HeadOutcome::Closed
         ));
+    }
+
+    #[tokio::test]
+    async fn read_head_refuses_an_unfinished_header_over_the_byte_cap() {
+        let (mut client, mut server) = duplex(64 * 1024);
+        let mut big = b"GET / HTTP/1.1\r\nX-Big: ".to_vec();
+        big.extend(std::iter::repeat_n(b'a', MAX_HEAD_BYTES + 1024));
+        client.write_all(&big).await.unwrap();
+        let outcome = read_head(&mut server, Duration::from_millis(500)).await;
+        assert!(matches!(outcome, HeadOutcome::TooLarge), "{outcome:?}");
+        drop(client);
     }
 
     #[tokio::test]
@@ -601,5 +618,22 @@ mod tests {
         assert_eq!(retry_after_seconds(Duration::from_millis(1)), 1);
         assert_eq!(retry_after_seconds(Duration::from_millis(1500)), 2);
         assert_eq!(retry_after_seconds(Duration::from_secs(3600)), 60);
+        assert_eq!(MIN_RESPONSE_RATE, 64 * 1024);
+        assert_eq!(
+            response_budget(0, Duration::from_secs(10), MIN_RESPONSE_RATE),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            response_budget(
+                MIN_RESPONSE_RATE,
+                Duration::from_secs(10),
+                MIN_RESPONSE_RATE
+            ),
+            Duration::from_secs(11)
+        );
+        assert_eq!(
+            response_budget(1024, Duration::from_secs(1), 1),
+            Duration::from_secs(1025)
+        );
     }
 }
