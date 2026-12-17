@@ -256,7 +256,10 @@ impl HubStore {
             let request = make().bearer_auth(token.as_str());
             let response = self.send(request, upload_bytes).await?;
             let status = response.status();
-            if status == reqwest::StatusCode::UNAUTHORIZED && !auth_retried {
+            if (status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN)
+                && !auth_retried
+            {
                 auth_retried = true;
                 let (fresh, gen) = self.refresh_token(Some(generation)).await?;
                 token = fresh;
