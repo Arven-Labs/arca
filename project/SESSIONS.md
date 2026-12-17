@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-16 — Sessão 198 (individual, só registro: P-50, releitura do `security-auditor` e correções I-A a I-E/sugestões; PR deste registro)
+
+- **Decisão do dono:** **opção A em I-A a I-E** e aplicação das correções de texto da releitura do `security-auditor` de 2026-12-16 (só leitura, sem crítico, 5 importantes e 8 sugestões).
+- **Feito:** ADR 0019 atualizado: I-A (`507` = cota com `StoreError::QuotaExceeded`; `503` = falha técnica da reserva com `Unavailable`; `Retry-After` nos dois); I-B (só JWT/EdDSA; `typ` é cabeçalho, não claim); I-C (`exp` reconferido na admissão antes de ler o corpo; tolerância de 60 s só para `nbf`/`iat`, `exp` estrito); I-D (`PrefixStore`, teste de chave fora do prefixo, linha defasada apagada); I-E (forma canônica do `account_id`/`sub` delegada ao P-08); sugestões (linha 15 corrigida, fonte da claim `cota`, S4 com rota/id/`Content-Length`/fechamento de conexão, chave por ambiente × rotação, log sem token, contrato do provedor de token no `HubStore`). P-50 atualizado. Nenhum código de produto.
+- **Não verificado:** nada executado; o `security-auditor` não releu o ADR depois destas edições (leu a versão `762d458`); os ajustes vieram de leitura do código e do ADR, sem teste; o **P-08 do arven** segue aberto e defasado (ainda aceita PASETO, `typ` como claim e "chave dedicada se possível").
+- **Aberto, seu:** o P-08 do arven (outro repo) e, depois dele, o início do código do P-50 no arca.
+- **Próximo (fonte lida: PENDING P-50 e ADR 0019):** atualizar o P-08 do arven com os requisitos do ADR 0019; só depois começar o código do P-50.
+- **Produto da vez (anchor):** nada (o arca não é o produto da vez).
+
 ### 2026-12-16 — Sessão 197 (individual, só registro: P-50, I3 e S1 a S6 decididos pela opção A; PR deste registro)
 
 - **Decisão do dono:** **opção A nos sete itens** do P-50 (I3 e S1 a S6), com tolerância de relógio de **60 s**. I3: `aud` e chave distintos por ambiente, chave dedicada obrigatória só a `arca-entitlement`. S1: `with_prefix` aceita só `acct-[0-9a-f]{64}/`. S2: ferramenta de exclusão revalida o prefixo antes de cada `delete` e recusa lista fora do padrão. S3: `account_id` imutável e nunca reutilizado. S4: ordem token (`401`) → escopo (`403`) → cota (`507`) → tamanho (`413`); `backup:ro` em `PUT` para no `403`. S5: `typ` = `arca-entitlement+jwt`, `kid` ausente = `401` sem chave padrão, tolerância 60 s com NTP, token/`Authorization` fora de log e de erro. S6: pior caso ~2 h 08 (não ~68 min), reconferir `exp` antes do `PUT` no S3, `LIST` no limite de taxa do provedor (aceito por ora).
