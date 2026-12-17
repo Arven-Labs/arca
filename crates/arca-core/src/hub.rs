@@ -94,6 +94,29 @@ impl HubStore {
         HubStore::build(base_url, token, true)
     }
 
+    /// Cria o store com um provedor de token (ADR 0019 §4.2): a primeira requisição e cada
+    /// `401` pedem um token novo a `provider`. Em `401`, o provedor deve forçar renovação e
+    /// devolver `Unavailable` para falha de rede/serviço ou `PermissionDenied` para recusa.
+    pub fn with_token_provider<F, Fut>(base_url: &str, _provider: F) -> Result<HubStore, HubError>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<String, StoreError>> + Send + 'static,
+    {
+        HubStore::build(base_url, "skel", false)
+    }
+
+    /// Como `with_token_provider`, mas aceita `http` em qualquer host (uma LAN sem TLS).
+    pub fn allow_insecure_http_with_token_provider<F, Fut>(
+        base_url: &str,
+        _provider: F,
+    ) -> Result<HubStore, HubError>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<String, StoreError>> + Send + 'static,
+    {
+        HubStore::build(base_url, "skel", true)
+    }
+
     fn build(base_url: &str, token: &str, insecure_ok: bool) -> Result<HubStore, HubError> {
         let url = reqwest::Url::parse(base_url).map_err(|_| HubError::InvalidUrl)?;
         let plain = match url.scheme() {
@@ -248,6 +271,12 @@ fn is_tls_failure(e: &reqwest::Error) -> bool {
         cause = err.source();
     }
     false
+}
+
+/// `Retry-After` de delta-seconds: inteiro entre 0 e 60 s; o resto (data, inválido, acima do
+/// teto) não faz o cliente esperar.
+fn parse_retry_after(_raw: Option<&str>) -> Option<Duration> {
+    None
 }
 
 /// Estado HTTP -> erro. `Ok(true)` = 2xx, `Ok(false)` = 404.
@@ -604,6 +633,299 @@ mod tests {
             );
             assert!(!request.path.contains(TOKEN));
         }
+    }
+
+    // ---------- provedor de token (ADR 0019 §4.2) ----------
+
+    #[tokio::test]
+    async fn provider_is_called_for_the_first_request_and_token_goes_in_the_bearer() {
+        let hub = TestHub::start().await;
+        hub.approve("t0");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let store = HubStore::with_token_provider(&hub.url, move || {
+            let c = c.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok("t0".to_string())
+            }
+        })
+        .unwrap();
+        let id = obj(ObjectKind::Blob, b"x").0;
+        assert_eq!(store.has(&id).await, Ok(false));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let seen = hub.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].authorization.as_deref(), Some("Bearer t0"));
+    }
+
+    #[tokio::test]
+    async fn a_401_with_a_provider_renews_once_and_repeats_the_same_request() {
+        let hub = TestHub::start().await;
+        hub.approve("t1");
+        hub.approve("t2");
+        hub.approve("t3");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let store = HubStore::with_token_provider(&hub.url, move || {
+            let c = c.clone();
+            async move {
+                let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(format!("t{n}"))
+            }
+        })
+        .unwrap();
+        let blob = obj(ObjectKind::Blob, b"conteudo");
+        assert_eq!(store.put(&blob.0, &blob.1).await, Ok(()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        hub.state.lock().unwrap().tokens.remove("t1");
+        let blob2 = obj(ObjectKind::Blob, b"outro");
+        store.put(&blob2.0, &blob2.1).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(hub.object_count(), 2);
+        let seen = hub.seen();
+        let last_two = &seen[seen.len() - 2..];
+        assert_eq!(last_two[0].authorization.as_deref(), Some("Bearer t1"));
+        assert_eq!(last_two[1].authorization.as_deref(), Some("Bearer t2"));
+        let path = format!("/arca/v1/objects/{}", blob2.0);
+        assert_eq!(last_two[0].path, path);
+        assert_eq!(last_two[1].path, path);
+
+        hub.state.lock().unwrap().tokens.remove("t2");
+        assert_eq!(store.get(&blob2.0).await, Ok(Some(blob2.1)));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_token_from_the_provider_is_refused_before_the_network() {
+        let hub = TestHub::start().await;
+        let id = obj(ObjectKind::Blob, b"x").0;
+        for bad in ["", "com espaço", "linha\n"] {
+            let bad = bad.to_string();
+            let store = HubStore::with_token_provider(&hub.url, move || {
+                let bad = bad.clone();
+                async move { Ok(bad) }
+            })
+            .unwrap();
+            assert_eq!(
+                store.get(&id).await,
+                Err(StoreError::Unavailable(io::ErrorKind::InvalidData)),
+                "{bad:?}"
+            );
+        }
+        assert!(hub.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn provider_errors_are_propagated() {
+        let hub = TestHub::start().await;
+        let id = obj(ObjectKind::Blob, b"x").0;
+        for erro in [
+            StoreError::Unavailable(io::ErrorKind::TimedOut),
+            StoreError::Unavailable(io::ErrorKind::PermissionDenied),
+        ] {
+            let esperado = erro.clone();
+            let store = HubStore::with_token_provider(&hub.url, move || {
+                let erro = erro.clone();
+                async move { Err::<String, StoreError>(erro) }
+            })
+            .unwrap();
+            assert_eq!(store.get(&id).await, Err(esperado));
+        }
+        assert!(hub.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_401s_renew_only_once() {
+        let hub = TestHub::start().await;
+        hub.approve("t1");
+        hub.approve("t2");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let store = HubStore::with_token_provider(&hub.url, move || {
+            let c = c.clone();
+            async move {
+                let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok(format!("t{n}"))
+            }
+        })
+        .unwrap();
+        let blob = obj(ObjectKind::Blob, b"x");
+        assert_eq!(store.put(&blob.0, &blob.1).await, Ok(()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        hub.state.lock().unwrap().tokens.remove("t1");
+        let (got, has) = tokio::join!(store.get(&blob.0), store.has(&blob.0));
+        assert_eq!(got, Ok(Some(blob.1)));
+        assert_eq!(has, Ok(true));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "renovou mais de uma vez");
+    }
+
+    #[tokio::test]
+    async fn a_second_401_is_permission_denied_without_repeating_again() {
+        let hub = TestHub::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let store = HubStore::with_token_provider(&hub.url, move || {
+            let c = c.clone();
+            async move {
+                let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(format!("desconhecido-{n}"))
+            }
+        })
+        .unwrap();
+        let id = obj(ObjectKind::Blob, b"x").0;
+        assert_eq!(
+            store.get(&id).await,
+            Err(StoreError::Unavailable(io::ErrorKind::PermissionDenied))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(hub.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_403_does_not_call_the_provider_and_is_permission_denied() {
+        let hub = TestHub::start().await;
+        hub.set_access("pendente", Access::Pending);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let store = HubStore::with_token_provider(&hub.url, move || {
+            let c = c.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok("pendente".to_string())
+            }
+        })
+        .unwrap();
+        let id = obj(ObjectKind::Blob, b"x").0;
+        assert_eq!(
+            store.get(&id).await,
+            Err(StoreError::Unavailable(io::ErrorKind::PermissionDenied))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hub.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn provider_constructors_validate_the_url_and_insecure_http() {
+        let provider = || async { Ok("t".to_string()) };
+        assert_eq!(
+            HubStore::with_token_provider("not a url", provider).unwrap_err(),
+            HubError::InvalidUrl
+        );
+        assert_eq!(
+            HubStore::with_token_provider("http://hub.example.com", provider).unwrap_err(),
+            HubError::InsecureUrl
+        );
+        assert!(HubStore::allow_insecure_http_with_token_provider(
+            "http://hub.example.com",
+            provider
+        )
+        .is_ok());
+    }
+
+    // ---------- cota e Retry-After ----------
+
+    #[tokio::test]
+    async fn a_507_is_quota_exceeded_and_not_retried_without_retry_after() {
+        let (hub, store) = setup().await;
+        hub.state.lock().unwrap().force_status = Some(507);
+        let blob = obj(ObjectKind::Blob, b"x");
+        assert_eq!(
+            store.put(&blob.0, &blob.1).await,
+            Err(StoreError::QuotaExceeded)
+        );
+        assert_eq!(store.get(&blob.0).await, Err(StoreError::QuotaExceeded));
+        assert_eq!(store.has(&blob.0).await, Err(StoreError::QuotaExceeded));
+        assert_eq!(
+            store.list(ObjectKind::Blob).await,
+            Err(StoreError::QuotaExceeded)
+        );
+        assert_eq!(hub.seen().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_507_with_retry_after_zero_repeats_once() {
+        let (hub, store) = setup().await;
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.force_status = Some(507);
+            state.force_retry_after = Some("0".to_string());
+        }
+        let id = obj(ObjectKind::Blob, b"x").0;
+        assert_eq!(store.get(&id).await, Err(StoreError::QuotaExceeded));
+        assert_eq!(hub.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_503_with_retry_after_zero_repeats_once_as_unavailable() {
+        let (hub, store) = setup().await;
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.force_status = Some(503);
+            state.force_retry_after = Some("0".to_string());
+        }
+        let id = obj(ObjectKind::Blob, b"x").0;
+        assert!(matches!(
+            store.get(&id).await,
+            Err(StoreError::Unavailable(_))
+        ));
+        assert_eq!(hub.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn retry_after_one_second_waits_before_repeating() {
+        let (hub, store) = setup().await;
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.force_status = Some(503);
+            state.force_retry_after = Some("1".to_string());
+            state.log.clear();
+        }
+        let id = obj(ObjectKind::Blob, b"x").0;
+        let started = Instant::now();
+        assert!(matches!(
+            store.get(&id).await,
+            Err(StoreError::Unavailable(_))
+        ));
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(hub.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_or_above_cap_retry_after_does_not_repeat() {
+        for value in ["61", "abc", "Wed, 21 Oct 2026 07:28:00 GMT"] {
+            let (hub, store) = setup().await;
+            {
+                let mut state = hub.state.lock().unwrap();
+                state.force_status = Some(507);
+                state.force_retry_after = Some(value.to_string());
+            }
+            let id = obj(ObjectKind::Blob, b"x").0;
+            assert_eq!(
+                store.get(&id).await,
+                Err(StoreError::QuotaExceeded),
+                "{value}"
+            );
+            assert_eq!(hub.seen().len(), 1, "{value}");
+        }
+    }
+
+    #[test]
+    fn parse_retry_after_accepts_only_delta_seconds_up_to_the_cap() {
+        assert_eq!(parse_retry_after(Some("0")), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after(Some("1")), Some(Duration::from_secs(1)));
+        assert_eq!(parse_retry_after(Some("60")), Some(Duration::from_secs(60)));
+        assert_eq!(parse_retry_after(Some("61")), None);
+        assert_eq!(parse_retry_after(Some("abc")), None);
+        assert_eq!(parse_retry_after(Some("-1")), None);
+        assert_eq!(parse_retry_after(None), None);
     }
 
     // ---------- rede ----------
