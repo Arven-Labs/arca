@@ -1,0 +1,22 @@
+[package]
+name = "arca-gateway"
+version = "0.0.0"
+description = "Gateway hospedado do contrato /arca/v1/ sobre S3 (ADR 0019)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# Token de entitlement (ADR 0019 item 4, ADR 0009 do arven): JWT/EdDSA, chave pública crua
+# de 32 bytes. `aws_lc_rs` reusa o provedor que o `object_store` já compila no workspace;
+# `use_pem` fica fora (chave crua, sem ASN.1/PEM).
+jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["aws_lc_rs"] }
+base64 = "0.23.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"

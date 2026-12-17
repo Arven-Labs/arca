@@ -39,9 +39,10 @@ jobs:
       - name: Test
         run: cargo test --workspace --all-features --locked
 
-  # Versão mínima do Rust (`rust-version` do Cargo.toml, medida em 2026-11-01: 1.88 por causa de
-  # `sha2` 0.11 e de `slice::as_chunks`). Só compila a biblioteca; os testes usam APIs mais
-  # novas e rodam no job `rust`. Se uma dependência subir o mínimo, este job vermelho avisa.
+  # Versão mínima do Rust (`rust-version` do Cargo.toml): 1.89 (subiu de 1.88 em 2026-12-17,
+  # P-50 fatia 3: o `rusqlite 0.44.0` do `arca-gateway` exige 1.89; antes 1.88 por `sha2` 0.11 e
+  # `slice::as_chunks`). Só compila a biblioteca; os testes usam APIs mais novas e rodam no job
+  # `rust`. Se uma dependência subir o mínimo, este job vermelho avisa.
   msrv:
     runs-on: ubuntu-24.04
     steps:
@@ -50,11 +51,11 @@ jobs:
 
       - name: Toolchain
         run: |
-          rustup toolchain install 1.88.0 --profile minimal
-          rustc +1.88.0 --version
+          rustup toolchain install 1.89.0 --profile minimal
+          rustc +1.89.0 --version
 
       - name: Check
-        run: cargo +1.88.0 check --workspace --all-features --locked
+        run: cargo +1.89.0 check --workspace --all-features --locked
 
   # Advisories do RustSec contra o Cargo.lock. A ferramenta é compilada do crates.io
   # numa versão fixa (sem ação de terceiros); o custo é alguns minutos por execução.

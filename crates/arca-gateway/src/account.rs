@@ -1,0 +1,45 @@
+//! Identificador de conta do arven (P-08 do arven, ADR 0009 do arven): UUID v7 em forma
+//! canônica. O gateway não normaliza nem aceita duas formas: o `sha256` do prefixo
+//! `acct-<hex>/` é calculado sobre os bytes UTF-8 exatos desta forma.
+
+use std::fmt;
+
+/// `account_id` interno do arven, já validado como UUID v7 canônico.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AccountId(String);
+
+impl AccountId {
+    /// Aceita só a forma canônica: 36 caracteres ASCII, hex minúsculos, hífens nas posições
+    /// 8, 13, 18 e 23, versão 7 (posição 14) e variante RFC 4122 (posição 19 em `8`, `9`, `a`
+    /// ou `b`). Qualquer outra forma (maiúsculas, chaves, URN, outra versão/variante, tamanho
+    /// diferente) é `None`: não há normalização.
+    pub fn parse(text: &str) -> Option<AccountId> {
+        let bytes = text.as_bytes();
+        if bytes.len() != 36 {
+            return None;
+        }
+        for (index, &byte) in bytes.iter().enumerate() {
+            let valid = match index {
+                8 | 13 | 18 | 23 => byte == b'-',
+                14 => byte == b'7',
+                19 => matches!(byte, b'8' | b'9' | b'a' | b'b'),
+                _ => byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'),
+            };
+            if !valid {
+                return None;
+            }
+        }
+        Some(AccountId(text.to_string()))
+    }
+
+    /// Os bytes UTF-8 exatos da forma canônica.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for AccountId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}

@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/arca-core"]
+members = ["crates/arca-core", "crates/arca-gateway"]
 
 [workspace.package]
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/Arven-Labs/arca"
 
