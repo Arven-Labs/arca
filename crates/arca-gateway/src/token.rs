@@ -313,7 +313,7 @@ impl Verifier {
         if agora >= claims.exp {
             return Err(Recusa::Expired);
         }
-        if claims.exp > agora.saturating_add(MAX_LIFETIME_SECS) {
+        if claims.exp >= agora.saturating_add(MAX_LIFETIME_SECS) {
             return Err(Recusa::TooLongLived);
         }
         check_leeway("nbf", claims.nbf, agora)?;
