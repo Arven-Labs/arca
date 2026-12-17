@@ -435,9 +435,9 @@ mod tests {
     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let _ = tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             let _ = gateway.serve(listener).await;
-        });
+        }));
         addr
     }
 
@@ -1100,11 +1100,7 @@ mod tests {
         let mut buf = Vec::new();
         let read =
             tokio::time::timeout(Duration::from_millis(500), second.read_to_end(&mut buf)).await;
-        let closed_or_empty = match read {
-            Ok(Ok(0)) => true,
-            Ok(Err(_)) => true,
-            _ => false,
-        };
+        let closed_or_empty = matches!(read, Ok(Ok(0)) | Ok(Err(_)));
         assert!(
             closed_or_empty,
             "segunda conexão deveria ser recusada; leu {:?}",
@@ -1236,7 +1232,7 @@ mod tests {
         );
         let blocked = send_ok(addr, &request("GET", &url(&id), Some(&rw), &[])).await;
         assert_eq!(blocked.status, 429);
-        assert!(blocked.headers.get("retry-after").is_some());
+        assert!(blocked.headers.contains_key("retry-after"));
     }
 
     #[tokio::test]
