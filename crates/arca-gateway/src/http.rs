@@ -80,7 +80,7 @@ async fn read_head_inner<S: AsyncRead + Unpin>(stream: &mut S) -> HeadOutcome {
                 Err(HeadProblem::Malformed) => HeadOutcome::Malformed,
             };
         }
-        if raw.len() > MAX_HEAD_BYTES {
+        if raw.len() > MAX_HEAD_BYTES * 2 {
             return HeadOutcome::TooLarge;
         }
         match stream.read(&mut chunk).await {
