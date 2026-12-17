@@ -10,7 +10,7 @@ use crate::account::AccountId;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use jsonwebtoken::crypto::CryptoProvider;
-use jsonwebtoken::{decode_header, Algorithm, DecodingKey, Header};
+use jsonwebtoken::{Algorithm, DecodingKey, Header};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt;
@@ -25,6 +25,12 @@ pub const MAX_LIFETIME_SECS: u64 = 3600;
 pub const CLOCK_LEEWAY_SECS: u64 = 60;
 /// Teto do `kid` na configuração (o token já tem teto próprio).
 pub const MAX_KID_BYTES: usize = 128;
+
+/// Parâmetros de cabeçalho JOSE que este gateway não usa e recusa pela presença, mesmo que o
+/// valor seja `null` (`Option` do `jsonwebtoken` transformaria `null` em ausente).
+const FORBIDDEN_HEADER_FIELDS: [&str; 10] = [
+    "crit", "b64", "jwk", "jku", "x5u", "x5c", "x5t", "x5t#S256", "enc", "zip",
+];
 
 /// Escopo do token (`scope` na claim).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,9 +159,9 @@ fn is_b64url(segment: &str) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Três segmentos base64url sem padding, separados por ponto; devolve payload, assinatura e
-/// os bytes exatos assinados (`cabeçalho.payload`).
-fn split_token(token: &str) -> Result<(&str, &str, &str), Recusa> {
+/// Três segmentos base64url sem padding, separados por ponto; devolve cabeçalho, payload,
+/// assinatura e os bytes exatos assinados (`cabeçalho.payload`).
+fn split_token(token: &str) -> Result<(&str, &str, &str, &str), Recusa> {
     let mut parts = token.split('.');
     let (Some(header), Some(payload), Some(signature), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -168,7 +174,7 @@ fn split_token(token: &str) -> Result<(&str, &str, &str), Recusa> {
         }
     }
     let signing_input_len = header.len() + 1 + payload.len();
-    Ok((payload, signature, &token[..signing_input_len]))
+    Ok((header, payload, signature, &token[..signing_input_len]))
 }
 
 impl Verifier {
@@ -219,9 +225,25 @@ impl Verifier {
         if token.len() > MAX_TOKEN_BYTES {
             return Err(Recusa::TooLong);
         }
-        let (payload_b64, signature_b64, signing_input) = split_token(token)?;
-        // `decode_header` recebe o token inteiro (ele mesmo separa os três segmentos).
-        let header = decode_header(token).map_err(|_| Recusa::BadHeader)?;
+        let (header_b64, payload_b64, signature_b64, signing_input) = split_token(token)?;
+        let header_bytes = URL_SAFE_NO_PAD
+            .decode(header_b64)
+            .map_err(|_| Recusa::BadHeader)?;
+        let header_json: serde_json::Value =
+            serde_json::from_slice(&header_bytes).map_err(|_| Recusa::BadHeader)?;
+        // A presença de `crit`/`b64`/`jwk`/... é recusada antes do `Header` do jsonwebtoken:
+        // lá um valor `null` viraria `None` e passaria. O `Header` já descartado aqui é o
+        // `from_encoded_unchecked` que o `decode_header` usaria (sem checar `crit`/`b64`).
+        if let Some(object) = header_json.as_object() {
+            for name in FORBIDDEN_HEADER_FIELDS {
+                if object.contains_key(name) {
+                    return Err(Recusa::BadHeader);
+                }
+            }
+        } else {
+            return Err(Recusa::BadHeader);
+        }
+        let header: Header = serde_json::from_value(header_json).map_err(|_| Recusa::BadHeader)?;
         self.check_header(&header)?;
         let kid = header.kid.as_deref().ok_or(Recusa::BadHeader)?;
         let key = self.keys.get(kid).ok_or(Recusa::UnknownKey)?;
@@ -243,9 +265,8 @@ impl Verifier {
         self.validate_claims(claims, agora)
     }
 
-    /// Confere o cabeçalho JOSE depois de decodificado. `decode_header` usa o parser não
-    /// checado do `jsonwebtoken` (`crit`/`b64` não são validados lá), então tudo o que o ADR
-    /// 0009 recusa é recusado aqui.
+    /// Confere o cabeçalho JOSE depois de decodificado (defesa em profundidade sobre a
+    /// checagem dos parâmetros proibidos no JSON cru feita em `verify`).
     fn check_header(&self, header: &Header) -> Result<(), Recusa> {
         if header.alg != Algorithm::EdDSA {
             return Err(Recusa::BadHeader);
@@ -266,7 +287,6 @@ impl Verifier {
             || header.x5c.is_some()
             || header.x5t.is_some()
             || header.x5t_s256.is_some()
-            || header.extras.inner().contains_key("b64")
         {
             return Err(Recusa::BadHeader);
         }

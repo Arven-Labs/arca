@@ -129,10 +129,15 @@ fn valid_token_returns_entitlement_and_time_boundaries_pass() {
     assert!(verifier().verify(&token, NOW).is_ok());
 
     // Conta cancelada: `backup:ro` com cota 0 é um token válido.
-    let token = token_with_claim("scope", json!("backup:ro"));
+    let mut payload = claims(NOW);
+    payload["scope"] = json!("backup:ro");
+    payload["cota"] = json!(0);
+    let token = token_from(&default_header(), &payload, PRIV1);
     let entitlement = verifier().verify(&token, NOW).unwrap();
     assert_eq!(entitlement.scope, Scope::BackupRo);
+    assert_eq!(entitlement.cota, 0);
     assert!(!entitlement.scope.can_write());
+    assert!(!format!("{entitlement:?}").contains(SUB));
 }
 
 #[test]
@@ -187,6 +192,9 @@ fn header_is_checked_strictly() {
     let mut no_typ = default_header();
     let _ = no_typ.as_object_mut().unwrap().remove("typ");
     cases.push(("sem typ", no_typ, Recusa::BadHeader));
+    let mut no_alg = default_header();
+    let _ = no_alg.as_object_mut().unwrap().remove("alg");
+    cases.push(("sem alg", no_alg, Recusa::BadHeader));
     let mut hs256 = default_header();
     hs256["alg"] = json!("HS256");
     cases.push(("alg HS256", hs256, Recusa::BadHeader));
@@ -211,12 +219,20 @@ fn header_is_checked_strictly() {
         ("x5t#S256", "x5t#S256", json!("abc")),
         ("crit vazio", "crit", json!([])),
         ("crit não vazio", "crit", json!(["exp"])),
-        ("b64", "b64", json!(false)),
+        ("b64 falso", "b64", json!(false)),
+        ("b64 verdadeiro", "b64", json!(true)),
         ("enc", "enc", json!("A128GCM")),
         ("zip", "zip", json!("DEF")),
     ] {
         let mut header = default_header();
         header[key] = value;
+        cases.push((name, header, Recusa::BadHeader));
+    }
+    for name in [
+        "crit", "b64", "jwk", "jku", "x5u", "x5c", "x5t", "x5t#S256", "enc", "zip",
+    ] {
+        let mut header = default_header();
+        header[name] = Value::Null;
         cases.push((name, header, Recusa::BadHeader));
     }
 
@@ -252,15 +268,30 @@ fn signature_must_match_exact_signing_input() {
     let header_b64 = token.split('.').next().unwrap();
     let tampered = format!("{header_b64}.{other_payload}.{signature}");
     assert_eq!(expect_err(&tampered, NOW), Recusa::BadSignature);
+
+    // A assinatura é conferida antes de decodificar/validar as claims: token expirado ou
+    // com payload inválido assinado com a chave errada dá BadSignature, não Expired/BadPayload.
+    let mut expired = claims(NOW);
+    expired["exp"] = json!(NOW);
+    let expired_wrong_key = token_from(&default_header(), &expired, PRIV2);
+    assert_eq!(expect_err(&expired_wrong_key, NOW), Recusa::BadSignature);
+    let malformed_wrong_key = sign_segments(
+        &URL_SAFE_NO_PAD.encode(default_header().to_string().as_bytes()),
+        &URL_SAFE_NO_PAD.encode(b"nao e json"),
+        PRIV2,
+    );
+    assert_eq!(expect_err(&malformed_wrong_key, NOW), Recusa::BadSignature);
 }
 
 #[test]
 fn malformed_shapes_are_refused() {
     let too_long = "a".repeat(MAX_TOKEN_BYTES + 1);
+    let exact_cap = "a".repeat(MAX_TOKEN_BYTES);
     let header_b64 = URL_SAFE_NO_PAD.encode(default_header().to_string().as_bytes());
     let payload_b64 = URL_SAFE_NO_PAD.encode(claims(NOW).to_string().as_bytes());
     let header_not_json =
         sign_segments(&URL_SAFE_NO_PAD.encode(b"nao e json"), &payload_b64, PRIV1);
+    let header_not_object = sign_segments(&URL_SAFE_NO_PAD.encode(b"[]"), &payload_b64, PRIV1);
     let payload_not_json =
         sign_segments(&header_b64, &URL_SAFE_NO_PAD.encode(b"nao e json"), PRIV1);
     let mut missing_exp = claims(NOW);
@@ -291,14 +322,22 @@ fn malformed_shapes_are_refused() {
             "A.YQ.YQ".to_string(),
             Recusa::Malformed,
         ),
+        (
+            "no teto exato, um segmento só",
+            exact_cap,
+            Recusa::Malformed,
+        ),
         ("acima do teto", too_long, Recusa::TooLong),
         ("cabeçalho não JSON", header_not_json, Recusa::BadHeader),
+        ("cabeçalho não objeto", header_not_object, Recusa::BadHeader),
         ("payload não JSON", payload_not_json, Recusa::BadPayload),
         (
             "sem exp",
             token_from(&default_header(), &missing_exp, PRIV1),
             Recusa::BadPayload,
         ),
+        ("sem nbf", token_without_claim("nbf"), Recusa::BadPayload),
+        ("sem iat", token_without_claim("iat"), Recusa::BadPayload),
         (
             "exp float",
             token_from(&default_header(), &float_exp, PRIV1),
@@ -366,9 +405,15 @@ fn claims_are_strict() {
     check("sem aud", &token_without_claim("aud"), Recusa::BadPayload);
     check("sem sub", &token_without_claim("sub"), Recusa::BadPayload);
 
+    let mut wrong_hyphen = SUB.as_bytes().to_vec();
+    wrong_hyphen.swap(7, 8);
     let sub_cases = [
         ("maiúsculo", SUB.to_uppercase()),
         ("sem hífens", SUB.replace('-', "")),
+        (
+            "hífen fora do lugar",
+            String::from_utf8(wrong_hyphen).unwrap(),
+        ),
         ("versão 4", SUB.replacen("7d2e", "4d2e", 1)),
         ("variante c", SUB.replacen("8a3f", "ca3f", 1)),
         ("curto", SUB[..35].to_string()),
@@ -381,11 +426,26 @@ fn claims_are_strict() {
             Recusa::BadClaim("sub"),
         );
     }
+    check(
+        "sub array",
+        &token_with_claim("sub", json!([SUB])),
+        Recusa::BadPayload,
+    );
+    check(
+        "sub número",
+        &token_with_claim("sub", json!(42)),
+        Recusa::BadPayload,
+    );
 
     check(
         "scope desconhecido",
         &token_with_claim("scope", json!("admin")),
         Recusa::BadClaim("scope"),
+    );
+    check(
+        "scope array",
+        &token_with_claim("scope", json!(["backup:rw"])),
+        Recusa::BadPayload,
     );
     check(
         "sem scope",
@@ -417,11 +477,17 @@ fn claims_are_strict() {
 fn account_id_parser_accepts_only_canonical_uuid_v7() {
     let valid = [
         "0190f3a2-7c1b-7d2e-8a3f-4b5c6d7e8f90",
+        "0190f3a2-7c1b-7d2e-9a3f-4b5c6d7e8f90",
+        "0190f3a2-7c1b-7d2e-aa3f-4b5c6d7e8f90",
         "0190f3a2-7c1b-7d2e-b93f-4b5c6d7e8f90",
     ];
     for text in valid {
         let parsed = AccountId::parse(text).expect("UUID v7 canônico");
         assert_eq!(parsed.as_str(), text);
+        assert!(
+            !format!("{parsed:?}").contains(text),
+            "Debug do AccountId não pode mostrar o sub"
+        );
     }
     let invalid = [
         "",
@@ -511,4 +577,30 @@ fn recusa_display_does_not_echo_token_or_subject() {
     assert!(!text.contains(&token));
     assert!(!text.contains(SUB));
     assert!(!text.contains("k1"));
+
+    let variants = [
+        Recusa::TooLong,
+        Recusa::Malformed,
+        Recusa::BadHeader,
+        Recusa::UnknownKey,
+        Recusa::BadSignature,
+        Recusa::BadPayload,
+        Recusa::BadIssuer,
+        Recusa::BadAudience,
+        Recusa::BadClaim("sub"),
+        Recusa::Expired,
+        Recusa::TooLongLived,
+        Recusa::ClockSkew {
+            claim: "nbf",
+            delta_secs: 61,
+        },
+    ];
+    let mut failures = Vec::new();
+    for recusa in variants {
+        let text = recusa.to_string();
+        if text.is_empty() || text.contains(SUB) || text.contains("k1") || text.contains(&token) {
+            failures.push(format!("{recusa:?} -> {text:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }

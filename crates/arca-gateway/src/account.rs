@@ -4,9 +4,16 @@
 
 use std::fmt;
 
-/// `account_id` interno do arven, já validado como UUID v7 canônico.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// `account_id` interno do arven, já validado como UUID v7 canônico. `Debug` é redigido:
+/// não logue o `sub` cru (o operador vê o prefixo `acct-<sha256>/`, não a conta).
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct AccountId(String);
+
+impl fmt::Debug for AccountId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AccountId(\"<redacted>\")")
+    }
+}
 
 impl AccountId {
     /// Aceita só a forma canônica: 36 caracteres ASCII, hex minúsculos, hífens nas posições
