@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-16 — Sessão 195 (individual, só registro: P-50, C1 e I1 decididos; arca#531)
+
+- **Decisões do dono:** C1 pela **opção A** (provedor de token no `HubStore`: em `401` renova e repete aquela requisição uma vez com os mesmos bytes/id, sem recriar o `HubStore` nem repetir o ciclo); I1 pela **opção A** (reserva de cota antes do `PUT`: linha pendente no SQLite; `503` sem reserva; `PUT` falhou desfaz; ok confirma; substitui o *hold* só com dinheiro; a reconciliação da pendente fica para o código). **C1 conferido no código em `origin/main` `58c0b5b`:** `seal` sorteia nonce novo (`crypto.rs:146`), `put` com `?` aborta o snapshot (`engine.rs:1394`) e o token fica fixo no `HubStore` (`hub.rs:51`). I1 é de desenho (o `arca-gateway` não existe), lido no item 6 do ADR e no P-50.
+- **Feito:** ADR 0019 (itens 6 e §4.2/cliente, linha de pendências) e P-50 atualizados com as duas decisões; nenhum código de produto. PR #531, CI `Rust` verde em `065c0ce` (run `49952379094`).
+- **Não verificado:** o `security-auditor` não releu o ADR depois desta edição (segue pré-requisito antes de código, P-50); o P-08 do arven (formato do token) segue aberto; nada executado.
+- **Aberto, seu:** I2, I3 e S1 a S6 do P-50; o P-08 no arven (outro repo); antes de código do P-50, `security-auditor` relê o ADR e o arven fixa o token.
+- **Próximo (fonte lida: PENDING P-50 e ADR 0019, itens 4, 6 e 8):** nada de código do P-50 sem a decisão do arven (P-08) e a releitura do auditor; I2, I3 e S1 a S6 seguem a decidir.
+- **Produto da vez (anchor):** nada (o arca não é o produto da vez).
+
 ### 2026-12-15 — Sessão 194 (individual, só registro: auditoria do ADR 0019 e correção do "sem item" do arven)
 
 - **Feito:** `security-auditor` leu o ADR 0019 (só leitura, nada executado) e deu 1 crítico, 3 importantes e 6 sugestões; entraram no P-50 com a marca de o que eu conferi e o que não. **Conferido por mim, no `origin/main` do arca:** o C1 (`crypto.rs:146`, `engine.rs:1313-1316` e `1393-1394`, `hub.rs:51`). I1, I2, I3 e S1 a S6: **não conferidos**, só repassados.
