@@ -399,7 +399,7 @@ fn parse_retry_after(raw: Option<&str>) -> Option<Duration> {
         return None;
     }
     let secs: u64 = raw.parse().ok()?;
-    if secs > 60 {
+    if secs >= 60 {
         return None;
     }
     Some(Duration::from_secs(secs))
