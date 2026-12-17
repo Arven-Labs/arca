@@ -107,6 +107,7 @@ pub struct Ledger {
     max_objects: u64,
 }
 
+#[allow(dead_code)]
 fn kind_name(kind: ObjectKind) -> &'static str {
     match kind {
         ObjectKind::Blob => "blob",
@@ -141,6 +142,7 @@ impl Ledger {
         })
     }
 
+    #[allow(dead_code)]
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, LedgerError> {
         self.conn.lock().map_err(|_| LedgerError::Failed)
     }
@@ -700,7 +702,7 @@ mod tests {
         assert_eq!(reserved, 3);
         assert_eq!(refused, 5);
         let (sum, count) = raw_usage(&ledger, &label);
-        assert_eq!(sum, i64::from(quota));
+        assert_eq!(sum, i64::try_from(quota).unwrap());
         assert_eq!(count, 3);
     }
 
