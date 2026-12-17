@@ -480,8 +480,22 @@ impl Ledger {
         Ok(report)
     }
 
-    pub fn purge_account(&self, _label: &AccountLabel) -> Result<u64, LedgerError> {
-        Ok(0)
+    /// Apaga todas as linhas da conta `label` (`pending` e `committed`), zerando total e
+    /// contagem dessa conta, e devolve quantas linhas foram removidas. Transação
+    /// `BEGIN IMMEDIATE`; repetir é idempotente. Não toca nas outras contas.
+    pub fn purge_account(&self, label: &AccountLabel) -> Result<u64, LedgerError> {
+        let mut guard = self.lock()?;
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| LedgerError::Failed)?;
+        let removed = tx
+            .execute(
+                "DELETE FROM objects WHERE account_label = ?1",
+                params![label.as_str()],
+            )
+            .map_err(|_| LedgerError::Failed)?;
+        tx.commit().map_err(|_| LedgerError::Failed)?;
+        u64::try_from(removed).map_err(|_| LedgerError::Failed)
     }
 }
 

@@ -13,11 +13,14 @@
 //! das variáveis do gateway, e `Debug` da configuração não mostra segredo. O gateway continua
 //! sem permissão de apagar.
 
-use crate::account::AccountLabel;
-use futures_util::Stream;
-use object_store::ObjectStore;
+use crate::account::{AccountId, AccountLabel};
+use futures_util::{Stream, StreamExt};
+use object_store::aws::AmazonS3Builder;
+use object_store::path::Path;
+use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, RetryConfig};
 use std::fmt;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,7 +51,7 @@ pub enum PurgeConfigError {
 /// Configuração própria do `arca-gateway-purge` (sem ler as variáveis do gateway). `Debug`
 /// redigido: não mostra endpoint, bucket, credencial nem caminho.
 pub struct PurgeConfig {
-    pub ledger_path: std::path::PathBuf,
+    pub ledger_path: PathBuf,
     pub endpoint: String,
     pub region: String,
     pub bucket: String,
@@ -104,7 +107,6 @@ pub trait PurgeStore {
 /// Adaptador do `object_store` direto (ADR 0019 item 7: a ferramenta usa o cliente S3 sem
 /// passar pelo `S3Store::delete`, que continua `Unsupported`).
 pub struct ObjectStorePurge {
-    #[allow(dead_code)]
     store: Arc<dyn ObjectStore>,
 }
 
@@ -117,58 +119,152 @@ impl ObjectStorePurge {
 impl PurgeStore for ObjectStorePurge {
     fn list_keys<'a>(
         &'a self,
-        _label: &'a AccountLabel,
+        label: &'a AccountLabel,
     ) -> Pin<Box<dyn Stream<Item = Result<String, PurgeError>> + Send + 'a>> {
-        Box::pin(futures_util::stream::empty())
+        let prefix = Path::from(label.as_str().trim_end_matches('/'));
+        let stream = self.store.list(Some(&prefix));
+        Box::pin(stream.map(|item| match item {
+            Ok(meta) => Ok(meta.location.as_ref().to_string()),
+            Err(_) => Err(PurgeError::Storage),
+        }))
     }
 
     fn delete_key<'a>(
         &'a self,
-        _key: &'a str,
+        key: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), PurgeError>> + Send + 'a>> {
-        Box::pin(std::future::ready(Ok(())))
+        let store = Arc::clone(&self.store);
+        Box::pin(async move {
+            let path = Path::parse(key).map_err(|_| PurgeError::Storage)?;
+            match store.delete(&path).await {
+                Ok(()) => Ok(()),
+                Err(object_store::Error::NotFound { .. }) => Ok(()),
+                Err(_) => Err(PurgeError::Storage),
+            }
+        })
     }
 }
 
 /// Só `acct-<64 hex>/` do alvo + `(blob|manifest)/` + 64 hex minúsculos, exatamente.
-pub fn is_valid_key(_key: &str, _label: &AccountLabel) -> bool {
-    true
+pub fn is_valid_key(key: &str, label: &AccountLabel) -> bool {
+    let Some(rest) = key.strip_prefix(label.as_str()) else {
+        return false;
+    };
+    let Some((kind, hash)) = rest.split_once('/') else {
+        return false;
+    };
+    matches!(kind, "blob" | "manifest")
+        && hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
 /// Deriva o rótulo da conta alvo do `account_id` canônico (UUID v7); qualquer outra forma é
 /// recusada sem normalização.
-pub fn label_from_account_id(_text: &str) -> Option<AccountLabel> {
-    None
+pub fn label_from_account_id(text: &str) -> Option<AccountLabel> {
+    AccountId::parse(text).map(|id| AccountLabel::of(&id))
 }
 
 /// A linha digitada na confirmação precisa ser exatamente o `account_id`, tolerando só o
 /// fim de linha (`\n`/`\r\n`) que o terminal acrescenta.
-pub fn confirmation_matches(_line: &str, _account_id: &str) -> bool {
-    true
+pub fn confirmation_matches(line: &str, account_id: &str) -> bool {
+    line.trim_end_matches(|c| c == '\r' || c == '\n') == account_id
 }
 
 /// Primeira passada: lista e valida todas as chaves sob o prefixo da conta, sem apagar nada.
 pub async fn scan_account<S: PurgeStore + ?Sized>(
-    _store: &S,
-    _label: &AccountLabel,
+    store: &S,
+    label: &AccountLabel,
 ) -> Result<u64, PurgeError> {
-    Ok(0)
+    let mut stream = store.list_keys(label);
+    let mut scanned = 0u64;
+    while let Some(item) = stream.next().await {
+        let key = item?;
+        if !is_valid_key(&key, label) {
+            return Err(PurgeError::InvalidKey);
+        }
+        scanned += 1;
+    }
+    Ok(scanned)
 }
 
 /// Fluxo completo: primeira passada valida e conta, `confirm(scanned)` decide se segue,
 /// segunda passada revalida cada chave antes do `delete`, e só então `cleanup` apaga as
 /// linhas do ledger (S3 → SQLite).
 pub async fn purge_account<S: PurgeStore + ?Sized, F, C>(
-    _store: &S,
-    _label: &AccountLabel,
-    _confirm: F,
-    _cleanup: C,
+    store: &S,
+    label: &AccountLabel,
+    confirm: F,
+    cleanup: C,
 ) -> Result<PurgeReport, PurgeError>
 where
     F: FnOnce(u64) -> bool,
     C: FnOnce() -> Result<u64, PurgeError>,
 {
-    Ok(PurgeReport::default())
+    let scanned = scan_account(store, label).await?;
+    if !confirm(scanned) {
+        return Err(PurgeError::NotConfirmed);
+    }
+    let mut deleted = 0u64;
+    {
+        let mut stream = store.list_keys(label);
+        while let Some(item) = stream.next().await {
+            let key = item?;
+            if !is_valid_key(&key, label) {
+                return Err(PurgeError::InvalidKey);
+            }
+            store.delete_key(&key).await?;
+            deleted += 1;
+        }
+    }
+    let ledger_rows = cleanup()?;
+    Ok(PurgeReport {
+        scanned,
+        deleted,
+        ledger_rows,
+    })
+}
+
+fn required<F: Fn(&str) -> Option<String>>(
+    lookup: &F,
+    key: &str,
+) -> Result<String, PurgeConfigError> {
+    let value = lookup(key).ok_or(PurgeConfigError::InvalidSetting)?;
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(PurgeConfigError::InvalidSetting);
+    }
+    Ok(value)
+}
+
+fn optional_bool<F: Fn(&str) -> Option<String>>(
+    lookup: &F,
+    key: &str,
+) -> Result<bool, PurgeConfigError> {
+    match lookup(key).as_deref() {
+        None => Ok(false),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(_) => Err(PurgeConfigError::InvalidSetting),
+    }
+}
+
+fn plain(value: &str) -> bool {
+    !value.is_empty() && !value.chars().any(char::is_control)
+}
+
+fn valid_endpoint(endpoint: &str, allow_http: bool) -> bool {
+    let (rest, plain_http) = if let Some(rest) = endpoint.strip_prefix("https://") {
+        (rest, false)
+    } else if let Some(rest) = endpoint.strip_prefix("http://") {
+        (rest, true)
+    } else {
+        return false;
+    };
+    if !plain(rest) || rest.chars().any(|c| c.is_whitespace() || c == '@') {
+        return false;
+    }
+    !(plain_http && !allow_http)
 }
 
 impl PurgeConfig {
@@ -176,16 +272,54 @@ impl PurgeConfig {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
 
-    pub fn from_lookup<F>(_lookup: F) -> Result<PurgeConfig, PurgeConfigError>
+    pub fn from_lookup<F>(lookup: F) -> Result<PurgeConfig, PurgeConfigError>
     where
         F: Fn(&str) -> Option<String>,
     {
-        let _ = (REQUEST_TIMEOUT, CONNECT_TIMEOUT, MAX_RETRIES, RETRY_TIMEOUT);
-        Err(PurgeConfigError::InvalidSetting)
+        let ledger_path = PathBuf::from(required(&lookup, PURGE_ENV_LEDGER_PATH)?);
+        let endpoint = required(&lookup, PURGE_ENV_S3_ENDPOINT)?;
+        let region = required(&lookup, PURGE_ENV_S3_REGION)?;
+        let bucket = required(&lookup, PURGE_ENV_S3_BUCKET)?;
+        let access_key_id = required(&lookup, PURGE_ENV_S3_ACCESS_KEY_ID)?;
+        let secret_access_key = Zeroizing::new(required(&lookup, PURGE_ENV_S3_SECRET_ACCESS_KEY)?);
+        let allow_http = optional_bool(&lookup, PURGE_ENV_S3_ALLOW_HTTP)?;
+        if !valid_endpoint(&endpoint, allow_http) {
+            return Err(PurgeConfigError::InvalidS3Config);
+        }
+        Ok(PurgeConfig {
+            ledger_path,
+            endpoint,
+            region,
+            bucket,
+            access_key_id,
+            secret_access_key,
+            allow_http,
+        })
     }
 
     pub fn build_store(&self) -> Result<Arc<dyn ObjectStore>, PurgeConfigError> {
-        Err(PurgeConfigError::InvalidS3Config)
+        let retry = RetryConfig {
+            max_retries: MAX_RETRIES,
+            retry_timeout: RETRY_TIMEOUT,
+            ..RetryConfig::default()
+        };
+        let options = ClientOptions::new()
+            .with_allow_http(self.allow_http)
+            .with_timeout(REQUEST_TIMEOUT)
+            .with_connect_timeout(CONNECT_TIMEOUT);
+        let store = AmazonS3Builder::new()
+            .with_endpoint(self.endpoint.clone())
+            .with_region(self.region.clone())
+            .with_bucket_name(self.bucket.clone())
+            .with_access_key_id(self.access_key_id.clone())
+            .with_secret_access_key(self.secret_access_key.as_str())
+            .with_virtual_hosted_style_request(false)
+            .with_retry(retry)
+            .with_client_options(options)
+            .build()
+            .map_err(|_| PurgeConfigError::InvalidS3Config)?;
+        let store: Arc<dyn ObjectStore> = Arc::new(store);
+        Ok(store)
     }
 }
 
