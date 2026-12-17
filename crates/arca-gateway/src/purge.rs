@@ -277,7 +277,7 @@ fn required<F: Fn(&str) -> Option<String>>(
     key: &str,
 ) -> Result<String, PurgeConfigError> {
     let value = lookup(key).ok_or(PurgeConfigError::InvalidSetting)?;
-    if value.is_empty() || value.chars().any(char::is_control) {
+    if value.chars().any(char::is_control) {
         return Err(PurgeConfigError::InvalidSetting);
     }
     Ok(value)
