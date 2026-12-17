@@ -256,7 +256,7 @@ impl Verifier {
             key,
             Algorithm::EdDSA,
         ) {
-            Ok(true) => {}
+            Ok(_) => {}
             _ => return Err(Recusa::BadSignature),
         }
         let payload = URL_SAFE_NO_PAD
