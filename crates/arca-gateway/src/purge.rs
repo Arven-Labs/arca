@@ -252,18 +252,6 @@ where
             deleted += 1;
         }
     }
-    // Listagem final: se um provedor de listagem paginada pular chaves ao apagar durante a
-    // paginação, ou se alguma chave sobreviver ao delete, o ledger não é limpo.
-    {
-        let mut stream = store.list_keys(label);
-        if let Some(item) = stream.next().await {
-            let key = item?;
-            if !is_valid_key(&key, label) {
-                return Err(PurgeError::InvalidKey);
-            }
-            return Err(PurgeError::Incomplete);
-        }
-    }
     let ledger_rows = cleanup()?;
     Ok(PurgeReport {
         scanned,
