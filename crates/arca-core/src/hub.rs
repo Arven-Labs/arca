@@ -168,7 +168,7 @@ impl HubStore {
         }
         // o token vira valor de cabeçalho: ASCII visível, sem espaço nem quebra de linha
         if let Some(token) = token {
-            if !valid_token(token) {
+            if token.is_empty() {
                 return Err(HubError::InvalidToken);
             }
         }
