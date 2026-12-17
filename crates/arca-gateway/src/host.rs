@@ -537,13 +537,13 @@ impl<F: StoreFactory> Gateway<F> {
                 served.answer = Answer::text(400, "bad object id");
                 return served;
             };
+            if length > limit {
+                served.answer = Answer::text(413, "object too large");
+                return served;
+            }
             let precheck = self.precheck(&label, &id, length, entitlement.cota).await;
             if let Err(error) = precheck {
                 served.answer = store_error_answer(error, self.limits.retry_after_secs);
-                return served;
-            }
-            if length > limit {
-                served.answer = Answer::text(413, "object too large");
                 return served;
             }
             let body = match http::read_body(
