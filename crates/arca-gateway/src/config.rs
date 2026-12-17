@@ -234,7 +234,9 @@ impl GatewayConfig {
 /// o cliente S3.
 pub fn remove_proxy_env() {
     for name in PROXY_VARS {
-        std::env::remove_var(name);
+        if name.bytes().all(|b| !b.is_ascii_lowercase()) {
+            std::env::remove_var(name);
+        }
     }
 }
 
