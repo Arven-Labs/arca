@@ -148,7 +148,7 @@ impl Answer {
     }
 
     pub fn from_reply_with_retry(reply: Reply, retry_after_secs: u64) -> Answer {
-        let retry_after = matches!(reply.status, 503 | 507).then_some(retry_after_secs);
+        let retry_after = matches!(reply.status, 503).then_some(retry_after_secs);
         Answer {
             status: reply.status,
             content_type: reply.content_type,
