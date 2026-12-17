@@ -513,7 +513,7 @@ impl Ledger {
             .map_err(|_| LedgerError::Failed)?;
         let removed = tx
             .execute(
-                "DELETE FROM objects WHERE account_label = ?1",
+                "DELETE FROM objects WHERE account_label = ?1 AND state = 'committed'",
                 params![label.as_str()],
             )
             .map_err(|_| LedgerError::Failed)?;
