@@ -219,6 +219,18 @@ impl Verifier {
         })
     }
 
+    /// Como [`Self::verify`], mas devolve também a conta quando o cabeçalho, a assinatura, o
+    /// payload e o `sub` são válidos mesmo que outra claim recuse o token (ex.: `exp` vencido).
+    /// O host usa isso para contar o pedido no limite por conta só depois de a assinatura
+    /// conferir. Cabeçalho/assinatura/payload/`sub` inválidos devolvem `None`.
+    pub fn verify_claiming(
+        &self,
+        token: &str,
+        agora: u64,
+    ) -> (Option<AccountId>, Result<Entitlement, Recusa>) {
+        (None, self.verify(token, agora))
+    }
+
     /// Verifica o token com o instante `agora` (segundos Unix); nenhum relógio interno. A
     /// assinatura é conferida sobre os bytes exatos `cabeçalho.payload` antes de o payload
     /// ser decodificado/validado.
