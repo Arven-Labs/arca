@@ -29,8 +29,8 @@ pub const MAX_KID_BYTES: usize = 128;
 
 /// Parâmetros de cabeçalho JOSE que este gateway não usa e recusa pela presença, mesmo que o
 /// valor seja `null` (`Option` do `jsonwebtoken` transformaria `null` em ausente).
-const FORBIDDEN_HEADER_FIELDS: [&str; 10] = [
-    "crit", "b64", "jwk", "jku", "x5u", "x5c", "x5t", "x5t#S256", "enc", "zip",
+const FORBIDDEN_HEADER_FIELDS: [&str; 9] = [
+    "crit", "jwk", "jku", "x5u", "x5c", "x5t", "x5t#S256", "enc", "zip",
 ];
 
 /// Escopo do token (`scope` na claim).
