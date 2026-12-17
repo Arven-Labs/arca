@@ -290,7 +290,7 @@ fn optional_bool<F: Fn(&str) -> Option<String>>(
     match lookup(key).as_deref() {
         None => Ok(false),
         Some("true") => Ok(true),
-        Some("false") => Ok(false),
+        Some("false") => Err(PurgeConfigError::InvalidSetting),
         Some(_) => Err(PurgeConfigError::InvalidSetting),
     }
 }
