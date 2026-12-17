@@ -64,7 +64,7 @@ pub struct AccountLabel(String);
 impl AccountLabel {
     /// `acct-` + 64 dígitos hex minúsculos do SHA-256 + `/`.
     pub fn of(account_id: &AccountId) -> AccountLabel {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
         let digest = Sha256::digest(account_id.as_str().as_bytes());
         let mut label = String::with_capacity(6 + 64 + 1);
         label.push_str("acct-");
