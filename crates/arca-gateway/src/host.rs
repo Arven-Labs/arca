@@ -455,7 +455,7 @@ impl<F: StoreFactory> Gateway<F> {
             return Served::text(401, "missing or invalid token");
         };
         let (account, verdict) = self.verifier.verify_claiming(token, (self.clock)());
-        if let Some(account) = &account {
+        if let (Some(account), Ok(_)) = (&account, &verdict) {
             let label = AccountLabel::of(account);
             if let Err(wait) = self.account_limiter.try_request(&label) {
                 if verdict.is_ok() {
