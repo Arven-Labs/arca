@@ -398,7 +398,7 @@ impl Ledger {
         let guard = self.lock()?;
         let mut stmt = guard
             .prepare(
-                "SELECT DISTINCT account_label FROM objects
+                "SELECT account_label FROM objects
                  WHERE state = 'pending'
                  ORDER BY account_label",
             )
