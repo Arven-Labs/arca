@@ -2,9 +2,13 @@
 
 use crate::token::Verifier;
 use arca_core::s3::S3Config;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde::Deserialize;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use zeroize::Zeroizing;
 
 pub const ENV_LISTEN: &str = "ARCA_GATEWAY_LISTEN";
 pub const ENV_LEDGER_PATH: &str = "ARCA_GATEWAY_LEDGER_PATH";
@@ -56,12 +60,47 @@ impl fmt::Debug for Cidr {
 }
 
 impl Cidr {
-    pub fn parse(_text: &str) -> Option<Cidr> {
-        None
+    pub fn parse(text: &str) -> Option<Cidr> {
+        let (addr_text, prefix_text) = text.split_once('/')?;
+        if prefix_text.is_empty() || !prefix_text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if prefix_text.len() > 1 && prefix_text.starts_with('0') {
+            return None;
+        }
+        let addr: IpAddr = addr_text.parse().ok()?;
+        let prefix: u8 = prefix_text.parse().ok()?;
+        let max = match addr {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        if prefix > max {
+            return None;
+        }
+        Some(Cidr { addr, prefix })
     }
 
-    pub fn contains(&self, _ip: IpAddr) -> bool {
-        false
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        match (self.addr, ip) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - u32::from(self.prefix))
+                };
+                (u32::from(net) & mask) == (u32::from(ip) & mask)
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - u32::from(self.prefix))
+                };
+                (u128::from(net) & mask) == (u128::from(ip) & mask)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -83,22 +122,121 @@ impl fmt::Debug for GatewayConfig {
     }
 }
 
+fn required<F: Fn(&str) -> Option<String>>(lookup: &F, key: &str) -> Result<String, ConfigError> {
+    let value = lookup(key).ok_or(ConfigError::InvalidSetting)?;
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(ConfigError::InvalidSetting);
+    }
+    Ok(value)
+}
+
+fn optional_bool<F: Fn(&str) -> Option<String>>(
+    lookup: &F,
+    key: &str,
+) -> Result<bool, ConfigError> {
+    match lookup(key).as_deref() {
+        None => Ok(false),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(_) => Err(ConfigError::InvalidSetting),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyEntry {
+    kid: String,
+    key: String,
+}
+
+fn parse_token_keys<F: Fn(&str) -> Option<String>>(
+    lookup: &F,
+) -> Result<Vec<(String, [u8; 32])>, ConfigError> {
+    let raw = required(lookup, ENV_TOKEN_KEYS)?;
+    let entries: Vec<KeyEntry> =
+        serde_json::from_str(&raw).map_err(|_| ConfigError::InvalidTokenConfig)?;
+    if entries.is_empty() {
+        return Err(ConfigError::InvalidTokenConfig);
+    }
+    let mut keys = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let decoded = URL_SAFE_NO_PAD
+            .decode(&entry.key)
+            .map_err(|_| ConfigError::InvalidTokenConfig)?;
+        let key: [u8; 32] = decoded
+            .try_into()
+            .map_err(|_| ConfigError::InvalidTokenConfig)?;
+        keys.push((entry.kid, key));
+    }
+    Ok(keys)
+}
+
+fn parse_proxies(raw: &str) -> Result<Vec<Cidr>, ConfigError> {
+    let mut proxies = Vec::new();
+    for part in raw.split(',') {
+        let text = part.trim();
+        if text.is_empty() || proxies.len() >= 1024 {
+            return Err(ConfigError::InvalidProxy);
+        }
+        proxies.push(Cidr::parse(text).ok_or(ConfigError::InvalidProxy)?);
+    }
+    Ok(proxies)
+}
+
 impl GatewayConfig {
     pub fn from_env() -> Result<GatewayConfig, ConfigError> {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
 
-    pub fn from_lookup<F>(_lookup: F) -> Result<GatewayConfig, ConfigError>
+    pub fn from_lookup<F>(lookup: F) -> Result<GatewayConfig, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
     {
-        Err(ConfigError::InvalidSetting)
+        let listen: SocketAddr = required(&lookup, ENV_LISTEN)?
+            .parse()
+            .map_err(|_| ConfigError::InvalidSetting)?;
+        let ledger_path = PathBuf::from(required(&lookup, ENV_LEDGER_PATH)?);
+        let iss = required(&lookup, ENV_TOKEN_ISS)?;
+        let aud = required(&lookup, ENV_TOKEN_AUD)?;
+        let keys = parse_token_keys(&lookup)?;
+        let verifier =
+            Verifier::new(&aud, &iss, keys).map_err(|_| ConfigError::InvalidTokenConfig)?;
+        let endpoint = required(&lookup, ENV_S3_ENDPOINT)?;
+        let region = required(&lookup, ENV_S3_REGION)?;
+        let bucket = required(&lookup, ENV_S3_BUCKET)?;
+        let access_key_id = required(&lookup, ENV_S3_ACCESS_KEY_ID)?;
+        let secret_access_key = Zeroizing::new(required(&lookup, ENV_S3_SECRET_ACCESS_KEY)?);
+        let allow_http = optional_bool(&lookup, ENV_S3_ALLOW_HTTP)?;
+        let consistent_list = optional_bool(&lookup, ENV_S3_CONSISTENT_LIST)?;
+        let trusted_proxies = match lookup(ENV_TRUSTED_PROXIES) {
+            Some(raw) if !raw.trim().is_empty() => parse_proxies(&raw)?,
+            _ => Vec::new(),
+        };
+        Ok(GatewayConfig {
+            listen,
+            ledger_path,
+            s3: S3Config {
+                endpoint,
+                region,
+                bucket,
+                access_key_id,
+                secret_access_key,
+                allow_http,
+                consistent_list,
+            },
+            verifier,
+            trusted_proxies,
+        })
     }
 }
 
 /// Remove do processo as variáveis de proxy do ambiente. Deve rodar antes de criar o runtime e
 /// o cliente S3.
-pub fn remove_proxy_env() {}
+pub fn remove_proxy_env() {
+    for name in PROXY_VARS {
+        std::env::remove_var(name);
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -2,9 +2,10 @@
 //! leitura de corpo com piso de taxa e escrita de resposta com `Connection: close`.
 
 use arca_core::server::Reply;
+use std::future::Future;
 use std::io;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_TARGET_BYTES: usize = 512;
 pub const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -29,12 +30,18 @@ pub struct RequestHead {
 }
 
 impl RequestHead {
-    pub fn header(&self, _name: &str) -> Option<&str> {
-        None
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .and_then(|h| std::str::from_utf8(&h.value).ok())
     }
 
-    pub fn headers_named<'a>(&'a self, _name: &str) -> impl Iterator<Item = &'a Header> {
-        std::iter::empty()
+    pub fn headers_named<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a Header> + 'a {
+        let name = name.to_owned();
+        self.headers
+            .iter()
+            .filter(move |h| h.name.eq_ignore_ascii_case(&name))
     }
 }
 
@@ -47,8 +54,74 @@ pub enum HeadOutcome {
     Closed,
 }
 
-pub async fn read_head<S: AsyncRead + Unpin>(_stream: &mut S, _timeout: Duration) -> HeadOutcome {
-    HeadOutcome::Closed
+enum HeadProblem {
+    TooLarge,
+    Malformed,
+}
+
+/// Lê um cabeçalho HTTP/1.1 cru até a linha em branco, com teto de bytes/cabeçalhos e prazo.
+/// O método e o alvo vêm exatamente como na linha de requisição (alvo cru, sem `%xx`).
+pub async fn read_head<S: AsyncRead + Unpin>(stream: &mut S, timeout: Duration) -> HeadOutcome {
+    match tokio::time::timeout(timeout, read_head_inner(stream)).await {
+        Ok(outcome) => outcome,
+        Err(_) => HeadOutcome::TimedOut,
+    }
+}
+
+async fn read_head_inner<S: AsyncRead + Unpin>(stream: &mut S) -> HeadOutcome {
+    let mut raw = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        if let Some(parsed) = parse_head(&raw) {
+            return match parsed {
+                Ok(head) => HeadOutcome::Complete(head),
+                Err(HeadProblem::TooLarge) => HeadOutcome::TooLarge,
+                Err(HeadProblem::Malformed) => HeadOutcome::Malformed,
+            };
+        }
+        if raw.len() > MAX_HEAD_BYTES {
+            return HeadOutcome::TooLarge;
+        }
+        match stream.read(&mut chunk).await {
+            Ok(0) => return HeadOutcome::Closed,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(_) => return HeadOutcome::Malformed,
+        }
+    }
+}
+
+fn parse_head(raw: &[u8]) -> Option<Result<RequestHead, HeadProblem>> {
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut request = httparse::Request::new(&mut headers);
+    match request.parse(raw) {
+        Ok(httparse::Status::Partial) => None,
+        Err(httparse::Error::TooManyHeaders) => Some(Err(HeadProblem::TooLarge)),
+        Err(_) => Some(Err(HeadProblem::Malformed)),
+        Ok(httparse::Status::Complete(body_start)) => {
+            if body_start > MAX_HEAD_BYTES {
+                return Some(Err(HeadProblem::TooLarge));
+            }
+            let (Some(method), Some(target)) = (request.method, request.path) else {
+                return Some(Err(HeadProblem::Malformed));
+            };
+            let headers = request
+                .headers
+                .iter()
+                .filter(|h| !h.name.is_empty())
+                .map(|h| Header {
+                    name: h.name.to_string(),
+                    value: h.value.to_vec(),
+                })
+                .collect();
+            Some(Ok(RequestHead {
+                method: method.to_string(),
+                target: target.to_string(),
+                headers,
+                raw: raw.to_vec(),
+                body_start,
+            }))
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,8 +142,14 @@ impl Answer {
         }
     }
 
-    pub fn from_reply(_reply: Reply) -> Answer {
-        Answer::text(500, "unimplemented")
+    pub fn from_reply(reply: Reply) -> Answer {
+        let retry_after = matches!(reply.status, 503 | 507).then_some(DEFAULT_RETRY_AFTER_SECS);
+        Answer {
+            status: reply.status,
+            content_type: reply.content_type,
+            body: reply.body,
+            retry_after,
+        }
     }
 
     pub fn with_retry_after(mut self, seconds: u64) -> Answer {
@@ -79,16 +158,65 @@ impl Answer {
     }
 }
 
-pub fn status_line(_status: u16) -> &'static str {
-    "500 Internal Server Error"
+pub fn status_line(status: u16) -> &'static str {
+    match status {
+        200 => "200 OK",
+        204 => "204 No Content",
+        400 => "400 Bad Request",
+        401 => "401 Unauthorized",
+        403 => "403 Forbidden",
+        404 => "404 Not Found",
+        405 => "405 Method Not Allowed",
+        408 => "408 Request Timeout",
+        411 => "411 Length Required",
+        413 => "413 Payload Too Large",
+        414 => "414 URI Too Long",
+        429 => "429 Too Many Requests",
+        431 => "431 Request Header Fields Too Large",
+        500 => "500 Internal Server Error",
+        503 => "503 Service Unavailable",
+        507 => "507 Insufficient Storage",
+        _ => "500 Internal Server Error",
+    }
+}
+
+async fn timed_write<F: Future<Output = io::Result<()>>>(
+    limit: Duration,
+    work: F,
+) -> io::Result<()> {
+    match tokio::time::timeout(limit, work).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the caller stopped reading the answer",
+        )),
+    }
 }
 
 pub async fn write_response<S: AsyncWrite + Unpin>(
-    _stream: &mut S,
-    _head_only: bool,
-    _answer: &Answer,
-    _io_idle: Duration,
+    stream: &mut S,
+    head_only: bool,
+    answer: &Answer,
+    io_idle: Duration,
 ) -> io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n",
+        status_line(answer.status),
+        answer.content_type,
+        answer.body.len()
+    );
+    if let Some(seconds) = answer.retry_after {
+        head.push_str(&format!("Retry-After: {seconds}\r\n"));
+    }
+    head.push_str("\r\n");
+    timed_write(io_idle, stream.write_all(head.as_bytes())).await?;
+    if !head_only {
+        for piece in answer.body.chunks(CHUNK) {
+            timed_write(io_idle, stream.write_all(piece)).await?;
+        }
+    }
+    timed_write(io_idle, stream.flush()).await?;
+    timed_write(io_idle, stream.shutdown()).await?;
     Ok(())
 }
 
@@ -98,17 +226,44 @@ pub enum BodyError {
     Closed,
 }
 
+/// Lê exatamente `length` bytes do corpo, aproveitando o que já veio junto do cabeçalho. O
+/// prazo de cada pedaço é `io_idle` mais o tempo que `min_rate` permite para o que já chegou;
+/// abaixo disso (ou truncado) devolve erro.
 pub async fn read_body<S: AsyncRead + Unpin>(
-    _stream: &mut S,
-    _head: &RequestHead,
-    _length: u64,
-    _io_idle: Duration,
-    _min_rate: u64,
+    stream: &mut S,
+    head: &RequestHead,
+    length: u64,
+    io_idle: Duration,
+    min_rate: u64,
 ) -> Result<Vec<u8>, BodyError> {
-    Err(BodyError::Closed)
+    let length = usize::try_from(length).map_err(|_| BodyError::Closed)?;
+    let mut body = Vec::with_capacity(length);
+    let arrived = head.raw.get(head.body_start..).unwrap_or(&[]);
+    let take = arrived.len().min(length);
+    body.extend_from_slice(&arrived[..take]);
+    if body.len() >= length {
+        body.truncate(length);
+        return Ok(body);
+    }
+    let started = std::time::Instant::now();
+    let rate = min_rate.max(1);
+    let mut piece = vec![0u8; CHUNK.min(length.max(1))];
+    while body.len() < length {
+        let allowed = io_idle + Duration::from_secs_f64(body.len() as f64 / rate as f64);
+        let Some(left) = allowed.checked_sub(started.elapsed()) else {
+            return Err(BodyError::TooSlow);
+        };
+        let want = piece.len().min(length - body.len());
+        match tokio::time::timeout(left, stream.read(&mut piece[..want])).await {
+            Err(_) => return Err(BodyError::TooSlow),
+            Ok(Err(_)) | Ok(Ok(0)) => return Err(BodyError::Closed),
+            Ok(Ok(n)) => body.extend_from_slice(&piece[..n]),
+        }
+    }
+    Ok(body)
 }
 
-/// Quantos segundos de `Retry-After` para uma espera: teto de 1, piso de 60 (o cliente hub só
+/// Quantos segundos de `Retry-After` para uma espera: piso de 1, teto de 60 (o cliente hub só
 /// aceita até 60).
 pub fn retry_after_seconds(duration: Duration) -> u64 {
     let millis = duration.as_millis();

@@ -2,18 +2,22 @@
 
 use crate::account::AccountLabel;
 use crate::config::Cidr;
-use crate::http::{Answer, BodyError, HeadOutcome};
+use crate::http::{self, Answer, BodyError, HeadOutcome, RequestHead, MAX_TARGET_BYTES};
 use crate::ledger::Ledger;
-use crate::token::Verifier;
-use arca_core::store::StoreError;
+use crate::store::QuotaStore;
+use crate::token::{Recusa, Verifier};
+use arca_core::object::ObjectId;
+use arca_core::server;
+use arca_core::store::{BlobStore, StoreError};
+use std::collections::HashMap;
 use std::fmt;
-use std::future::Future;
 use std::io;
-use std::marker::PhantomData;
-use std::net::IpAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncRead;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttemptRule {
@@ -60,8 +64,8 @@ impl Default for Limits {
             max_concurrent_requests: 16,
             max_connections: 64,
             max_per_account: 4,
-            retry_after_secs: crate::http::DEFAULT_RETRY_AFTER_SECS,
-            min_upload_rate: crate::http::MIN_UPLOAD_RATE,
+            retry_after_secs: http::DEFAULT_RETRY_AFTER_SECS,
+            min_upload_rate: http::MIN_UPLOAD_RATE,
         }
     }
 }
@@ -76,61 +80,254 @@ pub enum StartupError {
 
 type ClockFn = dyn Fn() -> u64 + Send + Sync;
 type LoggerFn = dyn Fn(&str) + Send + Sync;
-type FactoryResult<S> = Result<S, StoreError>;
 
-pub struct Gateway<F> {
-    limits: Limits,
-    _factory: PhantomData<F>,
-    _verifier: Verifier,
-    ledger: Ledger,
-    _trusted_proxies: Vec<Cidr>,
-    _clock: Arc<ClockFn>,
-    _logger: Arc<LoggerFn>,
-    _global: Arc<tokio::sync::Semaphore>,
-    _connections: Arc<tokio::sync::Semaphore>,
+struct AuthEntry {
+    attempts: u32,
+    window_start: Instant,
+    blocked_until: Option<Instant>,
 }
 
-impl<F> fmt::Debug for Gateway<F> {
+#[derive(Clone)]
+struct AuthLimiter {
+    rule: AttemptRule,
+    entries: Arc<Mutex<HashMap<IpAddr, AuthEntry>>>,
+}
+
+impl AuthLimiter {
+    fn new(rule: AttemptRule) -> AuthLimiter {
+        AuthLimiter {
+            rule,
+            entries: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn reserve(&self, ip: IpAddr) -> Option<AuthTicket> {
+        let now = Instant::now();
+        let bucket = ip_bucket(ip);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if entries.len() > 1024 {
+            let window = self.rule.window;
+            entries.retain(|_, entry| {
+                entry.blocked_until.is_some_and(|until| until > now)
+                    || now.duration_since(entry.window_start) < window
+            });
+        }
+        let entry = entries.entry(bucket).or_insert(AuthEntry {
+            attempts: 0,
+            window_start: now,
+            blocked_until: None,
+        });
+        match entry.blocked_until {
+            Some(until) if until > now => return None,
+            Some(_) => {
+                *entry = AuthEntry {
+                    attempts: 0,
+                    window_start: now,
+                    blocked_until: None,
+                };
+            }
+            None => {}
+        }
+        if now.duration_since(entry.window_start) >= self.rule.window {
+            *entry = AuthEntry {
+                attempts: 0,
+                window_start: now,
+                blocked_until: None,
+            };
+        }
+        if entry.attempts >= self.rule.max_attempts {
+            entry.blocked_until = Some(now + self.rule.lockout);
+            return None;
+        }
+        entry.attempts += 1;
+        Some(AuthTicket {
+            limiter: self.clone(),
+            bucket,
+        })
+    }
+
+    fn forgive(&self, bucket: IpAddr) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = entries.get_mut(&bucket) {
+            entry.attempts = entry.attempts.saturating_sub(1);
+        }
+    }
+}
+
+struct AuthTicket {
+    limiter: AuthLimiter,
+    bucket: IpAddr,
+}
+
+impl AuthTicket {
+    fn release(self) {
+        self.limiter.forgive(self.bucket);
+    }
+}
+
+struct AccountEntry {
+    count: u32,
+    window_start: Instant,
+}
+
+#[derive(Clone)]
+struct AccountLimiter {
+    rule: AccountRule,
+    entries: Arc<Mutex<HashMap<AccountLabel, AccountEntry>>>,
+}
+
+impl AccountLimiter {
+    fn new(rule: AccountRule) -> AccountLimiter {
+        AccountLimiter {
+            rule,
+            entries: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Conta mais um pedido se ainda houver espaço; `Err`: quanto falta para a janela virar.
+    fn try_request(&self, label: &AccountLabel) -> Result<(), Duration> {
+        let now = Instant::now();
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if entries.len() > 1024 {
+            let window = self.rule.window;
+            entries.retain(|_, entry| now.duration_since(entry.window_start) < window);
+        }
+        let entry = entries.entry(label.clone()).or_insert(AccountEntry {
+            count: 0,
+            window_start: now,
+        });
+        if now.duration_since(entry.window_start) >= self.rule.window {
+            *entry = AccountEntry {
+                count: 0,
+                window_start: now,
+            };
+        }
+        if entry.count >= self.rule.max_requests {
+            return Err(self
+                .rule
+                .window
+                .checked_sub(now.duration_since(entry.window_start))
+                .unwrap_or(Duration::ZERO));
+        }
+        entry.count += 1;
+        Ok(())
+    }
+}
+
+/// IPv4-mapped IPv6 vira IPv4; um IPv6 é agrupado pelo /64 (como no Warden): um cliente
+/// controla o /64 inteiro, então contar por endereço dar-lhe-ia um contador novo a cada palpite.
+fn ip_bucket(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let bits = u128::from(v6) & !u128::from(u64::MAX);
+            IpAddr::V6(Ipv6Addr::from(bits))
+        }
+        v4 => v4,
+    }
+}
+
+/// Fábrica de store por conta: o host pede um store já escopado ao rótulo e nunca reusa o de
+/// outra conta. No binário, `with_prefix`; nos testes, um fake por rótulo.
+pub trait StoreFactory: Send + Sync + 'static {
+    type Store: BlobStore + Send + Sync + 'static;
+    fn for_account(&self, label: &AccountLabel) -> Result<Self::Store, StoreError>;
+}
+
+struct Served {
+    answer: Answer,
+    #[allow(dead_code)]
+    _permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+}
+
+impl Served {
+    fn new(answer: Answer) -> Served {
+        Served {
+            answer,
+            _permits: None,
+        }
+    }
+
+    fn text(status: u16, message: &'static str) -> Served {
+        Served::new(Answer::text(status, message))
+    }
+}
+
+pub struct Gateway<F: StoreFactory> {
+    verifier: Verifier,
+    ledger: Ledger,
+    factory: Arc<F>,
+    trusted_proxies: Vec<Cidr>,
+    limits: Limits,
+    clock: Arc<ClockFn>,
+    logger: Arc<LoggerFn>,
+    global: Arc<Semaphore>,
+    accounts: Arc<Mutex<HashMap<AccountLabel, Arc<Semaphore>>>>,
+    connections: Arc<Semaphore>,
+    auth_limiter: AuthLimiter,
+    account_limiter: AccountLimiter,
+}
+
+impl<F: StoreFactory> fmt::Debug for Gateway<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Gateway").finish_non_exhaustive()
     }
 }
 
-impl<F> Gateway<F> {
+impl<F: StoreFactory> Gateway<F> {
     pub fn new(
         verifier: Verifier,
         ledger: Ledger,
-        _factory: F,
+        factory: F,
         trusted_proxies: Vec<Cidr>,
     ) -> Gateway<F> {
         let limits = Limits::default();
         Gateway {
+            verifier,
             ledger,
-            limits: limits.clone(),
-            _factory: PhantomData,
-            _verifier: verifier,
-            _trusted_proxies: trusted_proxies,
-            _clock: Arc::new(|| 0),
-            _logger: Arc::new(|_| {}),
-            _global: Arc::new(tokio::sync::Semaphore::new(limits.max_concurrent_requests)),
-            _connections: Arc::new(tokio::sync::Semaphore::new(limits.max_connections)),
+            factory: Arc::new(factory),
+            trusted_proxies,
+            auth_limiter: AuthLimiter::new(limits.auth_attempts),
+            account_limiter: AccountLimiter::new(limits.account_requests),
+            global: Arc::new(Semaphore::new(limits.max_concurrent_requests)),
+            accounts: Arc::new(Mutex::new(HashMap::new())),
+            connections: Arc::new(Semaphore::new(limits.max_connections)),
+            clock: Arc::new(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            }),
+            logger: Arc::new(|line: &str| eprintln!("{line}")),
+            limits,
         }
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Gateway<F> {
-        self._global = Arc::new(tokio::sync::Semaphore::new(limits.max_concurrent_requests));
-        self._connections = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
+        self.auth_limiter = AuthLimiter::new(limits.auth_attempts);
+        self.account_limiter = AccountLimiter::new(limits.account_requests);
+        self.global = Arc::new(Semaphore::new(limits.max_concurrent_requests));
+        self.accounts = Arc::new(Mutex::new(HashMap::new()));
+        self.connections = Arc::new(Semaphore::new(limits.max_connections));
         self.limits = limits;
         self
     }
 
     pub fn with_clock(mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Gateway<F> {
-        self._clock = Arc::new(clock);
+        self.clock = Arc::new(clock);
         self
     }
 
     pub fn with_logger(mut self, logger: impl Fn(&str) + Send + Sync + 'static) -> Gateway<F> {
-        self._logger = Arc::new(logger);
+        self.logger = Arc::new(logger);
         self
     }
 
@@ -143,38 +340,410 @@ impl<F> Gateway<F> {
     }
 
     pub async fn reconcile_startup(&self) -> Result<(), StartupError> {
+        let labels = self
+            .ledger
+            .pending_labels()
+            .map_err(|_| StartupError::Ledger)?;
+        for label in labels {
+            let store = self
+                .factory
+                .for_account(&label)
+                .map_err(|_| StartupError::Storage)?;
+            let report = self
+                .ledger
+                .reconcile(&label, &store)
+                .await
+                .map_err(|_| StartupError::Storage)?;
+            (self.logger)(&format!(
+                "arca-gateway: reconciled {} confirmed={} released={}",
+                label.as_str(),
+                report.confirmed,
+                report.released
+            ));
+        }
         Ok(())
     }
 
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
         loop {
-            let (mut stream, _) = listener.accept().await?;
-            tokio::spawn(async move {
-                use tokio::io::AsyncWriteExt;
-                let _ = stream
-                    .write_all(
-                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
-                let _ = stream.shutdown().await;
-            });
+            let (stream, peer) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    continue
+                }
+                Err(error) => return Err(error),
+            };
+            let Ok(permit) = self.connections.clone().try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
+            let gateway = Arc::clone(&self);
+            let peer_ip = Some(peer.ip());
+            drop(tokio::spawn(async move {
+                gateway.handle_connection(stream, peer_ip).await;
+                drop(permit);
+            }));
+        }
+    }
+
+    async fn handle_connection(self: Arc<Self>, mut stream: TcpStream, peer: Option<IpAddr>) {
+        let _ = stream.set_nodelay(true);
+        let head = match http::read_head(&mut stream, self.limits.head_timeout).await {
+            HeadOutcome::Complete(head) => head,
+            HeadOutcome::TooLarge => {
+                let answer = Answer::text(431, "the request head is too large");
+                let _ =
+                    http::write_response(&mut stream, false, &answer, self.limits.io_idle_timeout)
+                        .await;
+                return;
+            }
+            HeadOutcome::Malformed => {
+                let answer = Answer::text(400, "malformed request");
+                let _ =
+                    http::write_response(&mut stream, false, &answer, self.limits.io_idle_timeout)
+                        .await;
+                return;
+            }
+            HeadOutcome::TimedOut => {
+                let answer = Answer::text(408, "the request head timed out");
+                let _ =
+                    http::write_response(&mut stream, false, &answer, self.limits.io_idle_timeout)
+                        .await;
+                return;
+            }
+            HeadOutcome::Closed => return,
+        };
+        let head_only = head.method == "HEAD";
+        let served = self.process(&mut stream, &head, peer).await;
+        let _ = http::write_response(
+            &mut stream,
+            head_only,
+            &served.answer,
+            self.limits.io_idle_timeout,
+        )
+        .await;
+        drop(served);
+    }
+
+    async fn process<A: AsyncRead + Unpin>(
+        &self,
+        stream: &mut A,
+        head: &RequestHead,
+        peer: Option<IpAddr>,
+    ) -> Served {
+        let method = head.method.as_str();
+        let target = head.target.as_str();
+        if target.len() > MAX_TARGET_BYTES {
+            return Served::text(414, "the target is too long");
+        }
+
+        let client_ip = self.client_ip(head, peer);
+        let Some(ticket) = self.auth_limiter.reserve(client_ip) else {
+            return Served::new(
+                Answer::text(429, "too many failed attempts at once")
+                    .with_retry_after(http::retry_after_seconds(self.limits.auth_attempts.lockout)),
+            );
+        };
+        let Some(token) = bearer_token(head) else {
+            self.log_auth_refused(None);
+            self.delay_401().await;
+            return Served::text(401, "missing or invalid token");
+        };
+        let (account, verdict) = self.verifier.verify_claiming(token, (self.clock)());
+        if let Some(account) = &account {
+            let label = AccountLabel::of(account);
+            if let Err(wait) = self.account_limiter.try_request(&label) {
+                return Served::new(
+                    Answer::text(429, "this account is sending requests too fast")
+                        .with_retry_after(http::retry_after_seconds(wait)),
+                );
+            }
+        }
+        let entitlement = match verdict {
+            Ok(entitlement) => entitlement,
+            Err(recusa) => {
+                self.log_auth_refused(Some(&recusa));
+                self.delay_401().await;
+                return Served::text(401, "invalid token");
+            }
+        };
+        ticket.release();
+
+        if method == "PUT" && !entitlement.scope.can_write() {
+            return Served::text(403, "this token cannot write");
+        }
+        let label = AccountLabel::of(&entitlement.account_id);
+        let Some(global_permit) = self.global.clone().try_acquire_owned().ok() else {
+            return Served::new(
+                Answer::text(503, "too many requests at once")
+                    .with_retry_after(self.limits.retry_after_secs),
+            );
+        };
+        let account_semaphore = self.account_semaphore(&label);
+        let Some(account_permit) = account_semaphore.try_acquire_owned().ok() else {
+            return Served::new(
+                Answer::text(503, "too many requests at once")
+                    .with_retry_after(self.limits.retry_after_secs),
+            );
+        };
+        let mut served = Served {
+            answer: Answer::text(500, "the request failed"),
+            _permits: Some((global_permit, account_permit)),
+        };
+
+        if entitlement.exp <= (self.clock)() {
+            served._permits = None;
+            self.log_auth_refused(Some(&Recusa::Expired));
+            self.delay_401().await;
+            served.answer = Answer::text(401, "token has expired");
+            return served;
+        }
+
+        if head.headers_named("transfer-encoding").next().is_some() {
+            served.answer = Answer::text(400, "Transfer-Encoding is not supported");
+            return served;
+        }
+        if head.headers_named("content-length").count() > 1 {
+            served.answer = Answer::text(400, "duplicate Content-Length");
+            return served;
+        }
+        if matches!(method, "GET" | "HEAD") && has_body(head) {
+            served.answer = Answer::text(400, "this call takes no body");
+            return served;
+        }
+
+        let limit = server::body_limit(method, target);
+        if limit > 0 {
+            let length = match declared_length(head) {
+                Ok(length) => length,
+                Err(answer) => {
+                    served.answer = answer;
+                    return served;
+                }
+            };
+            let Some(id) = put_object_id(target) else {
+                served.answer = Answer::text(400, "bad object id");
+                return served;
+            };
+            let precheck = self.precheck(&label, &id, length, entitlement.cota).await;
+            if let Err(error) = precheck {
+                served.answer = store_error_answer(error, self.limits.retry_after_secs);
+                return served;
+            }
+            if length > limit {
+                served.answer = Answer::text(413, "object too large");
+                return served;
+            }
+            let body = match http::read_body(
+                stream,
+                head,
+                length,
+                self.limits.io_idle_timeout,
+                self.limits.min_upload_rate,
+            )
+            .await
+            {
+                Ok(body) => body,
+                Err(BodyError::TooSlow) => {
+                    served.answer = Answer::text(408, "the body is arriving too slowly");
+                    return served;
+                }
+                Err(BodyError::Closed) => {
+                    served.answer =
+                        Answer::text(400, "the connection closed before the whole body arrived");
+                    return served;
+                }
+            };
+            let store = match self.store_for(&label, entitlement.cota) {
+                Ok(store) => store,
+                Err(error) => {
+                    served.answer = store_error_answer(error, self.limits.retry_after_secs);
+                    return served;
+                }
+            };
+            served.answer = run_handle(store, method.to_string(), target.to_string(), body).await;
+            return served;
+        }
+
+        let store = match self.store_for(&label, entitlement.cota) {
+            Ok(store) => store,
+            Err(error) => {
+                served.answer = store_error_answer(error, self.limits.retry_after_secs);
+                return served;
+            }
+        };
+        served.answer = run_handle(store, method.to_string(), target.to_string(), Vec::new()).await;
+        served
+    }
+
+    fn store_for(
+        &self,
+        label: &AccountLabel,
+        cota: u64,
+    ) -> Result<QuotaStore<F::Store>, StoreError> {
+        let inner = self.factory.for_account(label)?;
+        Ok(QuotaStore::new(
+            self.ledger.clone(),
+            label.clone(),
+            cota,
+            inner,
+        ))
+    }
+
+    async fn precheck(
+        &self,
+        label: &AccountLabel,
+        id: &ObjectId,
+        length: u64,
+        cota: u64,
+    ) -> Result<(), StoreError> {
+        let store = self.store_for(label, cota)?;
+        let id = *id;
+        match tokio::task::spawn_blocking(move || store.check(&id, length)).await {
+            Ok(result) => result,
+            Err(_) => Err(StoreError::Unavailable(io::ErrorKind::Other)),
+        }
+    }
+
+    fn account_semaphore(&self, label: &AccountLabel) -> Arc<Semaphore> {
+        let mut accounts = self
+            .accounts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        accounts
+            .entry(label.clone())
+            .or_insert_with(|| Arc::new(Semaphore::new(self.limits.max_per_account)))
+            .clone()
+    }
+
+    fn client_ip(&self, head: &RequestHead, peer: Option<IpAddr>) -> IpAddr {
+        let socket_ip = peer.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        if !self
+            .trusted_proxies
+            .iter()
+            .any(|cidr| cidr.contains(socket_ip))
+        {
+            return socket_ip;
+        }
+        let mut headers = head.headers_named("x-forwarded-for");
+        let Some(first) = headers.next() else {
+            return socket_ip;
+        };
+        if headers.next().is_some() {
+            return socket_ip;
+        }
+        let Ok(value) = std::str::from_utf8(&first.value) else {
+            return socket_ip;
+        };
+        let mut parsed = Vec::new();
+        for part in value.split(',') {
+            match part.trim().parse::<IpAddr>() {
+                Ok(ip) => parsed.push(ip),
+                Err(_) => return socket_ip,
+            }
+        }
+        for ip in parsed.iter().rev() {
+            if !self.trusted_proxies.iter().any(|cidr| cidr.contains(*ip)) {
+                return *ip;
+            }
+        }
+        socket_ip
+    }
+
+    fn log_auth_refused(&self, recusa: Option<&Recusa>) {
+        let line = match recusa {
+            Some(recusa) => format!("arca-gateway: auth refused: {recusa}"),
+            None => "arca-gateway: auth refused: missing or invalid token".to_string(),
+        };
+        (self.logger)(&line);
+    }
+
+    async fn delay_401(&self) {
+        if !self.limits.wrong_token_delay.is_zero() {
+            tokio::time::sleep(self.limits.wrong_token_delay).await;
         }
     }
 }
 
-impl<F> Gateway<F> {
-    #[allow(dead_code)]
-    pub(crate) fn _assert_body_error(_e: BodyError, _h: HeadOutcome, _a: Answer) {}
-    #[allow(dead_code)]
-    pub(crate) fn _assert_factory<S>(
-        _: FactoryResult<S>,
-        _: TcpStream,
-        _: IpAddr,
-        _: AccountLabel,
-    ) {
+fn bearer_token(head: &RequestHead) -> Option<&str> {
+    let mut headers = head.headers_named("authorization");
+    let header = headers.next()?;
+    if headers.next().is_some() {
+        return None;
     }
-    #[allow(dead_code)]
-    pub(crate) fn _assert_future<T: Future>() {}
+    let value = std::str::from_utf8(&header.value).ok()?;
+    let (scheme, rest) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim();
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(token)
+}
+
+fn has_body(head: &RequestHead) -> bool {
+    head.headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("content-length"))
+        .any(|h| match std::str::from_utf8(&h.value) {
+            Ok(value) => value.trim() != "0",
+            Err(_) => true,
+        })
+}
+
+fn declared_length(head: &RequestHead) -> Result<u64, Answer> {
+    let Some(header) = head.headers_named("content-length").next() else {
+        return Err(Answer::text(411, "Content-Length is required"));
+    };
+    let Ok(text) = std::str::from_utf8(&header.value) else {
+        return Err(Answer::text(400, "Content-Length is not a number"));
+    };
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Answer::text(400, "Content-Length is not a number"));
+    }
+    text.parse::<u64>()
+        .map_err(|_| Answer::text(400, "Content-Length is not a number"))
+}
+
+fn put_object_id(target: &str) -> Option<ObjectId> {
+    target.strip_prefix("/arca/v1/objects/")?.parse().ok()
+}
+
+fn store_error_answer(error: StoreError, retry_after_secs: u64) -> Answer {
+    match error {
+        StoreError::QuotaExceeded => {
+            Answer::text(507, "quota exceeded").with_retry_after(retry_after_secs)
+        }
+        StoreError::Unavailable(_) => {
+            Answer::text(503, "storage unavailable").with_retry_after(retry_after_secs)
+        }
+        StoreError::Corrupt | StoreError::IdMismatch => Answer::text(500, "storage inconsistent"),
+    }
+}
+
+async fn run_handle<S: BlobStore + Send + Sync + 'static>(
+    store: QuotaStore<S>,
+    method: String,
+    target: String,
+    body: Vec<u8>,
+) -> Answer {
+    let handle = tokio::runtime::Handle::current();
+    let worked = tokio::task::spawn_blocking(move || {
+        handle.block_on(async move { server::handle(&store, &method, &target, &body).await })
+    })
+    .await;
+    match worked {
+        Ok(reply) => Answer::from_reply(reply),
+        Err(_) => Answer::text(500, "the request failed"),
+    }
 }
 
 #[cfg(test)]
@@ -297,7 +866,7 @@ mod tests {
                 .unwrap()
                 .objects
                 .keys()
-                .filter(|(l, _)| l == label)
+                .filter(|key| &key.0 == label)
                 .count()
         }
         fn puts(&self) -> usize {
@@ -351,8 +920,8 @@ mod tests {
                 .unwrap()
                 .objects
                 .keys()
-                .filter(|(l, id)| *l == self.label && id.kind == kind)
-                .map(|(_, id)| *id)
+                .filter(|key| &key.0 == &self.label && key.1.kind == kind)
+                .map(|key| key.1)
                 .collect())
         }
         async fn delete(&self, id: &ObjectId) -> Result<(), StoreError> {
@@ -370,8 +939,28 @@ mod tests {
     }
 
     type Logs = Arc<Mutex<Vec<String>>>;
+    struct TestFactory {
+        backend: FakeBackend,
+    }
+
+    impl StoreFactory for TestFactory {
+        type Store = ScopedFake;
+        fn for_account(&self, label: &AccountLabel) -> Result<ScopedFake, StoreError> {
+            self.backend
+                .state
+                .lock()
+                .unwrap()
+                .labels
+                .push(label.clone());
+            Ok(ScopedFake {
+                backend: self.backend.clone(),
+                label: label.clone(),
+            })
+        }
+    }
 
     struct Setup {
+        #[allow(dead_code)]
         _dir: TempDir,
         backend: FakeBackend,
         ledger: Ledger,
@@ -392,25 +981,12 @@ mod tests {
             }
         }
 
-        fn gateway(
-            &self,
-            limits: Limits,
-            proxies: Vec<Cidr>,
-        ) -> Arc<
-            Gateway<
-                impl Fn(&AccountLabel) -> Result<ScopedFake, StoreError> + Send + Sync + 'static,
-            >,
-        > {
-            let backend = self.backend.clone();
-            let factory = move |label: &AccountLabel| -> Result<ScopedFake, StoreError> {
-                backend.state.lock().unwrap().labels.push(label.clone());
-                Ok(ScopedFake {
-                    backend: backend.clone(),
-                    label: label.clone(),
-                })
-            };
+        fn gateway(&self, limits: Limits, proxies: Vec<Cidr>) -> Arc<Gateway<TestFactory>> {
             let clock = self.clock.clone();
             let logs = self.logs.clone();
+            let factory = TestFactory {
+                backend: self.backend.clone(),
+            };
             let gateway = Gateway::new(verifier(), self.ledger.clone(), factory, proxies)
                 .with_limits(limits)
                 .with_clock(move || clock.load(Ordering::SeqCst))
@@ -428,11 +1004,7 @@ mod tests {
         }
     }
 
-    async fn serve<F, S>(gateway: Arc<Gateway<F>>) -> SocketAddr
-    where
-        F: Fn(&AccountLabel) -> Result<S, StoreError> + Send + Sync + 'static,
-        S: BlobStore + Send + Sync + 'static,
-    {
+    async fn serve(gateway: Arc<Gateway<TestFactory>>) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         drop(tokio::spawn(async move {
@@ -883,12 +1455,8 @@ mod tests {
         let token = token_for(SUB_A, "backup:rw", 1_000_000, NOW + 100);
         let calls = Arc::new(AtomicUsize::new(0));
         let calls2 = calls.clone();
-        let backend = setup.backend.clone();
-        let factory = move |label: &AccountLabel| -> Result<ScopedFake, StoreError> {
-            Ok(ScopedFake {
-                backend: backend.clone(),
-                label: label.clone(),
-            })
+        let factory = TestFactory {
+            backend: setup.backend.clone(),
         };
         let gateway = Arc::new(
             Gateway::new(verifier(), setup.ledger.clone(), factory, vec![])
@@ -913,12 +1481,8 @@ mod tests {
         let setup = Setup::new();
         let calls = Arc::new(AtomicUsize::new(0));
         let calls2 = calls.clone();
-        let backend = setup.backend.clone();
-        let factory = move |label: &AccountLabel| -> Result<ScopedFake, StoreError> {
-            Ok(ScopedFake {
-                backend: backend.clone(),
-                label: label.clone(),
-            })
+        let factory = TestFactory {
+            backend: setup.backend.clone(),
         };
         let gateway = Arc::new(
             Gateway::new(verifier(), setup.ledger.clone(), factory, vec![])
@@ -990,14 +1554,16 @@ mod tests {
         };
         let gateway = setup.gateway(limits, vec![]);
         let addr = serve(gateway).await;
-        let (id, _) = obj(ObjectKind::Blob, b"1234567890");
+        let (id, body) = obj(ObjectKind::Blob, b"1234567890");
         let rw = rw_token(SUB_A, 1_000_000);
         let head = format!(
-            "PUT {} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {rw}\r\nContent-Length: 10\r\n\r\n1",
-            url(&id)
+            "PUT {} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {rw}\r\nContent-Length: {}\r\n\r\n",
+            url(&id),
+            body.len()
         );
+        let sent = [head.as_bytes(), &body[..1]].concat();
         let mut stream = TcpStream::connect(addr).await.unwrap();
-        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&sent).await.unwrap();
         let resp = read_response(&mut stream).await.expect("resposta 408");
         assert_eq!(resp.status, 408);
         assert_eq!(setup.backend.puts(), 0);
@@ -1015,16 +1581,18 @@ mod tests {
         };
         let gateway = setup.gateway(limits, vec![]);
         let addr = serve(gateway).await;
-        let (id, _) = obj(ObjectKind::Blob, b"12345");
+        let (id, body) = obj(ObjectKind::Blob, b"12345");
         let (other_id, _) = obj(ObjectKind::Blob, b"outro");
         let rw_a = rw_token(SUB_A, 1_000_000);
         let rw_b = rw_token(SUB_B, 1_000_000);
         let head_a = format!(
-            "PUT {} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {rw_a}\r\nContent-Length: 5\r\n\r\n1",
-            url(&id)
+            "PUT {} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {rw_a}\r\nContent-Length: {}\r\n\r\n",
+            url(&id),
+            body.len()
         );
         let mut first = TcpStream::connect(addr).await.unwrap();
         first.write_all(head_a.as_bytes()).await.unwrap();
+        first.write_all(&body[..1]).await.unwrap();
         // Espera o primeiro segurar o permit enquanto espera o corpo.
         tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -1040,7 +1608,7 @@ mod tests {
         assert_eq!(other.status, 404);
 
         // Termina o corpo do primeiro: 204 e o permit volta.
-        first.write_all(b"2345").await.unwrap();
+        first.write_all(&body[1..]).await.unwrap();
         first.shutdown().await.unwrap();
         let done = read_response(&mut first).await.expect("204");
         assert_eq!(done.status, 204);
@@ -1058,16 +1626,18 @@ mod tests {
         };
         let gateway = setup.gateway(limits, vec![]);
         let addr = serve(gateway).await;
-        let (id, _) = obj(ObjectKind::Blob, b"12345");
+        let (id, body) = obj(ObjectKind::Blob, b"12345");
         let (other_id, _) = obj(ObjectKind::Blob, b"outro");
         let rw_a = rw_token(SUB_A, 1_000_000);
         let rw_b = rw_token(SUB_B, 1_000_000);
         let head_a = format!(
-            "PUT {} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {rw_a}\r\nContent-Length: 5\r\n\r\n1",
-            url(&id)
+            "PUT {} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {rw_a}\r\nContent-Length: {}\r\n\r\n",
+            url(&id),
+            body.len()
         );
         let mut first = TcpStream::connect(addr).await.unwrap();
         first.write_all(head_a.as_bytes()).await.unwrap();
+        first.write_all(&body[..1]).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let blocked = send_ok(addr, &request("GET", &url(&other_id), Some(&rw_b), &[])).await;
         assert_eq!(blocked.status, 503);
@@ -1075,7 +1645,7 @@ mod tests {
             blocked.headers.get("retry-after").map(String::as_str),
             Some("1")
         );
-        first.write_all(b"2345").await.unwrap();
+        first.write_all(&body[1..]).await.unwrap();
         first.shutdown().await.unwrap();
         assert_eq!(read_response(&mut first).await.unwrap().status, 204);
     }
