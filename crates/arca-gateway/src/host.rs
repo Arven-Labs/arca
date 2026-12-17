@@ -689,13 +689,13 @@ fn bearer_token(head: &RequestHead) -> Option<&str> {
 }
 
 fn has_body(head: &RequestHead) -> bool {
-    head.headers
-        .iter()
-        .filter(|h| h.name.eq_ignore_ascii_case("content-length"))
-        .any(|h| match std::str::from_utf8(&h.value) {
-            Ok(value) => value.trim() != "0",
-            Err(_) => true,
-        })
+    head.headers.iter().any(|h| {
+        h.name.eq_ignore_ascii_case("content-length")
+            && match std::str::from_utf8(&h.value) {
+                Ok(value) => value.trim() != "0",
+                Err(_) => true,
+            }
+    })
 }
 
 fn declared_length(head: &RequestHead) -> Result<u64, Answer> {
@@ -737,7 +737,7 @@ async fn run_handle<S: BlobStore + Send + Sync + 'static>(
 ) -> Answer {
     let handle = tokio::runtime::Handle::current();
     let worked = tokio::task::spawn_blocking(move || {
-        handle.block_on(async move { server::handle(&store, &method, &target, &body).await })
+        handle.block_on(server::handle(&store, &method, &target, &body))
     })
     .await;
     match worked {
@@ -866,7 +866,7 @@ mod tests {
                 .unwrap()
                 .objects
                 .keys()
-                .filter(|key| &key.0 == label)
+                .filter(|key| key.0 == *label)
                 .count()
         }
         fn puts(&self) -> usize {
@@ -920,7 +920,7 @@ mod tests {
                 .unwrap()
                 .objects
                 .keys()
-                .filter(|key| &key.0 == &self.label && key.1.kind == kind)
+                .filter(|key| key.0 == self.label && key.1.kind == kind)
                 .map(|key| key.1)
                 .collect())
         }
@@ -1099,19 +1099,24 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_startup_confirms_present_and_releases_missing() {
-        let setup = Setup::new();
+        let mut setup = Setup::new();
         let (id_a, _) = obj(ObjectKind::Blob, b"presente");
         let (id_b, _) = obj(ObjectKind::Blob, b"ausente");
         let la = label_a();
         let lb = label_b();
-        assert!(matches!(
-            setup.ledger.reserve(&la, &id_a, 4096, 1_000_000).unwrap(),
-            Reserve::Reserved(_)
-        ));
-        assert!(matches!(
-            setup.ledger.reserve(&lb, &id_b, 4096, 1_000_000).unwrap(),
-            Reserve::Reserved(_)
-        ));
+        // Linhas pendentes vêm de uma instância anterior (o reinício é a subida).
+        {
+            let seed = Ledger::open(setup._dir.path().join("ledger.sqlite")).unwrap();
+            assert!(matches!(
+                seed.reserve(&la, &id_a, 4096, 1_000_000).unwrap(),
+                Reserve::Reserved(_)
+            ));
+            assert!(matches!(
+                seed.reserve(&lb, &id_b, 4096, 1_000_000).unwrap(),
+                Reserve::Reserved(_)
+            ));
+        }
+        setup.ledger = Ledger::open(setup._dir.path().join("ledger.sqlite")).unwrap();
         setup.backend.put_object(&la, &id_a, b"x");
         setup.backend.fail_has(&lb);
         let gateway = setup.gateway(test_limits(), vec![]);
@@ -1143,13 +1148,17 @@ mod tests {
 
     #[tokio::test]
     async fn startup_failure_leaves_the_ledger_in_startup_and_does_not_serve() {
-        let setup = Setup::new();
+        let mut setup = Setup::new();
         let (id, _) = obj(ObjectKind::Blob, b"x");
         let la = label_a();
-        assert!(matches!(
-            setup.ledger.reserve(&la, &id, 4096, 1_000_000).unwrap(),
-            Reserve::Reserved(_)
-        ));
+        {
+            let seed = Ledger::open(setup._dir.path().join("ledger.sqlite")).unwrap();
+            assert!(matches!(
+                seed.reserve(&la, &id, 4096, 1_000_000).unwrap(),
+                Reserve::Reserved(_)
+            ));
+        }
+        setup.ledger = Ledger::open(setup._dir.path().join("ledger.sqlite")).unwrap();
         setup.backend.fail_has(&la);
         let gateway = setup.gateway(test_limits(), vec![]);
         assert!(gateway.reconcile_startup().await.is_err());
