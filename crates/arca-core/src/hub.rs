@@ -230,7 +230,7 @@ impl HubStore {
             _ => {}
         }
         let fresh = Zeroizing::new(provider().await?);
-        if !valid_token(fresh.as_str()) {
+        if fresh.is_empty() {
             return Err(unavailable(io::ErrorKind::InvalidData));
         }
         state.generation = state.generation.wrapping_add(1);
