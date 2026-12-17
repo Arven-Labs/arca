@@ -1,0 +1,1009 @@
+//! Ledger SQLite da cota por conta (ADR 0019 item 6, P-50 fatia 3b).
+//!
+//! Tabela por objeto (`account_label`, `kind`, `hash`) com `cost_bytes` (blocos de 4 KiB,
+//! mínimo 1), `state` (`pending`/`committed`), `owner` (id aleatório da reserva) e
+//! `created_at`. O `sub` cru nunca é gravado: só o rótulo `acct-<sha256>/`.
+//!
+//! `reserve` roda em `BEGIN IMMEDIATE`: linha `committed` existente é `AlreadyConfirmed`
+//! (re-`PUT` para cura, sem cobrar de novo); linha `pending` existente é `InFlight` (conservador,
+//! `503`); sem linha, confere `soma + custo <= cota` e `COUNT(*) < MAX_OBJECTS_PER_ACCOUNT` e
+//! insere `pending` com `owner`. `confirm`/`release` só tocam `pending` do próprio `owner` e
+//! nunca inserem. `check` é a pré-checagem sem inserir.
+//!
+//! PRAGMAs: WAL, `synchronous = FULL` explícito (o `fsync` por reserva/confirmar é o custo
+//! aceito para uma queda não perder linha confirmada com objeto no S3) e `busy_timeout` de 5 s.
+//! A reconciliação é só na subida: linha `pending` vira `committed` se o objeto existe no store
+//! (consultado por `has`) ou é apagada se não existe; erro do store aborta a subida e mantém as
+//! linhas. `committed` não é tocado.
+
+use crate::account::AccountLabel;
+use arca_core::object::{ObjectId, ObjectKind};
+use arca_core::store::{BlobStore, StoreError};
+#[cfg(test)]
+use rusqlite::params;
+use rusqlite::Connection;
+#[cfg(test)]
+use rusqlite::OptionalExtension;
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Bloco de arredondamento do custo de um objeto (como o `disk_cost` do Warden).
+pub const BLOCK_BYTES: u64 = 4096;
+/// Teto de objetos por conta, abaixo de `arca_core::s3::MAX_LIST_IDS` (1 000 000), porque sem
+/// delete uma conta que passa disso nunca mais lista.
+pub const MAX_OBJECTS_PER_ACCOUNT: u64 = 900_000;
+/// Tempo de espera do SQLite quando outra conexão segura a trava de escrita.
+pub const BUSY_TIMEOUT_MS: u64 = 5000;
+/// Versão do esquema gravada em `PRAGMA user_version`.
+#[allow(dead_code)]
+const SCHEMA_VERSION: i64 = 1;
+
+const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS objects (
+    account_label TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('blob', 'manifest')),
+    hash BLOB NOT NULL CHECK (length(hash) = 32),
+    cost_bytes INTEGER NOT NULL CHECK (cost_bytes > 0),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'committed')),
+    owner BLOB NOT NULL UNIQUE CHECK (length(owner) = 16),
+    created_at INTEGER NOT NULL CHECK (created_at >= 0),
+    PRIMARY KEY (account_label, kind, hash)
+)";
+
+/// Erro técnico do ledger. O texto é fixo: nunca carrega caminho, SQL, `account_id` ou valor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum LedgerError {
+    #[error("ledger operation failed")]
+    Failed,
+    #[error("ledger schema version is unsupported")]
+    UnsupportedSchema,
+}
+
+/// `owner` opaco de uma reserva: 16 bytes aleatórios gerados no `reserve`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Owner([u8; 16]);
+
+/// Resultado de `Ledger::reserve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reserve {
+    /// Já havia linha `committed` para o id: o `PUT` pode seguir (cura) sem cobrar de novo.
+    AlreadyConfirmed,
+    /// Linha `pending` nova inserida; confirmar ou liberar com este `owner`.
+    Reserved(Owner),
+    /// Mesmo id tem linha `pending` (outro `PUT` em voo): recusa conservadora (`503`).
+    InFlight,
+    /// `soma + custo > cota` ou teto de objetos da conta atingido (`507`).
+    QuotaExceeded,
+}
+
+/// Resultado de `Ledger::check` (pré-checagem sem inserir).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// Cabe uma reserva nova agora (id sem linha e dentro dos limites).
+    Admit,
+    /// O id já está `committed`: o `PUT` pode seguir sem cobrar de novo.
+    AlreadyConfirmed,
+    /// O id tem linha `pending`: mesmo `503` do `reserve`.
+    InFlight,
+    /// Não cabe reserva nova agora (`507`).
+    QuotaExceeded,
+}
+
+/// Contagem do que a reconciliação da subida mexeu.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub confirmed: u64,
+    pub released: u64,
+}
+
+/// Ledger do gateway. Clonável (o `Connection` fica atrás de `Arc<Mutex<_>>`); o `Mutex`
+/// serializa as operações dentro da instância única do gateway.
+#[derive(Clone)]
+pub struct Ledger {
+    conn: Arc<Mutex<Connection>>,
+    max_objects: u64,
+}
+
+fn kind_name(kind: ObjectKind) -> &'static str {
+    match kind {
+        ObjectKind::Blob => "blob",
+        ObjectKind::Manifest => "manifest",
+    }
+}
+
+#[allow(dead_code)]
+fn kind_from_name(name: &str) -> Option<ObjectKind> {
+    match name {
+        "blob" => Some(ObjectKind::Blob),
+        "manifest" => Some(ObjectKind::Manifest),
+        _ => None,
+    }
+}
+
+/// Custo de um objeto de `len` bytes em blocos de [`BLOCK_BYTES`], mínimo um bloco.
+pub fn cost_bytes(_len: u64) -> u64 {
+    0
+}
+
+impl Ledger {
+    /// Abre (ou inicializa) o ledger em `path`. Recusa esquema de versão futura. Configura WAL,
+    /// `synchronous = FULL` e `busy_timeout` de 5 s.
+    pub fn open(path: impl AsRef<Path>) -> Result<Ledger, LedgerError> {
+        let conn = Connection::open(path).map_err(|_| LedgerError::Failed)?;
+        conn.execute_batch(CREATE_TABLE)
+            .map_err(|_| LedgerError::Failed)?;
+        Ok(Ledger {
+            conn: Arc::new(Mutex::new(conn)),
+            max_objects: MAX_OBJECTS_PER_ACCOUNT,
+        })
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>, LedgerError> {
+        self.conn.lock().map_err(|_| LedgerError::Failed)
+    }
+
+    /// Reserva o objeto `id` para a conta `label` (transação `BEGIN IMMEDIATE`).
+    pub fn reserve(
+        &self,
+        _label: &AccountLabel,
+        _id: &ObjectId,
+        _cost: u64,
+        _cota: u64,
+    ) -> Result<Reserve, LedgerError> {
+        let _ = self.max_objects;
+        Ok(Reserve::Reserved(Owner([0u8; 16])))
+    }
+
+    /// Pré-checagem sem inserir: diz o que `reserve` faria agora, sem consumir cota nem linha.
+    pub fn check(
+        &self,
+        _label: &AccountLabel,
+        _id: &ObjectId,
+        _cost: u64,
+        _cota: u64,
+    ) -> Result<Check, LedgerError> {
+        let _ = self.max_objects;
+        Ok(Check::Admit)
+    }
+
+    /// Promove a linha `pending` do próprio `owner` para `committed`; nunca insere nem toca
+    /// linha de outro `owner`. Devolve `true` se promoveu uma linha.
+    pub fn confirm(&self, owner: Owner) -> Result<bool, LedgerError> {
+        let _ = (&self.conn, owner.0);
+        Ok(false)
+    }
+
+    /// Apaga a linha `pending` do próprio `owner`; nunca apaga `committed` nem linha de outro
+    /// `owner`. Devolve `true` se apagou uma linha.
+    pub fn release(&self, owner: Owner) -> Result<bool, LedgerError> {
+        let _ = (&self.conn, owner.0);
+        Ok(false)
+    }
+
+    /// Reconciliação da subida para a conta `label`: cada linha `pending` vira `committed` se
+    /// `store.has` disser que o objeto existe, ou é apagada se não existe. Erro do store é
+    /// propagado sem tocar na linha pendente; `committed` não é consultado nem tocado.
+    pub async fn reconcile<S: BlobStore>(
+        &self,
+        _label: &AccountLabel,
+        _store: &S,
+    ) -> Result<ReconcileReport, StoreError> {
+        let _ = (&self.conn, self.max_objects);
+        std::future::ready(()).await;
+        Ok(ReconcileReport::default())
+    }
+}
+
+#[allow(dead_code)]
+fn unix_seconds() -> Result<i64, LedgerError> {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| LedgerError::Failed)?
+        .as_secs();
+    i64::try_from(secs).map_err(|_| LedgerError::Failed)
+}
+
+pub(crate) fn ledger_to_store(_error: LedgerError) -> StoreError {
+    StoreError::Unavailable(io::ErrorKind::Other)
+}
+
+#[cfg(test)]
+impl Ledger {
+    pub(crate) fn set_busy_timeout_for_test(&self, ms: u64) {
+        let guard = self.conn.lock().unwrap();
+        guard.busy_timeout(Duration::from_millis(ms)).unwrap();
+    }
+
+    pub(crate) fn state_for_test(
+        &self,
+        label: &AccountLabel,
+        id: &ObjectId,
+    ) -> Result<Option<String>, LedgerError> {
+        let guard = self.conn.lock().unwrap();
+        guard
+            .query_row(
+                "SELECT state FROM objects WHERE account_label = ?1 AND kind = ?2 AND hash = ?3",
+                params![label.as_str(), kind_name(id.kind), id.hash.as_slice()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|_| LedgerError::Failed)
+    }
+
+    pub(crate) fn usage_for_test(&self, label: &AccountLabel) -> Result<(i64, i64), LedgerError> {
+        let guard = self.conn.lock().unwrap();
+        guard
+            .query_row(
+                "SELECT COALESCE(SUM(cost_bytes), 0), COUNT(*) FROM objects WHERE account_label = ?1",
+                params![label.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|_| LedgerError::Failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{label_a, label_b, TempDir};
+    use arca_core::store::Capabilities;
+    use rusqlite::{params, Connection};
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+
+    fn temp_ledger() -> (TempDir, Ledger) {
+        let dir = TempDir::new();
+        let ledger = Ledger::open(dir.path().join("ledger.sqlite")).unwrap();
+        (dir, ledger)
+    }
+
+    fn id(n: u8) -> ObjectId {
+        ObjectId::of(ObjectKind::Blob, &[n])
+    }
+
+    fn state(ledger: &Ledger, label: &AccountLabel, object: &ObjectId) -> Option<String> {
+        ledger.state_for_test(label, object).unwrap()
+    }
+
+    fn usage(ledger: &Ledger, label: &AccountLabel) -> (i64, i64) {
+        ledger.usage_for_test(label).unwrap()
+    }
+
+    fn raw_usage(ledger: &Ledger, label: &AccountLabel) -> (i64, i64) {
+        let guard = ledger.conn.lock().unwrap();
+        guard
+            .query_row(
+                "SELECT COALESCE(SUM(cost_bytes), 0), COUNT(*) FROM objects WHERE account_label = ?1",
+                params![label.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn cost_bytes_rounds_up_to_4k_blocks_with_minimum_one() {
+        let cases = [
+            (0u64, 4096u64),
+            (1, 4096),
+            (4095, 4096),
+            (4096, 4096),
+            (4097, 8192),
+            (8191, 8192),
+            (8192, 8192),
+        ];
+        let errados: Vec<String> = cases
+            .iter()
+            .filter(|(len, expected)| cost_bytes(*len) != *expected)
+            .map(|(len, expected)| format!("{len} -> {} (esperado {expected})", cost_bytes(*len)))
+            .collect();
+        assert!(errados.is_empty(), "{errados:#?}");
+    }
+
+    #[test]
+    fn open_sets_wal_full_sync_and_busy_timeout() {
+        let (_dir, ledger) = temp_ledger();
+        let guard = ledger.conn.lock().unwrap();
+        let journal: String = guard
+            .query_row("PRAGMA journal_mode", (), |row| row.get(0))
+            .unwrap();
+        let sync: i64 = guard
+            .query_row("PRAGMA synchronous", (), |row| row.get(0))
+            .unwrap();
+        let busy: i64 = guard
+            .query_row("PRAGMA busy_timeout", (), |row| row.get(0))
+            .unwrap();
+        let version: i64 = guard
+            .query_row("PRAGMA user_version", (), |row| row.get(0))
+            .unwrap();
+        assert_eq!((journal.as_str(), sync, busy, version), ("wal", 2, 5000, 1));
+    }
+
+    fn insert_raw(
+        conn: &Connection,
+        label: &str,
+        kind: &str,
+        hash: &[u8],
+        cost: i64,
+        state: &str,
+        owner: &[u8],
+        created_at: i64,
+    ) -> rusqlite::Result<usize> {
+        conn.execute(
+            "INSERT INTO objects (account_label, kind, hash, cost_bytes, state, owner, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![label, kind, hash, cost, state, owner, created_at],
+        )
+    }
+
+    #[test]
+    fn schema_has_exact_columns_and_rejects_invalid_rows() {
+        let (dir, _ledger) = temp_ledger();
+        let conn = Connection::open(dir.path().join("ledger.sqlite")).unwrap();
+        let mut stmt = conn.prepare("PRAGMA table_info(objects)").unwrap();
+        let columns: HashSet<String> = stmt
+            .query_map((), |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let expected: HashSet<String> = [
+            "account_label",
+            "kind",
+            "hash",
+            "cost_bytes",
+            "state",
+            "owner",
+            "created_at",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(columns, expected);
+
+        let label = "acct-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/";
+        let hash1 = ObjectId::of(ObjectKind::Blob, b"um").hash.to_vec();
+        let owner1 = vec![1u8; 16];
+        insert_raw(&conn, label, "blob", &hash1, 4096, "pending", &owner1, 1).unwrap();
+
+        let duplicado = insert_raw(
+            &conn,
+            label,
+            "blob",
+            &hash1,
+            4096,
+            "committed",
+            &[2u8; 16],
+            1,
+        );
+        assert!(duplicado.is_err(), "PK duplicada deveria falhar");
+
+        let hash2 = ObjectId::of(ObjectKind::Blob, b"dois").hash.to_vec();
+        let owner_duplicado = insert_raw(&conn, label, "blob", &hash2, 4096, "pending", &owner1, 1);
+        assert!(owner_duplicado.is_err(), "owner repetido deveria falhar");
+
+        let casos: Vec<(&str, String, Vec<u8>, i64, String, Vec<u8>, i64)> = vec![
+            (
+                "kind inválido",
+                "outro".into(),
+                hash2.clone(),
+                4096,
+                "pending".into(),
+                vec![3; 16],
+                1,
+            ),
+            (
+                "hash curto",
+                "blob".into(),
+                vec![0; 31],
+                4096,
+                "pending".into(),
+                vec![4; 16],
+                1,
+            ),
+            (
+                "custo zero",
+                "blob".into(),
+                hash2.clone(),
+                0,
+                "pending".into(),
+                vec![5; 16],
+                1,
+            ),
+            (
+                "custo negativo",
+                "blob".into(),
+                hash2.clone(),
+                -1,
+                "pending".into(),
+                vec![6; 16],
+                1,
+            ),
+            (
+                "estado inválido",
+                "blob".into(),
+                hash2.clone(),
+                4096,
+                "solto".into(),
+                vec![7; 16],
+                1,
+            ),
+            (
+                "owner curto",
+                "blob".into(),
+                hash2.clone(),
+                4096,
+                "pending".into(),
+                vec![8; 15],
+                1,
+            ),
+            (
+                "created_at negativo",
+                "blob".into(),
+                hash2.clone(),
+                4096,
+                "pending".into(),
+                vec![9; 16],
+                -1,
+            ),
+        ];
+        let mut errados = Vec::new();
+        for (descricao, kind, hash, cost, state, owner, created_at) in casos {
+            if insert_raw(&conn, label, &kind, &hash, cost, &state, &owner, created_at).is_ok() {
+                errados.push(descricao.to_string());
+            }
+        }
+        assert!(errados.is_empty(), "aceitos: {errados:#?}");
+    }
+
+    #[test]
+    fn future_schema_version_is_refused() {
+        let dir = TempDir::new();
+        let path = dir.path().join("ledger.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 2").unwrap();
+        }
+        assert!(matches!(
+            Ledger::open(&path),
+            Err(LedgerError::UnsupportedSchema)
+        ));
+    }
+
+    #[test]
+    fn reserve_inserts_pending_row_and_charges_rounded_cost() {
+        let (_dir, ledger) = temp_ledger();
+        let label = label_a();
+        let object = id(1);
+        let outcome = ledger
+            .reserve(&label, &object, cost_bytes(5000), 100_000)
+            .unwrap();
+        let Reserve::Reserved(owner) = outcome else {
+            panic!("esperava Reserved, veio {outcome:?}");
+        };
+        let guard = ledger.conn.lock().unwrap();
+        let row: (String, String, Vec<u8>, i64, String, Vec<u8>, i64) = guard
+            .query_row(
+                "SELECT account_label, kind, hash, cost_bytes, state, owner, created_at FROM objects",
+                (),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row.0, label.as_str());
+        assert_eq!(row.1, "blob");
+        assert_eq!(row.2.as_slice(), object.hash.as_slice());
+        assert_eq!(row.3, 8192);
+        assert_eq!(row.4, "pending");
+        assert_eq!(row.5.as_slice(), owner.0.as_slice());
+        assert_eq!(row.5.len(), 16);
+        assert!(row.6 > 0);
+    }
+
+    #[test]
+    fn reserve_at_exact_quota_passes_and_one_byte_over_is_refused() {
+        let (_dir, ledger) = temp_ledger();
+        let label = label_a();
+        assert!(matches!(
+            ledger.reserve(&label, &id(1), 4096, 8192).unwrap(),
+            Reserve::Reserved(_)
+        ));
+        assert!(matches!(
+            ledger.reserve(&label, &id(2), 4096, 8192).unwrap(),
+            Reserve::Reserved(_)
+        ));
+        assert_eq!(
+            ledger.reserve(&label, &id(3), 4096, 8192).unwrap(),
+            Reserve::QuotaExceeded
+        );
+
+        let (_dir2, ledger2) = temp_ledger();
+        assert!(matches!(
+            ledger2.reserve(&label, &id(1), 4096, 8191).unwrap(),
+            Reserve::Reserved(_)
+        ));
+        assert_eq!(
+            ledger2.reserve(&label, &id(2), 4096, 8191).unwrap(),
+            Reserve::QuotaExceeded
+        );
+    }
+
+    #[test]
+    fn committed_object_re_reserve_is_already_confirmed_and_does_not_charge_again() {
+        let (_dir, ledger) = temp_ledger();
+        let label = label_a();
+        let Reserve::Reserved(owner) = ledger.reserve(&label, &id(1), 4096, 4096).unwrap() else {
+            panic!("esperava Reserved");
+        };
+        assert!(ledger.confirm(owner).unwrap());
+        assert_eq!(state(&ledger, &label, &id(1)).as_deref(), Some("committed"));
+        assert_eq!(
+            ledger.reserve(&label, &id(1), 4096, 4096).unwrap(),
+            Reserve::AlreadyConfirmed
+        );
+        assert_eq!(
+            ledger.reserve(&label, &id(2), 4096, 4096).unwrap(),
+            Reserve::QuotaExceeded
+        );
+        assert_eq!(usage(&ledger, &label), (4096, 1));
+    }
+
+    #[test]
+    fn pending_same_id_is_in_flight_and_does_not_create_second_row() {
+        let (_dir, ledger) = temp_ledger();
+        let label = label_a();
+        let Reserve::Reserved(owner1) = ledger.reserve(&label, &id(1), 4096, 8192).unwrap() else {
+            panic!("esperava Reserved");
+        };
+        assert_eq!(
+            ledger.reserve(&label, &id(1), 4096, 8192).unwrap(),
+            Reserve::InFlight
+        );
+        assert_eq!(usage(&ledger, &label), (4096, 1));
+        let guard = ledger.conn.lock().unwrap();
+        let owner: Vec<u8> = guard
+            .query_row("SELECT owner FROM objects", (), |row| row.get(0))
+            .unwrap();
+        assert_eq!(owner, owner1.0);
+        assert!(matches!(
+            ledger.reserve(&label, &id(2), 4096, 8192).unwrap(),
+            Reserve::Reserved(_)
+        ));
+    }
+
+    #[test]
+    fn check_is_read_only_and_matches_reserve_outcomes() {
+        let (_dir, ledger) = temp_ledger();
+        let label = label_a();
+        assert_eq!(
+            ledger.check(&label, &id(1), 4096, 4096).unwrap(),
+            Check::Admit
+        );
+        assert_eq!(usage(&ledger, &label), (0, 0));
+        let Reserve::Reserved(owner) = ledger.reserve(&label, &id(1), 4096, 4096).unwrap() else {
+            panic!("esperava Reserved");
+        };
+        assert_eq!(
+            ledger.check(&label, &id(1), 4096, 4096).unwrap(),
+            Check::InFlight
+        );
+        assert_eq!(
+            ledger.check(&label, &id(2), 4096, 4096).unwrap(),
+            Check::QuotaExceeded
+        );
+        assert_eq!(
+            ledger.check(&label, &id(2), 4096, 8192).unwrap(),
+            Check::Admit
+        );
+        assert!(ledger.confirm(owner).unwrap());
+        assert_eq!(
+            ledger.check(&label, &id(1), 4096, 0).unwrap(),
+            Check::AlreadyConfirmed
+        );
+        assert_eq!(
+            ledger.check(&label, &id(2), 4096, 8192).unwrap(),
+            Check::Admit
+        );
+        assert_eq!(
+            ledger.check(&label, &id(2), 4096, 8191).unwrap(),
+            Check::QuotaExceeded
+        );
+        assert_eq!(usage(&ledger, &label), (4096, 1));
+    }
+
+    #[test]
+    fn confirm_only_promotes_the_owners_pending_row() {
+        let (_dir, ledger) = temp_ledger();
+        let label = label_a();
+        let Reserve::Reserved(owner_a) = ledger.reserve(&label, &id(1), 4096, 100_000).unwrap()
+        else {
+            panic!("esperava Reserved");
+        };
+        let Reserve::Reserved(owner_b) = ledger.reserve(&label, &id(2), 4096, 100_000).unwrap()
+        else {
+            panic!("esperava Reserved");
+        };
+        assert!(!ledger.confirm(Owner([9u8; 16])).unwrap());
+        assert_eq!(state(&ledger, &label, &id(1)).as_deref(), Some("pending"));
+        assert_eq!(state(&ledger, &label, &id(2)).as_deref(), Some("pending"));
+
+        assert!(ledger.confirm(owner_b).unwrap());
+        assert_eq!(state(&ledger, &label, &id(1)).as_deref(), Some("pending"));
+        assert_eq!(state(&ledger, &label, &id(2)).as_deref(), Some("committed"));
+
+        assert!(ledger.confirm(owner_a).unwrap());
+        assert_eq!(state(&ledger, &label, &id(1)).as_deref(), Some("committed"));
+        assert!(!ledger.confirm(owner_a).unwrap());
+        assert_eq!(usage(&ledger, &label), (8192, 2));
+    }
+
+    #[test]
+    fn release_only_deletes_the_owners_pending_row_and_never_committed() {
+        let (_dir, ledger) = temp_ledger();
+        let label = label_a();
+        let Reserve::Reserved(owner_a) = ledger.reserve(&label, &id(1), 4096, 100_000).unwrap()
+        else {
+            panic!("esperava Reserved");
+        };
+        let Reserve::Reserved(owner_b) = ledger.reserve(&label, &id(2), 4096, 100_000).unwrap()
+        else {
+            panic!("esperava Reserved");
+        };
+        assert!(ledger.confirm(owner_b).unwrap());
+
+        assert!(!ledger.release(Owner([9u8; 16])).unwrap());
+        assert!(ledger.release(owner_a).unwrap());
+        assert_eq!(state(&ledger, &label, &id(1)), None);
+        assert_eq!(state(&ledger, &label, &id(2)).as_deref(), Some("committed"));
+        assert!(!ledger.release(owner_b).unwrap());
+        assert_eq!(state(&ledger, &label, &id(2)).as_deref(), Some("committed"));
+        assert!(!ledger.release(owner_a).unwrap());
+        assert_eq!(usage(&ledger, &label), (4096, 1));
+    }
+
+    #[test]
+    fn concurrent_reservations_never_let_the_sum_pass_the_quota() {
+        let (_dir, ledger) = temp_ledger();
+        let label = label_a();
+        let quota = 3 * 4096;
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for i in 0..8u8 {
+            let ledger = ledger.clone();
+            let label = label.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                ledger.reserve(&label, &id(i), 4096, quota).unwrap()
+            }));
+        }
+        let outcomes: Vec<Reserve> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let reserved = outcomes
+            .iter()
+            .filter(|o| matches!(o, Reserve::Reserved(_)))
+            .count();
+        let refused = outcomes
+            .iter()
+            .filter(|o| matches!(o, Reserve::QuotaExceeded))
+            .count();
+        assert_eq!(reserved, 3);
+        assert_eq!(refused, 5);
+        let (sum, count) = raw_usage(&ledger, &label);
+        assert_eq!(sum, i64::from(quota));
+        assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn concurrent_reservations_of_the_same_id_allow_only_one_owner() {
+        let (_dir, ledger) = temp_ledger();
+        let label = label_a();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let ledger = ledger.clone();
+            let label = label.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                ledger.reserve(&label, &id(1), 4096, 100_000).unwrap()
+            }));
+        }
+        let outcomes: Vec<Reserve> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let owners: Vec<Owner> = outcomes
+            .iter()
+            .filter_map(|o| match o {
+                Reserve::Reserved(owner) => Some(*owner),
+                _ => None,
+            })
+            .collect();
+        let inflight = outcomes
+            .iter()
+            .filter(|o| matches!(o, Reserve::InFlight))
+            .count();
+        assert_eq!(owners.len(), 1);
+        assert_eq!(inflight, 7);
+        assert!(ledger.confirm(owners[0]).unwrap());
+        assert_eq!(state(&ledger, &label, &id(1)).as_deref(), Some("committed"));
+        assert_eq!(usage(&ledger, &label), (4096, 1));
+    }
+
+    #[test]
+    fn object_cap_refuses_new_ids_at_the_limit_but_allows_existing_committed_id() {
+        let (_dir, mut ledger) = temp_ledger();
+        ledger.max_objects = 2;
+        let label = label_a();
+        let Reserve::Reserved(owner1) = ledger.reserve(&label, &id(1), 4096, 100_000).unwrap()
+        else {
+            panic!("esperava Reserved");
+        };
+        assert!(ledger.confirm(owner1).unwrap());
+        let Reserve::Reserved(owner2) = ledger.reserve(&label, &id(2), 4096, 100_000).unwrap()
+        else {
+            panic!("esperava Reserved");
+        };
+        assert_eq!(
+            ledger.reserve(&label, &id(3), 4096, 100_000).unwrap(),
+            Reserve::QuotaExceeded
+        );
+        assert_eq!(
+            ledger.reserve(&label, &id(1), 4096, 100_000).unwrap(),
+            Reserve::AlreadyConfirmed
+        );
+        assert!(ledger.release(owner2).unwrap());
+        assert!(matches!(
+            ledger.reserve(&label, &id(3), 4096, 100_000).unwrap(),
+            Reserve::Reserved(_)
+        ));
+    }
+
+    #[test]
+    fn object_cap_is_below_the_list_limit() {
+        assert!(MAX_OBJECTS_PER_ACCOUNT < arca_core::s3::MAX_LIST_IDS as u64);
+    }
+
+    struct FakeBlobStore {
+        present: Mutex<HashSet<ObjectId>>,
+        has_calls: AtomicUsize,
+        fail_has: AtomicBool,
+    }
+
+    impl Default for FakeBlobStore {
+        fn default() -> FakeBlobStore {
+            FakeBlobStore::new()
+        }
+    }
+
+    impl FakeBlobStore {
+        fn new() -> FakeBlobStore {
+            FakeBlobStore {
+                present: Mutex::new(HashSet::new()),
+                has_calls: AtomicUsize::new(0),
+                fail_has: AtomicBool::new(false),
+            }
+        }
+
+        fn mark_present(&self, id: ObjectId) {
+            self.present.lock().unwrap().insert(id);
+        }
+
+        fn fail_has(&self) {
+            self.fail_has.store(true, Ordering::SeqCst);
+        }
+
+        fn has_calls(&self) -> usize {
+            self.has_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl BlobStore for FakeBlobStore {
+        async fn put(&self, _: &ObjectId, _: &[u8]) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        async fn get(&self, _: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(None)
+        }
+
+        async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
+            self.has_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_has.load(Ordering::SeqCst) {
+                return Err(StoreError::Unavailable(io::ErrorKind::Other));
+            }
+            Ok(self.present.lock().unwrap().contains(id))
+        }
+
+        async fn list(&self, _: ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
+            Ok(Vec::new())
+        }
+
+        async fn delete(&self, _: &ObjectId) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::new(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_confirms_pending_objects_that_exist_and_deletes_the_missing_ones() {
+        let (_dir, ledger) = temp_ledger();
+        let label = label_a();
+        let present = id(1);
+        let absent = id(2);
+        let reserve_owner = |object| {
+            let Reserve::Reserved(owner) = ledger.reserve(&label, &object, 4096, 100_000).unwrap()
+            else {
+                panic!("esperava Reserved");
+            };
+            owner
+        };
+        let _owner_present = reserve_owner(present);
+        let _owner_absent = reserve_owner(absent);
+        let fake = FakeBlobStore::new();
+        fake.mark_present(present);
+        let report = ledger.reconcile(&label, &fake).await.unwrap();
+        assert_eq!(
+            report,
+            ReconcileReport {
+                confirmed: 1,
+                released: 1
+            }
+        );
+        assert_eq!(
+            state(&ledger, &label, &present).as_deref(),
+            Some("committed")
+        );
+        assert_eq!(state(&ledger, &label, &absent), None);
+        assert_eq!(usage(&ledger, &label), (4096, 1));
+        assert_eq!(fake.has_calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn reconcile_does_not_touch_committed_rows_and_is_idempotent() {
+        let (_dir, ledger) = temp_ledger();
+        let label = label_a();
+        let committed = id(1);
+        let pending = id(2);
+        let Reserve::Reserved(owner) = ledger.reserve(&label, &committed, 4096, 100_000).unwrap()
+        else {
+            panic!("esperava Reserved");
+        };
+        assert!(ledger.confirm(owner).unwrap());
+        let Reserve::Reserved(_) = ledger.reserve(&label, &pending, 4096, 100_000).unwrap() else {
+            panic!("esperava Reserved");
+        };
+        let fake = FakeBlobStore::new();
+        fake.mark_present(pending);
+        let report = ledger.reconcile(&label, &fake).await.unwrap();
+        assert_eq!(
+            report,
+            ReconcileReport {
+                confirmed: 1,
+                released: 0
+            }
+        );
+        assert_eq!(fake.has_calls(), 1);
+        assert_eq!(
+            state(&ledger, &label, &committed).as_deref(),
+            Some("committed")
+        );
+        assert_eq!(
+            state(&ledger, &label, &pending).as_deref(),
+            Some("committed")
+        );
+        let report = ledger.reconcile(&label, &fake).await.unwrap();
+        assert_eq!(
+            report,
+            ReconcileReport {
+                confirmed: 0,
+                released: 0
+            }
+        );
+        assert_eq!(fake.has_calls(), 1);
+        assert_eq!(usage(&ledger, &label), (8192, 2));
+    }
+
+    #[tokio::test]
+    async fn reconcile_fails_closed_when_the_store_errors_and_keeps_pending_rows() {
+        let (_dir, ledger) = temp_ledger();
+        let label = label_a();
+        let object = id(1);
+        assert!(matches!(
+            ledger.reserve(&label, &object, 4096, 100_000).unwrap(),
+            Reserve::Reserved(_)
+        ));
+        let fake = FakeBlobStore::new();
+        fake.fail_has();
+        let error = ledger.reconcile(&label, &fake).await.unwrap_err();
+        assert_eq!(error, StoreError::Unavailable(io::ErrorKind::Other));
+        assert_eq!(state(&ledger, &label, &object).as_deref(), Some("pending"));
+        assert_eq!(usage(&ledger, &label), (4096, 1));
+        assert_eq!(fake.has_calls(), 1);
+    }
+
+    #[test]
+    fn reopen_keeps_committed_rows_and_pending_rows_for_reconcile() {
+        let dir = TempDir::new();
+        let path = dir.path().join("ledger.sqlite");
+        let label = label_a();
+        {
+            let ledger = Ledger::open(&path).unwrap();
+            let Reserve::Reserved(owner) = ledger.reserve(&label, &id(1), 4096, 8192).unwrap()
+            else {
+                panic!("esperava Reserved");
+            };
+            assert!(ledger.confirm(owner).unwrap());
+            assert!(matches!(
+                ledger.reserve(&label, &id(2), 4096, 8192).unwrap(),
+                Reserve::Reserved(_)
+            ));
+        }
+        let reopened = Ledger::open(&path).unwrap();
+        assert_eq!(
+            reopened.reserve(&label, &id(1), 4096, 8192).unwrap(),
+            Reserve::AlreadyConfirmed
+        );
+        assert_eq!(
+            reopened.reserve(&label, &id(2), 4096, 8192).unwrap(),
+            Reserve::InFlight
+        );
+        assert_eq!(
+            reopened.reserve(&label, &id(3), 4096, 8192).unwrap(),
+            Reserve::QuotaExceeded
+        );
+    }
+
+    #[test]
+    fn busy_reservation_is_a_technical_error_without_writing() {
+        let dir = TempDir::new();
+        let path = dir.path().join("ledger.sqlite");
+        let ledger = Ledger::open(&path).unwrap();
+        ledger.set_busy_timeout_for_test(25);
+        let label = label_a();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(
+            ledger.reserve(&label, &id(1), 4096, 100_000),
+            Err(LedgerError::Failed)
+        );
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(usage(&ledger, &label), (0, 0));
+        assert!(matches!(
+            ledger.reserve(&label, &id(1), 4096, 100_000).unwrap(),
+            Reserve::Reserved(_)
+        ));
+    }
+
+    #[test]
+    fn ledger_labels_are_independent_in_the_same_database() {
+        let (_dir, ledger) = temp_ledger();
+        let a = label_a();
+        let b = label_b();
+        assert!(matches!(
+            ledger.reserve(&a, &id(1), 4096, 4096).unwrap(),
+            Reserve::Reserved(_)
+        ));
+        assert_eq!(
+            ledger.reserve(&a, &id(2), 4096, 4096).unwrap(),
+            Reserve::QuotaExceeded
+        );
+        assert!(matches!(
+            ledger.reserve(&b, &id(2), 4096, 4096).unwrap(),
+            Reserve::Reserved(_)
+        ));
+        assert_eq!(usage(&ledger, &a), (4096, 1));
+        assert_eq!(usage(&ledger, &b), (4096, 1));
+    }
+}

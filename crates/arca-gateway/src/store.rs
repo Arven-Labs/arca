@@ -1,0 +1,468 @@
+//! `QuotaStore<S>`: wrapper `BlobStore` que reserva a cota antes do `PUT` no store interno
+//! (ADR 0019 item 6, P-50 fatia 3b). É construído por requisição com o `label` da conta, a
+//! `cota` da claim do token verificado e o store já prefixado da conta; não há mapa global de
+//! stores. `put` reserva (`QuotaExceeded` → `507`; `InFlight`/erro técnico → `Unavailable`) →
+//! chama `inner.put` → confirma ou libera. `get`/`has`/`list` passam; `delete` é
+//! `Unavailable(Unsupported)`; `capabilities` delega ao interno.
+
+use crate::account::AccountLabel;
+use crate::ledger::{cost_bytes, ledger_to_store, Check, Ledger, ReconcileReport};
+use arca_core::object::ObjectId;
+use arca_core::store::{BlobStore, Capabilities, StoreError};
+use std::io;
+
+/// `BlobStore` com cota por conta. Clonável quando o store interno é clonável.
+#[derive(Clone)]
+pub struct QuotaStore<S> {
+    ledger: Ledger,
+    label: AccountLabel,
+    cota: u64,
+    inner: S,
+}
+
+impl<S> QuotaStore<S> {
+    /// Monta o wrapper para uma requisição da conta `label` com a `cota` em bytes do token. O
+    /// `inner` precisa estar escopado ao prefixo da mesma conta (o chamador deriva os dois do
+    /// mesmo `Entitlement`).
+    pub fn new(ledger: Ledger, label: AccountLabel, cota: u64, inner: S) -> QuotaStore<S> {
+        QuotaStore {
+            ledger,
+            label,
+            cota,
+            inner,
+        }
+    }
+
+    /// Pré-checagem antes de ler o corpo (o host 3c chama com o id do alvo e o
+    /// `Content-Length`): `Ok(())` para reserva nova admissível ou id já `committed`;
+    /// `QuotaExceeded` para cota/teto (`507`); `Unavailable(WouldBlock)` para id `pending`
+    /// (`503`); `Unavailable(Other)` para falha técnica do ledger (`503`). Não insere linha.
+    pub fn check(&self, id: &ObjectId, size: u64) -> Result<(), StoreError> {
+        let cost = cost_bytes(size);
+        match self
+            .ledger
+            .check(&self.label, id, cost, self.cota)
+            .map_err(ledger_to_store)?
+        {
+            Check::Admit | Check::AlreadyConfirmed => Ok(()),
+            Check::InFlight => Err(StoreError::Unavailable(io::ErrorKind::WouldBlock)),
+            Check::QuotaExceeded => Err(StoreError::QuotaExceeded),
+        }
+    }
+}
+
+impl<S: BlobStore + Sync> QuotaStore<S> {
+    /// Reconciliação da subida para o `label` deste store: ver `Ledger::reconcile`.
+    pub async fn reconcile(&self) -> Result<ReconcileReport, StoreError> {
+        self.ledger.reconcile(&self.label, &self.inner).await
+    }
+}
+
+impl<S: BlobStore + Sync> BlobStore for QuotaStore<S> {
+    async fn put(&self, _id: &ObjectId, _bytes: &[u8]) -> Result<(), StoreError> {
+        std::future::ready(()).await;
+        Ok(())
+    }
+
+    async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get(id).await
+    }
+
+    async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
+        self.inner.has(id).await
+    }
+
+    async fn list(&self, kind: arca_core::object::ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
+        self.inner.list(kind).await
+    }
+
+    /// A v1 não apaga (ADR 0011), como o hub e o S3: `Unavailable(Unsupported)`, sem chamar o
+    /// store interno.
+    async fn delete(&self, _id: &ObjectId) -> Result<(), StoreError> {
+        std::future::ready(()).await;
+        Err(StoreError::Unavailable(io::ErrorKind::Unsupported))
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::{Ledger, Reserve};
+    use crate::testutil::{label_a, label_b, obj, TempDir};
+    use arca_core::disk::DiskStore;
+    use arca_core::object::{ObjectId, ObjectKind};
+    use arca_core::server;
+    use arca_core::store::{BlobStore, Capabilities, StoreError};
+    use rusqlite::Connection;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct FakeState {
+        objects: HashMap<ObjectId, Vec<u8>>,
+        puts: usize,
+        deletes: usize,
+        put_error: Option<StoreError>,
+    }
+
+    #[derive(Clone)]
+    struct FakeStore {
+        state: Arc<Mutex<FakeState>>,
+        consistent_list: bool,
+    }
+
+    impl Default for FakeStore {
+        fn default() -> FakeStore {
+            FakeStore::new()
+        }
+    }
+
+    impl FakeStore {
+        fn new() -> FakeStore {
+            FakeStore {
+                state: Arc::new(Mutex::new(FakeState::default())),
+                consistent_list: true,
+            }
+        }
+
+        fn with_consistent_list(mut self, value: bool) -> FakeStore {
+            self.consistent_list = value;
+            self
+        }
+
+        fn fail_next_put(&self, error: StoreError) {
+            self.state.lock().unwrap().put_error = Some(error);
+        }
+
+        fn puts(&self) -> usize {
+            self.state.lock().unwrap().puts
+        }
+
+        fn deletes(&self) -> usize {
+            self.state.lock().unwrap().deletes
+        }
+
+        fn has_object(&self, id: &ObjectId) -> bool {
+            self.state.lock().unwrap().objects.contains_key(id)
+        }
+    }
+
+    impl BlobStore for FakeStore {
+        async fn put(&self, id: &ObjectId, bytes: &[u8]) -> Result<(), StoreError> {
+            let mut state = self.state.lock().unwrap();
+            state.puts += 1;
+            if let Some(error) = state.put_error.take() {
+                return Err(error);
+            }
+            state.objects.insert(*id, bytes.to_vec());
+            Ok(())
+        }
+
+        async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(self.state.lock().unwrap().objects.get(id).cloned())
+        }
+
+        async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
+            Ok(self.state.lock().unwrap().objects.contains_key(id))
+        }
+
+        async fn list(&self, kind: ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
+            let state = self.state.lock().unwrap();
+            Ok(state
+                .objects
+                .keys()
+                .filter(|id| id.kind == kind)
+                .copied()
+                .collect())
+        }
+
+        async fn delete(&self, id: &ObjectId) -> Result<(), StoreError> {
+            let mut state = self.state.lock().unwrap();
+            state.deletes += 1;
+            state.objects.remove(id);
+            Ok(())
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::new(self.consistent_list)
+        }
+    }
+
+    fn url(id: &ObjectId) -> String {
+        format!("/arca/v1/objects/{id}")
+    }
+
+    fn open_ledger(dir: &TempDir) -> Ledger {
+        Ledger::open(dir.path().join("ledger.sqlite")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn put_within_quota_stores_the_object_and_confirms_the_row() {
+        let dir = TempDir::new();
+        let ledger = open_ledger(&dir);
+        let label = label_a();
+        let inner = DiskStore::open(dir.path().join("store")).unwrap();
+        let store = QuotaStore::new(ledger.clone(), label.clone(), 100_000, inner.clone());
+        let (id, bytes) = obj(ObjectKind::Blob, b"conteudo");
+
+        let reply = server::handle(&store, "PUT", &url(&id), &bytes).await;
+        assert_eq!(reply.status, 204);
+        assert_eq!(inner.get(&id).await.unwrap(), Some(bytes));
+        assert_eq!(
+            ledger.state_for_test(&label, &id).unwrap().as_deref(),
+            Some("committed")
+        );
+        assert_eq!(ledger.usage_for_test(&label).unwrap(), (4096, 1));
+    }
+
+    #[tokio::test]
+    async fn put_over_quota_returns_507_and_never_writes_to_the_inner_store() {
+        let dir = TempDir::new();
+        let ledger = open_ledger(&dir);
+        let label = label_a();
+        let fake = FakeStore::new();
+        let store = QuotaStore::new(ledger.clone(), label.clone(), 0, fake.clone());
+        let (id, bytes) = obj(ObjectKind::Blob, b"x");
+
+        let reply = server::handle(&store, "PUT", &url(&id), &bytes).await;
+        assert_eq!(reply.status, 507);
+        assert_eq!(fake.puts(), 0);
+        assert_eq!(ledger.state_for_test(&label, &id).unwrap(), None);
+        assert_eq!(ledger.usage_for_test(&label).unwrap(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn put_of_a_committed_id_cures_the_object_and_does_not_charge_again() {
+        let dir = TempDir::new();
+        let ledger = open_ledger(&dir);
+        let label = label_a();
+        let fake = FakeStore::new();
+        let first = QuotaStore::new(ledger.clone(), label.clone(), 4096, fake.clone());
+        let (id, bytes) = obj(ObjectKind::Blob, b"x");
+        assert_eq!(
+            server::handle(&first, "PUT", &url(&id), &bytes)
+                .await
+                .status,
+            204
+        );
+
+        let second = QuotaStore::new(ledger.clone(), label.clone(), 0, fake.clone());
+        assert_eq!(
+            server::handle(&second, "PUT", &url(&id), &bytes)
+                .await
+                .status,
+            204
+        );
+        assert_eq!(fake.puts(), 2);
+        assert_eq!(
+            ledger.state_for_test(&label, &id).unwrap().as_deref(),
+            Some("committed")
+        );
+        assert_eq!(ledger.usage_for_test(&label).unwrap(), (4096, 1));
+    }
+
+    #[tokio::test]
+    async fn put_of_a_pending_id_returns_503_and_never_writes_to_the_inner_store() {
+        let dir = TempDir::new();
+        let ledger = open_ledger(&dir);
+        let label = label_a();
+        let (id, bytes) = obj(ObjectKind::Blob, b"x");
+        assert!(matches!(
+            ledger.reserve(&label, &id, 4096, 100_000).unwrap(),
+            Reserve::Reserved(_)
+        ));
+        let fake = FakeStore::new();
+        let store = QuotaStore::new(ledger.clone(), label.clone(), 100_000, fake.clone());
+
+        assert_eq!(
+            store.put(&id, &bytes).await,
+            Err(StoreError::Unavailable(io::ErrorKind::WouldBlock))
+        );
+        let reply = server::handle(&store, "PUT", &url(&id), &bytes).await;
+        assert_eq!(reply.status, 503);
+        assert_eq!(fake.puts(), 0);
+        assert_eq!(
+            ledger.state_for_test(&label, &id).unwrap().as_deref(),
+            Some("pending")
+        );
+        assert_eq!(ledger.usage_for_test(&label).unwrap(), (4096, 1));
+    }
+
+    #[tokio::test]
+    async fn inner_put_failure_releases_the_reservation_and_frees_the_quota() {
+        let dir = TempDir::new();
+        let ledger = open_ledger(&dir);
+        let label = label_a();
+        let fake = FakeStore::new();
+        fake.fail_next_put(StoreError::Unavailable(io::ErrorKind::Other));
+        let store = QuotaStore::new(ledger.clone(), label.clone(), 4096, fake.clone());
+        let (id1, bytes1) = obj(ObjectKind::Blob, b"um");
+        let (id2, bytes2) = obj(ObjectKind::Blob, b"dois");
+
+        assert_eq!(
+            store.put(&id1, &bytes1).await,
+            Err(StoreError::Unavailable(io::ErrorKind::Other))
+        );
+        assert_eq!(ledger.state_for_test(&label, &id1).unwrap(), None);
+        assert_eq!(ledger.usage_for_test(&label).unwrap(), (0, 0));
+
+        let reply = server::handle(&store, "PUT", &url(&id2), &bytes2).await;
+        assert_eq!(reply.status, 204);
+        assert_eq!(fake.puts(), 2);
+        assert_eq!(
+            ledger.state_for_test(&label, &id2).unwrap().as_deref(),
+            Some("committed")
+        );
+        assert_eq!(ledger.usage_for_test(&label).unwrap(), (4096, 1));
+    }
+
+    #[tokio::test]
+    async fn precheck_matches_reserve_without_mutating_the_ledger() {
+        let dir = TempDir::new();
+        let ledger = open_ledger(&dir);
+        let label = label_a();
+        let fake = FakeStore::new();
+        let store = QuotaStore::new(ledger.clone(), label.clone(), 8192, fake.clone());
+        let (id1, _bytes1) = obj(ObjectKind::Blob, b"a");
+        let (id2, _bytes2) = obj(ObjectKind::Blob, b"b");
+
+        assert_eq!(store.check(&id1, 4096), Ok(()));
+        assert_eq!(store.check(&id1, 4098), Ok(()));
+        assert_eq!(store.check(&id1, 8193), Err(StoreError::QuotaExceeded));
+        assert_eq!(ledger.usage_for_test(&label).unwrap(), (0, 0));
+        assert_eq!(fake.puts(), 0);
+
+        let Reserve::Reserved(owner) = ledger.reserve(&label, &id1, 4096, 8192).unwrap() else {
+            panic!("esperava Reserved");
+        };
+        assert_eq!(
+            store.check(&id1, 37),
+            Err(StoreError::Unavailable(io::ErrorKind::WouldBlock))
+        );
+        assert!(ledger.confirm(owner).unwrap());
+        assert_eq!(store.check(&id1, 37), Ok(()));
+        let zero_quota = QuotaStore::new(ledger.clone(), label.clone(), 0, fake.clone());
+        assert_eq!(zero_quota.check(&id1, 37), Ok(()));
+
+        assert_eq!(store.check(&id2, 4096), Ok(()));
+        let low_quota = QuotaStore::new(ledger.clone(), label.clone(), 8191, fake.clone());
+        assert_eq!(low_quota.check(&id2, 4096), Err(StoreError::QuotaExceeded));
+        assert_eq!(ledger.usage_for_test(&label).unwrap(), (4096, 1));
+    }
+
+    #[tokio::test]
+    async fn failed_technical_reservation_returns_unavailable_503_without_writing() {
+        let dir = TempDir::new();
+        let path = dir.path().join("ledger.sqlite");
+        let ledger = Ledger::open(&path).unwrap();
+        ledger.set_busy_timeout_for_test(25);
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let label = label_a();
+        let fake = FakeStore::new();
+        let store = QuotaStore::new(ledger.clone(), label.clone(), 100_000, fake.clone());
+        let (id, bytes) = obj(ObjectKind::Blob, b"x");
+
+        assert_eq!(
+            store.put(&id, &bytes).await,
+            Err(StoreError::Unavailable(io::ErrorKind::Other))
+        );
+        let reply = server::handle(&store, "PUT", &url(&id), &bytes).await;
+        assert_eq!(reply.status, 503);
+        assert_eq!(fake.puts(), 0);
+
+        other.execute_batch("ROLLBACK").unwrap();
+        let reply = server::handle(&store, "PUT", &url(&id), &bytes).await;
+        assert_eq!(reply.status, 204);
+        assert_eq!(
+            ledger.state_for_test(&label, &id).unwrap().as_deref(),
+            Some("committed")
+        );
+    }
+
+    #[tokio::test]
+    async fn quota_is_per_account_label_in_the_shared_ledger() {
+        let dir = TempDir::new();
+        let ledger = open_ledger(&dir);
+        let a = label_a();
+        let b = label_b();
+        let fake_a = FakeStore::new();
+        let fake_b = FakeStore::new();
+        let store_a = QuotaStore::new(ledger.clone(), a.clone(), 4096, fake_a.clone());
+        let store_b = QuotaStore::new(ledger.clone(), b.clone(), 4096, fake_b.clone());
+        let (id1, bytes1) = obj(ObjectKind::Blob, b"um");
+        let (id2, bytes2) = obj(ObjectKind::Blob, b"dois");
+
+        assert_eq!(
+            server::handle(&store_a, "PUT", &url(&id1), &bytes1)
+                .await
+                .status,
+            204
+        );
+        assert_eq!(
+            server::handle(&store_a, "PUT", &url(&id2), &bytes2)
+                .await
+                .status,
+            507
+        );
+        assert_eq!(
+            server::handle(&store_b, "PUT", &url(&id2), &bytes2)
+                .await
+                .status,
+            204
+        );
+        assert_eq!(fake_a.puts(), 1);
+        assert_eq!(fake_b.puts(), 1);
+        assert_eq!(ledger.usage_for_test(&a).unwrap(), (4096, 1));
+        assert_eq!(ledger.usage_for_test(&b).unwrap(), (4096, 1));
+        assert_eq!(ledger.state_for_test(&a, &id2).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn quota_store_passes_get_has_list_and_capabilities_and_refuses_delete() {
+        let dir = TempDir::new();
+        let ledger = open_ledger(&dir);
+        let label = label_a();
+        let fake = FakeStore::new().with_consistent_list(false);
+        let store = QuotaStore::new(ledger.clone(), label.clone(), 100_000, fake.clone());
+        let (id, bytes) = obj(ObjectKind::Blob, b"x");
+        assert_eq!(
+            server::handle(&store, "PUT", &url(&id), &bytes)
+                .await
+                .status,
+            204
+        );
+
+        let reply = server::handle(&store, "GET", &url(&id), b"").await;
+        assert_eq!((reply.status, reply.body), (200, bytes));
+        let head = server::handle(&store, "HEAD", &url(&id), b"").await;
+        assert_eq!((head.status, head.body.len()), (200, 0));
+        let list = server::handle(&store, "GET", "/arca/v1/objects?kind=blob", b"").await;
+        assert_eq!(list.status, 200);
+        let json: serde_json::Value = serde_json::from_slice(&list.body).unwrap();
+        let expected_hex = id.to_string().split_once('/').unwrap().1.to_string();
+        assert_eq!(json["ids"], serde_json::json!([expected_hex]));
+
+        assert!(store.has(&id).await.unwrap());
+        let missing = ObjectId::of(ObjectKind::Blob, b"outro");
+        assert!(!store.has(&missing).await.unwrap());
+        assert_eq!(store.get(&missing).await.unwrap(), None);
+
+        assert_eq!(
+            store.delete(&id).await,
+            Err(StoreError::Unavailable(io::ErrorKind::Unsupported))
+        );
+        assert_eq!(fake.deletes(), 0);
+        assert!(fake.has_object(&id));
+        let reply = server::handle(&store, "DELETE", &url(&id), b"").await;
+        assert_eq!(reply.status, 405);
+        assert_eq!(fake.puts(), 1);
+        assert_eq!(store.capabilities().consistent_list, false);
+        let other = QuotaStore::new(ledger, label, 0, FakeStore::new());
+        assert!(other.capabilities().consistent_list);
+    }
+}

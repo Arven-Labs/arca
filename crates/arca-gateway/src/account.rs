@@ -2,6 +2,7 @@
 //! canônica. O gateway não normaliza nem aceita duas formas: o `sha256` do prefixo
 //! `acct-<hex>/` é calculado sobre os bytes UTF-8 exatos desta forma.
 
+use sha2::{Digest, Sha256};
 use std::fmt;
 
 /// `account_id` interno do arven, já validado como UUID v7 canônico. `Debug` é redigido para
@@ -50,5 +51,62 @@ impl AccountId {
 impl fmt::Display for AccountId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// Rótulo único de uma conta: `acct-<sha256 dos bytes UTF-8 exatos do account_id>/`
+/// (ADR 0019 item 3). É o que o gateway usa no prefixo S3, no ledger, no semáforo e no log; o
+/// `sub` cru não é gravado no SQLite. O hash é calculado uma vez sobre a forma canônica de
+/// `AccountId`, sem normalização.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct AccountLabel(String);
+
+impl AccountLabel {
+    /// `acct-` + 64 dígitos hex minúsculos do SHA-256 + `/`.
+    pub fn of(account_id: &AccountId) -> AccountLabel {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = Sha256::digest(account_id.as_str().as_bytes());
+        let mut label = String::with_capacity(6 + 64 + 1);
+        label.push_str("acct-");
+        for &byte in digest.iter() {
+            label.push(HEX[usize::from(byte >> 4)] as char);
+            label.push(HEX[usize::from(byte & 0x0f)] as char);
+        }
+        label.push('/');
+        AccountLabel(label)
+    }
+
+    /// O rótulo completo, já com a barra final (`acct-<64 hex>/`).
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for AccountLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AccountLabel(\"")?;
+        f.write_str(&self.0)?;
+        f.write_str("\")")
+    }
+}
+
+impl fmt::Display for AccountLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_label_is_acct_sha256_of_exact_canonical_id() {
+        let id = AccountId::parse("0190f3a2-7c1b-7d2e-8a3f-4b5c6d7e8f90").unwrap();
+        // SHA-256 de `printf '%s' '<sub>' | sha256sum`, conferido com `sha256sum`.
+        assert_eq!(
+            AccountLabel::of(&id).as_str(),
+            "acct-aa2659ddc1af09ec68cc308a74ac038d6eaa25fe912373985328a102dbc4a6c8/"
+        );
     }
 }
