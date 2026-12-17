@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-17 — Sessão 199 (individual, P-50 fatia 1: `S3Store::with_prefix`; arca#535)
+
+- **Decisão do dono:** opção A da proposta — começar pelo `S3Store::with_prefix` (menor fatia, sem dependência nova), antes do provedor de token no `HubStore` e do crate `arca-gateway`.
+- **Feito:** `S3Error::InvalidPrefix`; `S3Store::with_prefix(self, &str) -> Result<S3Store, S3Error>` aceita só `acct-[0-9a-f]{64}/` e recusa o resto sem ecoar o valor; envolve o store em `PrefixStore::new(self.store, Path::from(prefix))`; preserva `consistent_list`, `max_object_bytes` e `max_list_ids`. Testes: prefixo válido/recusa (12 casos ruins + `0`/`9`/`a`/`f` válidos), isolamento de duas contas no mesmo `InMemory`, chave na raiz/outro prefixo ignorada por A e por B (list e `count_near_cap`), tetos de bytes e de ids preservados. Texto do ADR 0019 item 3 corrigido (a filtragem é do backend sob prefixo; guarda própria no `walk` não posta, limite escrito).
+- **Provas:** vermelho em `470d1c6` (PR #535 em rascunho; run `49965493117`): 4 testes caíram por asserção, passo `rust / Test`; verde em `fe0da26` (run `49966009952`). `security-auditor` leu o diff em `fe0da26`: sem crítico nem importante; sugestões 1 a 3 aplicadas em `4dc8fda` (com o texto do ADR), verde em `4dc8fda` (run `49967888930`). 8 mutações em `4dc8fda`, todas caíram nos testes previstos, passo `rust / Test`: m1 sem barra, m2 maiúscula e m3 tamanho e m4 faixa (`with_prefix_accepts...`); m5 prefixo fixo `"acct-"` (4 testes: isolamento, listagem raiz/outra conta, capabilities e teto de bytes); m6 `consistent_list`, m7 `max_list_ids` (`with_prefix_keeps_capabilities_and_limits`); m8 `max_object_bytes` (`with_prefix_keeps_the_object_size_cap`). M2 refeita por falha do `cargo fmt --check`. PRs #536 a #543 fechados.
+- **Não verificado:** `with_prefix` contra Garage/S3 real (o job `s3-garage` rodou os testes existentes, mas não há teste novo de prefixo lá); `PrefixStore` aninhado (chamar `with_prefix` duas vezes) só documentado; backend que viole `list(Some(prefixo))` devolveria id fantasma na listagem (falha no `get`; sem leitura cross-account).
+- **Próximo (fonte lida: PENDING P-50 e ADR 0019):** fatia 2 — `HubStore` com provedor de token (renova no `401` e repete uma vez), `StoreError::QuotaExceeded`, `403`/`507`/`503`/`Retry-After` e §4.2; depois o crate `arca-gateway` (dependências novas passam por `avaliar-dependencia`).
+- **Produto da vez (anchor):** nada direto; `with_prefix` é base do isolamento por conta do gateway do backup pago.
+
 ### 2026-12-16 — Sessão 198 (individual, só registro: P-50, releitura do `security-auditor` e correções I-A a I-E/sugestões; PR deste registro)
 
 - **Decisão do dono:** **opção A em I-A a I-E** e aplicação das correções de texto da releitura do `security-auditor` de 2026-12-16 (só leitura, sem crítico, 5 importantes e 8 sugestões).
