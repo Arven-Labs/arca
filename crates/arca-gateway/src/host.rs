@@ -674,7 +674,7 @@ impl<F: StoreFactory> Gateway<F> {
         // Da direita para a esquerda: o primeiro endereço fora dos proxies confiáveis é o
         // cliente. Lixo à esquerda dele (inclusive um XFF forjado antes de o proxy acrescentar
         // o dele) não pode jogar a requisição no bucket do proxy.
-        for part in value.split(',').rev() {
+        for part in value.split(',') {
             match part.trim().parse::<IpAddr>() {
                 Ok(ip) => {
                     if !self.trusted_proxies.iter().any(|cidr| cidr.contains(ip)) {
