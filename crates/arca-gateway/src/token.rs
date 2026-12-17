@@ -237,7 +237,7 @@ impl Verifier {
         // `from_encoded_unchecked` que o `decode_header` usaria (sem checar `crit`/`b64`).
         if let Some(object) = header_json.as_object() {
             for name in FORBIDDEN_HEADER_FIELDS {
-                if object.contains_key(name) {
+                if object.get(name).is_some_and(|value| !value.is_null()) {
                     return Err(Recusa::BadHeader);
                 }
             }
