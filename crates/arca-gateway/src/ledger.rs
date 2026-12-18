@@ -452,7 +452,7 @@ impl Ledger {
             .map_err(|_| LedgerError::Failed)?;
         if tombstone_state_conn(&tx, label)?.is_some() {
             tx.commit().map_err(|_| LedgerError::Failed)?;
-            return Ok(Reserve::Gone);
+            return Ok(Reserve::AlreadyConfirmed);
         }
         match state_of(&tx, label, id)?.as_deref() {
             Some("committed") => {
