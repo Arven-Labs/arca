@@ -69,7 +69,10 @@ pub(crate) struct Journal {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirs: Vec<String>,
     /// Caminhos relativos à raiz dos originais que uma tentativa anterior de recuperação já
-    /// moveu para `.arca-kept-<16 hex>` antes de falhar (P-44 1).
+    /// moveu para `.arca-kept-<16 hex>` antes de falhar (P-44 1). O diário ficou, e a entrada
+    /// correspondente já não tem mais o `.arca-old-<n>` para conferir; sem isto, a tentativa
+    /// seguinte terminaria sem reportá-los. São nomes reservados e relativos à raiz, validados
+    /// no `load` como os das entradas.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<String>,
 }
@@ -220,7 +223,8 @@ impl Journal {
     }
 
     /// Versão conhecida, caminhos que ficam dentro da raiz e não são nomes de trabalho da
-    /// arca, `n` sem repetição (entra no nome do temporário) e hashes coerentes com o tipo.
+    /// arca (exceto os `.arca-kept-*` já guardados em `kept`), `n` sem repetição (entra no nome
+    /// do temporário) e hashes coerentes com o tipo.
     /// Os caminhos valem pela forma (`validate_path_shape`), sem a regra dos caracteres de
     /// formatação (P-42b): o diário já está em disco, pode ser de versão anterior, e recusá-lo
     /// tira a recuperação da pessoa. Um diário novo só leva caminhos que passaram no `safe_join`.
@@ -244,6 +248,15 @@ impl Journal {
         for d in &self.dirs {
             let reserved = d.rsplit('/').next().is_some_and(is_reserved_name);
             if validate_path_shape(d).is_err() || reserved || !dir_seen.insert(d.as_str()) {
+                return Err(EngineError::CorruptJournal);
+            }
+        }
+        let mut kept_seen = HashSet::new();
+        for k in &self.kept {
+            let (parent, name) = k.rsplit_once('/').unwrap_or(("", k.as_str()));
+            let parent_ok = parent.is_empty() || validate_path_shape(parent).is_ok();
+            let kept_name = name.starts_with(".arca-kept-") && is_reserved_name(name);
+            if !parent_ok || !kept_name || !kept_seen.insert(k.as_str()) {
                 return Err(EngineError::CorruptJournal);
             }
         }
@@ -343,7 +356,7 @@ pub(crate) fn recover_all(roots: &[PathBuf]) -> Result<RootRecovery, EngineError
     }
     let phases = decide_phases(&loaded)?;
     let mut total = RootRecovery::default();
-    for ((root, journal), phase) in loaded.iter().zip(phases) {
+    for ((root, journal), phase) in loaded.iter_mut().zip(phases) {
         let done = recover_with(root, journal, phase)?;
         total.rolled_back += done.rolled_back;
         total.completed += done.completed;
@@ -395,10 +408,11 @@ fn decide_phases(loaded: &[(&PathBuf, Journal)]) -> Result<Vec<Phase>, EngineErr
 /// dos testes de uma raiz só; o motor usa `recover_all`.
 #[cfg(test)]
 pub(crate) fn recover_root(root: &Path) -> Result<Option<RootRecovery>, EngineError> {
-    let Some(journal) = Journal::load(root)? else {
+    let Some(mut journal) = Journal::load(root)? else {
         return Ok(None);
     };
-    let recovery = recover_with(root, &journal, journal.phase)?;
+    let phase = journal.phase;
+    let recovery = recover_with(root, &mut journal, phase)?;
     Journal::remove(root);
     Ok(Some(recovery))
 }
@@ -416,16 +430,29 @@ fn open_recovery_folder(root: &Path, dest: &Path) -> Result<Option<Folder>, Engi
     }
 }
 
-/// Recupera uma raiz como se o diário estivesse em `phase`. Não apaga o diário.
-fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootRecovery, EngineError> {
-    let mut recovery = RootRecovery::default();
+/// Recupera uma raiz como se o diário estivesse em `phase`. Não apaga o diário. Os caminhos
+/// já guardados em `journal.kept` por uma tentativa anterior entram no `kept` devolvido.
+fn recover_with(
+    root: &Path,
+    journal: &mut Journal,
+    phase: Phase,
+) -> Result<RootRecovery, EngineError> {
+    let mut recovery = RootRecovery {
+        kept: journal
+            .kept
+            .iter()
+            .map(|rel| kept_path(root, rel))
+            .collect(),
+        ..RootRecovery::default()
+    };
     match phase {
         Phase::Committed => {
             // todos os arquivos foram trocados: falta o que o `finish` faria. Mas o marcador pode
             // ter sobrevivido a uma volta em memória interrompida (erro em outra raiz), então o
             // original de lado só sai se o destino está mesmo no estado novo.
-            for e in &journal.entries {
-                let dest = dest_of(root, e);
+            for i in 0..journal.entries.len() {
+                let e = journal.entries[i].clone();
+                let dest = dest_of(root, &e);
                 // sem a pasta (ou a raiz) não há nada dela para terminar; para `Update`/`Remove`,
                 // um link no caminho é `LocalChanges` e uma pasta que nem abre (`FolderBlocked`)
                 // mantém o diário (P-44); `Create` não tem original de lado a limpar (como em `finish`,
@@ -467,14 +494,20 @@ fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootReco
                         remove_emptied_folders(root, &dest);
                     }
                 } else {
-                    keep(&slot, &aside, &mut recovery.kept);
+                    keep(
+                        &slot,
+                        &aside,
+                        &mut recovery.kept,
+                        Some((root, &mut *journal)),
+                    )?;
                 }
             }
             recovery.completed = journal.entries.len();
         }
         Phase::Open => {
-            for e in journal.entries.iter().rev() {
-                let dest = dest_of(root, e);
+            for i in (0..journal.entries.len()).rev() {
+                let e = journal.entries[i].clone();
+                let dest = dest_of(root, &e);
                 let Some(folder) = open_recovery_folder(root, &dest)? else {
                     continue;
                 };
@@ -492,11 +525,18 @@ fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootReco
                     Kind::Create => {
                         // só o que nós pusemos: conteúdo diferente é da pessoa
                         if matches!(sha_in(&folder, name), Ok(Some(sha)) if Some(sha) == e.to_sha) {
-                            remove_if_ours(&slot, name, &scratch, e.to_sha, &mut recovery.kept)?;
+                            remove_if_ours(
+                                &slot,
+                                name,
+                                &scratch,
+                                e.to_sha,
+                                &mut recovery.kept,
+                                Some((root, &mut *journal)),
+                            )?;
                         }
                     }
                     Kind::Update | Kind::Remove => {
-                        restore_original(e, &slot, name, &mut recovery)?;
+                        restore_original(&e, &slot, name, root, journal, &mut recovery.kept)?;
                     }
                 }
             }
@@ -530,7 +570,9 @@ fn restore_original(
     entry: &Entry,
     slot: &Slot,
     name: &str,
-    recovery: &mut RootRecovery,
+    root: &Path,
+    journal: &mut Journal,
+    kept: &mut Vec<PathBuf>,
 ) -> Result<(), EngineError> {
     let folder = slot.folder;
     let aside = old_name(entry.n);
@@ -540,26 +582,31 @@ fn restore_original(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(io_error(e)),
         Ok(meta) if !meta.is_file => {
-            keep(slot, &aside, &mut recovery.kept);
+            keep(slot, &aside, kept, Some((root, &mut *journal)))?;
             return Ok(());
         }
         Ok(_) => {}
     }
     if !matches!(sha_in(folder, &aside), Ok(Some(sha)) if Some(sha) == entry.from_sha) {
-        keep(slot, &aside, &mut recovery.kept);
+        keep(slot, &aside, kept, Some((root, &mut *journal)))?;
         return Ok(());
     }
     let free = match sha_in(folder, name) {
         Ok(None) => true,
         // o novo que a arca pôs: tira de lá conferindo o que saiu, nunca por cima
-        Ok(Some(sha)) if entry.kind == Kind::Update && Some(sha) == entry.to_sha => {
-            remove_if_ours(slot, name, &scratch, entry.to_sha, &mut recovery.kept)?
-        }
+        Ok(Some(sha)) if entry.kind == Kind::Update && Some(sha) == entry.to_sha => remove_if_ours(
+            slot,
+            name,
+            &scratch,
+            entry.to_sha,
+            kept,
+            Some((root, &mut *journal)),
+        )?,
         // qualquer outro conteúdo (ou link, ou pasta) é da pessoa: o original fica de lado
         _ => false,
     };
     if !free {
-        keep(slot, &aside, &mut recovery.kept);
+        keep(slot, &aside, kept, Some((root, &mut *journal)))?;
         return Ok(());
     }
     // `link` falha se alguém criou o destino no meio-tempo
@@ -568,7 +615,7 @@ fn restore_original(
             let _ = folder.unlink(&aside);
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            keep(slot, &aside, &mut recovery.kept);
+            keep(slot, &aside, kept, Some((root, &mut *journal)))?;
         }
         Err(e) => return Err(io_error(e)),
     }
@@ -585,6 +632,7 @@ fn remove_if_ours(
     scratch: &str,
     expected: Option<Hash32>,
     kept: &mut Vec<PathBuf>,
+    record: Option<(&Path, &mut Journal)>,
 ) -> Result<bool, EngineError> {
     let folder = slot.folder;
     absent_in(folder, scratch)?;
@@ -603,7 +651,7 @@ fn remove_if_ours(
             Ok(false)
         }
         Err(e) => {
-            keep(slot, scratch, kept);
+            keep(slot, scratch, kept, record)?;
             if e.kind() == io::ErrorKind::AlreadyExists {
                 Ok(false)
             } else {
@@ -617,6 +665,15 @@ fn remove_if_ours(
 /// renomeado para `.arca-kept-<16 hex do sha256>` (nome reservado, único pelo conteúdo): o nome
 /// `.arca-old-<n>` colidiria com o próximo `apply`. Sem sucesso, fica onde está.
 ///
+/// **P-44 1 (diário que fica):** quando o `recover` faz parte de uma tentativa com diário
+/// (`record`), o nome `.arca-kept-*` é anotado no diário **antes** do `unlink` do nome antigo,
+/// com o arquivo ainda preso aos dois nomes (`link` + `unlink`): se a tentativa morrer depois,
+/// ou o `recover` falhar numa entrada seguinte, a próxima recuperação lê `Journal::kept` e o
+/// reporta de novo, em vez de só achar `NotFound` no `.arca-old-<n>`. Se gravar o diário falhar,
+/// o nome antigo fica onde está e a recuperação para (nada se perde). O caminho no diário é
+/// relativo à raiz e vai como está em `journal.kept`; `kept` devolvido pode repetir o caminho
+/// do destino (dois originais de mesmo conteúdo).
+///
 /// **Destino já existente (P-44 5):** se `.arca-kept-<16 hex>` já existe com o **mesmo** `sha256`
 /// inteiro (os 16 hex do nome são só 64 dos 256 bits), o original de lado é uma cópia idêntica e
 /// é apagado: o conteúdo continua no destino. Com outro conteúdo (a pessoa editou o destino, ou
@@ -628,33 +685,85 @@ fn remove_if_ours(
 /// lido faz o `unlink` apagar a única cópia do conteúdo **antigo**. A reconferência do original
 /// logo antes do `unlink` só estreita (a), e **nenhum teste a prova** (só uma costura entre as
 /// duas leituras a derrubaria); (b) não tem fechamento sem mover e conferir (como
-/// `remove_if_ours`). Também **sem prova por mutação:** o braço `Err(_) => return None` do
-/// `link` (um erro que não é `AlreadyExists` não pode chegar ao `unlink`). **O ramo "destino
+/// `remove_if_ours`). Também **sem prova por mutação:** o braço `Err(_)` do `link` (um erro que
+/// não é `AlreadyExists` não pode chegar ao `unlink`). **O ramo "destino
 /// com outro conteúdo" não é resolvido:** o original continua como `.arca-old-<n>` sem diário e
 /// um `apply` com um item de mesmo `n` naquela pasta dá `Io(AlreadyExists)` até a pessoa mover
 /// ou apagar o arquivo. **`kept` pode repetir o caminho do destino** (dois originais de mesmo
 /// conteúdo): a contagem de originais guardados não é a de `kept`.
-fn keep(slot: &Slot, name: &str, kept: &mut Vec<PathBuf>) {
+fn keep(
+    slot: &Slot,
+    name: &str,
+    kept: &mut Vec<PathBuf>,
+    record: Option<(&Path, &mut Journal)>,
+) -> Result<(), EngineError> {
     let folder = slot.folder;
-    let renamed = (|| {
-        if !folder.stat(name).ok()?.is_file {
-            return None;
-        }
-        let sha = folder.sha256(name).ok()?;
-        let target = format!(".arca-kept-{}", &sha.to_string()[..16]);
-        match folder.link(name, &target) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if folder.sha256(&target).ok()? != sha || folder.sha256(name).ok()? != sha {
-                    return None;
-                }
+    let old_path = slot.dir.join(name);
+    if !folder.stat(name).is_ok_and(|e| e.is_file) {
+        kept.push(old_path);
+        return Ok(());
+    }
+    let Ok(sha) = folder.sha256(name) else {
+        kept.push(old_path);
+        return Ok(());
+    };
+    let target = format!(".arca-kept-{}", &sha.to_string()[..16]);
+    match folder.link(name, &target) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if folder.sha256(&target).ok() != Some(sha) || folder.sha256(name).ok() != Some(sha) {
+                kept.push(old_path);
+                return Ok(());
             }
-            Err(_) => return None,
         }
-        folder.unlink(name).ok()?;
-        Some(slot.dir.join(target))
-    })();
-    kept.push(renamed.unwrap_or_else(|| slot.dir.join(name)));
+        Err(_) => {
+            kept.push(old_path);
+            return Ok(());
+        }
+    }
+    if let Some((root, journal)) = record {
+        let relative = relative_for_kept(root, slot.dir, &target)?;
+        if !journal.kept.iter().any(|k| k == &relative) {
+            journal.kept.push(relative);
+            if let Err(e) = journal.save(root) {
+                // a gravação atômica falhou antes de trocar o diário: o nome antigo fica
+                // (ainda não foi desligado) e ele será retentado na próxima recuperação
+                journal.kept.pop();
+                return Err(e);
+            }
+        }
+    }
+    match folder.unlink(name) {
+        Ok(()) => kept.push(slot.dir.join(target)),
+        Err(_) => kept.push(old_path),
+    }
+    Ok(())
+}
+
+/// Caminho de um item guardado no diário (`journal.kept`), relativo à raiz com `/`.
+fn kept_path(root: &Path, relative: &str) -> PathBuf {
+    let mut path = root.to_path_buf();
+    path.extend(relative.split('/'));
+    path
+}
+
+/// Caminho relativo à raiz, com `/`, de `dir/<name>` para anotar em `journal.kept`.
+fn relative_for_kept(root: &Path, dir: &Path, name: &str) -> Result<String, EngineError> {
+    let relative = dir
+        .strip_prefix(root)
+        .map_err(|_| EngineError::Io(io::ErrorKind::InvalidInput))?;
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part) => parts.push(
+                part.to_str()
+                    .ok_or(EngineError::Io(io::ErrorKind::InvalidInput))?,
+            ),
+            _ => return Err(EngineError::Io(io::ErrorKind::InvalidInput)),
+        }
+    }
+    parts.push(name);
+    Ok(parts.join("/"))
 }
 
 #[cfg(test)]
@@ -1577,13 +1686,13 @@ mod tests {
 
         // premissa: o 1º é movido para o nome reservado, e o `.arca-old-0` some
         fs::write(&old, b"adulterado").unwrap();
-        keep(&slot, ".arca-old-0", &mut kept);
+        keep(&slot, ".arca-old-0", &mut kept, None).unwrap();
         assert_eq!(kept, vec![target.clone()]);
         assert!(!old.exists() && target.exists());
 
         // o 2º, com o mesmo conteúdo (outro `apply` interrompido do mesmo arquivo)
         fs::write(&old, b"adulterado").unwrap();
-        keep(&slot, ".arca-old-0", &mut kept);
+        keep(&slot, ".arca-old-0", &mut kept, None).unwrap();
         assert!(!old.exists(), "o .arca-old-0 ficou e bloquearia o apply");
         assert_eq!(kept.last(), Some(&target));
         assert_eq!(fs::read(&target).unwrap(), b"adulterado");
@@ -1607,7 +1716,7 @@ mod tests {
         fs::write(&old, b"adulterado").unwrap();
         let mut kept = Vec::new();
 
-        keep(&slot, ".arca-old-0", &mut kept);
+        keep(&slot, ".arca-old-0", &mut kept, None).unwrap();
 
         assert_eq!(fs::read(&old).unwrap(), b"adulterado");
         assert_eq!(fs::read(&target).unwrap(), b"editado pela pessoa");
@@ -1635,7 +1744,7 @@ mod tests {
         fs::write(&old, b"adulterado").unwrap();
         let mut kept = Vec::new();
 
-        keep(&slot, ".arca-old-0", &mut kept);
+        keep(&slot, ".arca-old-0", &mut kept, None).unwrap();
 
         assert_eq!(fs::read(&old).unwrap(), b"adulterado");
         assert!(fs::symlink_metadata(&target).unwrap().is_symlink());
@@ -1661,7 +1770,7 @@ mod tests {
         fs::hard_link(&old, &target).unwrap();
         let mut kept = Vec::new();
 
-        keep(&slot, ".arca-old-0", &mut kept);
+        keep(&slot, ".arca-old-0", &mut kept, None).unwrap();
 
         assert!(!old.exists());
         assert_eq!(fs::read(&target).unwrap(), b"adulterado");
@@ -1683,19 +1792,25 @@ mod tests {
         let (name, scratch) = ("a.md", ".arca-new-0");
 
         fs::write(&dest, b"nosso").unwrap();
-        assert!(remove_if_ours(&slot, name, scratch, Some(sha(b"nosso")), &mut kept).unwrap());
+        assert!(
+            remove_if_ours(&slot, name, scratch, Some(sha(b"nosso")), &mut kept, None).unwrap()
+        );
         assert!(!dest.exists() && !tmp.exists());
 
         // a pessoa salvou por cima entre a conferência e a remoção: o conteúdo é outro
         fs::write(&dest, b"edicao da pessoa").unwrap();
-        assert!(!remove_if_ours(&slot, name, scratch, Some(sha(b"nosso")), &mut kept).unwrap());
+        assert!(
+            !remove_if_ours(&slot, name, scratch, Some(sha(b"nosso")), &mut kept, None).unwrap()
+        );
         assert_eq!(fs::read(&dest).unwrap(), b"edicao da pessoa");
         assert!(!tmp.exists() && kept.is_empty());
 
         // e se o destino foi recriado enquanto o arquivo estava de lado, nada é sobrescrito
         fs::write(&dest, b"edicao da pessoa").unwrap();
         fs::write(&tmp, b"x").unwrap(); // tmp ocupado: não dá para mover para lá
-        assert!(remove_if_ours(&slot, name, scratch, Some(sha(b"nosso")), &mut kept).is_err());
+        assert!(
+            remove_if_ours(&slot, name, scratch, Some(sha(b"nosso")), &mut kept, None).is_err()
+        );
         assert_eq!(fs::read(&dest).unwrap(), b"edicao da pessoa");
         assert_eq!(fs::read(&tmp).unwrap(), b"x");
     }

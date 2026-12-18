@@ -1821,8 +1821,8 @@ impl<S: BlobStore> Engine<S> {
     /// lado já substituído (`unlink` ou `stat` com erro que não seja "não existe"), devolve
     /// `CleanupBlocked` (ou `FolderBlocked`, se nem a pasta do destino abre, nas duas fases) e
     /// **mantém todos os diários** (P-44): enquanto a causa durar, o `apply` e o `snapshot`
-    /// seguem recusando com `Interrupted`, e o que já tinha ido para `kept` nesta tentativa não
-    /// é reportado.
+    /// seguem recusando com `Interrupted`; o que já tinha ido para `kept` nesta tentativa fica
+    /// anotado no diário e volta a ser reportado quando o `recover` conseguir terminar (P-44 1).
     pub async fn recover(&self, roots: &Roots) -> Result<Recovered, EngineError> {
         // pastas iguais em duas classes são uma raiz só: o mesmo diário não entra duas vezes
         // (P-46 a). Mantém a ordem das classes; só tira a repetição exata.
