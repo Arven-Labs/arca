@@ -408,11 +408,14 @@ fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootReco
             // original de lado só sai se o destino está mesmo no estado novo.
             for e in &journal.entries {
                 let dest = dest_of(root, e);
-                // sem a pasta (ou a raiz) não há nada dela para terminar; um link no caminho é
-                // `LocalChanges`; uma pasta que nem abre (`Io`) mantém o diário (P-44)
+                // sem a pasta (ou a raiz) não há nada dela para terminar; para `Update`/`Remove`,
+                // um link no caminho é `LocalChanges` e uma pasta que nem abre (`Io`) mantém o
+                // diário (P-44); `Create` não tem original de lado a limpar (como em `finish`,
+                // P-44 (2)): pasta linkada ou sem permissão não pode prender o diário
                 let folder = match open_parent(root, &dest) {
                     Ok(Some(folder)) => folder,
                     Ok(None) => continue,
+                    Err(_) if e.kind == Kind::Create => continue,
                     // `InvalidInput` é caminho malformado (inalcançável após `validate`), não
                     // pasta que não abre: segue `Io`
                     Err(EngineError::Io(kind)) if kind != io::ErrorKind::InvalidInput => {
