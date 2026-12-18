@@ -713,7 +713,7 @@ impl Ledger {
         guard
             .execute(
                 "INSERT INTO tombstones (account_label, state) VALUES (?1, 'purging')
-                 ON CONFLICT(account_label) DO NOTHING",
+                 ON CONFLICT(account_label) DO UPDATE SET state = 'purging'",
                 params![label.as_str()],
             )
             .map_err(|_| LedgerError::Failed)?;
