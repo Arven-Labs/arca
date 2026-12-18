@@ -30,9 +30,12 @@
 //! Lock por conta (ADR 0019 item 9): um arquivo `<dir canonicalizado do ledger>/<label sem />`
 //! (criado `0660`) coordena `PUT` e purge por `flock` consultivo. Cada `PUT` abre o seu próprio
 //! fd e pega `try_lock_shared` (não bloqueante) segurando até o fim; o purge usa `begin_purge`
-//! (abre o lock, commita `purging`, espera `lock` exclusivo) e solta no `Drop`. Só Unix: fora do
-//! Unix o lock falha fechado. A canonicalização do caminho do ledger é feita depois de o arquivo
-//! existir (`Ledger::open` cria); os dois binários precisam do mesmo caminho/volume.
+//! (abre o lock, commita `purging`, espera `lock` exclusivo sem prazo próprio — o teto é o
+//! prazo/retry de cada `PUT` em voo no S3) e solta no `Drop`. O arquivo de lock não pode ser
+//! apagado/reposto durante a operação: um `PUT` com um inode antigo e um purge com um inode novo
+//! coordenariam sobre arquivos diferentes. Só Unix: fora do Unix o lock falha fechado. A
+//! canonicalização do caminho do ledger é feita depois de o arquivo existir (`Ledger::open`
+//! cria); os dois binários precisam do mesmo caminho/volume.
 //!
 //! Limites: o arquivo SQLite é local confiável do operador (quem tem escrita no disco pode
 //! editar a cota; o gateway é instância única); a exclusividade de fase vale dentro da mesma
@@ -430,7 +433,8 @@ impl Ledger {
         }
     }
 
-    /// Reserva o objeto `id` para a conta `label` (transação `BEGIN IMMEDIATE`).
+    /// Reserva o objeto `id` para a conta `label` (transação `BEGIN IMMEDIATE`). Conta com
+    /// tombstone (`purging`/`purged`) devolve `Reserve::Gone` antes de olhar o id e a cota.
     pub fn reserve(
         &self,
         label: &AccountLabel,
@@ -488,6 +492,7 @@ impl Ledger {
     }
 
     /// Pré-checagem sem inserir: diz o que `reserve` faria agora, sem consumir cota nem linha.
+    /// Conta com tombstone devolve `Check::Gone` antes de olhar o id e a cota.
     pub fn check(
         &self,
         label: &AccountLabel,
@@ -2369,7 +2374,8 @@ mod tests {
             "arquivo novo do lock deve nascer 0660"
         );
 
-        let link = dir.path().join("alias.sqlite");
+        let outro = TempDir::new();
+        let link = outro.path().join("alias.sqlite");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         let by_link = Ledger::open(&link).unwrap();
         assert_eq!(by_link.lock_path(&a), lock_path);

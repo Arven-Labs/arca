@@ -20,17 +20,21 @@
 //! depois da confirmação, o callback `begin` abre/cria o lock da conta, commita o tombstone
 //! `purging` e espera o `flock` exclusivo dos `PUT` em voo; o `cleanup` apaga as linhas da conta
 //! e marca `purged` na mesma transação. Enquanto `purging`/`purged`, o gateway recusa `PUT` com
-//! `410` (a leitura `GET`/`HEAD`/`LIST` não consulta o tombstone). `begin` falhar (lock ilegível
-//! ou fora do Unix) aborta sem tombstone; chave fora do padrão que só apareça na segunda passada
-//! aborta depois de apagar as anteriores e precisa ser removida manualmente. `deleted` conta
-//! chaves processadas, inclusive as que já não existiam (tratadas como já apagadas).
+//! `410` (a leitura `GET`/`HEAD`/`LIST` não consulta o tombstone). Falhar ao abrir/criar o lock
+//! ou ao commitar `purging` aborta sem tombstone; falha depois no `flock` exclusivo deixa a conta
+//! tumbada (`purging`) sem nada apagado, e o operador repete o purge para concluir. Chave fora
+//! do padrão que só apareça na segunda passada aborta depois de apagar as anteriores e precisa
+//! ser removida manualmente. `deleted` conta chaves processadas, inclusive as que já não
+//! existiam (tratadas como já apagadas).
 //!
 //! Limites operacionais: `flock` consultivo e só Unix (fora dele o purge recusa rodar), mesmo
-//! caminho/volume canonicalizado do ledger para gateway e purge, instância única do gateway;
-//! um gateway anterior ao item 9 não respeita o tombstone; se o gateway morrer no meio de um
-//! `PUT` já entregue ao S3, é preciso repetir o purge; o `DELETE` de até 900 mil linhas pode
-//! passar do `busy_timeout` de 5 s e dar `503` a outra conta. Versionamento/Object Lock, logs
-//! externos e cópias do bucket não são apagados por esta ferramenta.
+//! caminho/volume canonicalizado do ledger para gateway e purge (o arquivo de lock não pode ser
+//! apagado/reposto durante a operação), instância única do gateway; `begin_purge` espera o lock
+//! exclusivo sem prazo próprio (o teto é o prazo/retry de cada `PUT` em voo no S3); um gateway
+//! anterior ao item 9 não respeita o tombstone; se o gateway morrer no meio de um `PUT` já
+//! entregue ao S3, é preciso repetir o purge; o `DELETE` de até 900 mil linhas pode passar do
+//! `busy_timeout` de 5 s e dar `503` a outra conta. Versionamento/Object Lock, logs externos e
+//! cópias do bucket não são apagados por esta ferramenta.
 
 use crate::account::{AccountId, AccountLabel};
 use futures_util::{Stream, StreamExt};
@@ -248,8 +252,9 @@ where
     purge_account_guarded(store, label, confirm, || Ok(()), cleanup).await
 }
 
-/// Como [`purge_account`], mas chama `begin` depois da confirmação e mantém o guarda devolvido
-/// até o fim (o purge do binário grava `purging` e toma o `flock` exclusivo ali; ADR 0019 item 9).
+/// Chama `begin` depois da confirmação e mantém o guarda devolvido até o fim (o purge do
+/// binário grava `purging` e toma o `flock` exclusivo ali; ADR 0019 item 9). A variante sem
+/// guarda fica só para os testes.
 pub async fn purge_account_guarded<S: PurgeStore + ?Sized, F, B, G, C>(
     store: &S,
     label: &AccountLabel,

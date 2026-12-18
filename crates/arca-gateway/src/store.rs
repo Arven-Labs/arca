@@ -45,8 +45,9 @@ impl<S> QuotaStore<S> {
 
     /// Pré-checagem antes de ler o corpo (o host 3c chama com o id do alvo e o
     /// `Content-Length`): `Ok(())` para reserva nova admissível ou id já `committed`;
-    /// `QuotaExceeded` para cota/teto (`507`); `Unavailable(WouldBlock)` para id `pending`
-    /// (`503`); `Unavailable(Other)` para falha técnica do ledger (`503`). Não insere linha.
+    /// `QuotaExceeded` para cota/teto (`507`); `AccountGone` para conta tumbada (`410`);
+    /// `Unavailable(WouldBlock)` para id `pending` (`503`); `Unavailable(Other)` para falha
+    /// técnica do ledger (`503`). Não insere linha.
     pub fn check(&self, id: &ObjectId, size: u64) -> Result<(), StoreError> {
         let cost = cost_bytes(size);
         match self
