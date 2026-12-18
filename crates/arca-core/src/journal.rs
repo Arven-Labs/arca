@@ -516,8 +516,11 @@ fn recover_with(
             for i in (0..journal.entries.len()).rev() {
                 let e = journal.entries[i].clone();
                 let dest = dest_of(root, &e);
-                let Some(folder) = open_recovery_folder(root, &dest)? else {
-                    continue;
+                let folder = match open_recovery_folder(root, &dest) {
+                    Ok(Some(folder)) => folder,
+                    Ok(None) => continue,
+                    Err(_) if e.kind == Kind::Remove => continue,
+                    Err(other) => return Err(other),
                 };
                 let dir = dest
                     .parent()
