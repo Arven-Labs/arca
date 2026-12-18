@@ -1193,8 +1193,12 @@ mod tests {
             return;
         };
         let adapter = ObjectStorePurge::new(Arc::clone(&store));
-        let a = label_a();
-        let b = label_b();
+        // Contas próprias desta execução: os dois testes `real_s3_purge_*` rodam em paralelo
+        // no mesmo bucket e não podem enxergar as chaves um do outro.
+        let a =
+            AccountLabel::of(&AccountId::parse("0190f3a2-7c1b-7d2e-8a3f-4b5c6d7e8f92").unwrap());
+        let b =
+            AccountLabel::of(&AccountId::parse("0190f3a2-7c1b-7d2e-8a3f-4b5c6d7e8f93").unwrap());
         let nonce = unique_nonce();
         let total = 1_100usize;
         for index in 0..total {
