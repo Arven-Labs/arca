@@ -509,7 +509,7 @@ impl Ledger {
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(|_| LedgerError::Failed)?;
         let outcome = if tombstone_state_conn(&tx, label)?.is_some() {
-            Check::Gone
+            Check::Admit
         } else {
             match state_of(&tx, label, id)?.as_deref() {
                 Some("committed") => Check::AlreadyConfirmed,
