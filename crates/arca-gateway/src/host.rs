@@ -7,6 +7,7 @@ use crate::ledger::Ledger;
 use crate::store::QuotaStore;
 use crate::token::{Recusa, Verifier};
 use arca_core::object::ObjectId;
+use arca_core::s3::S3Store;
 use arca_core::server;
 use arca_core::store::{BlobStore, StoreError};
 use std::collections::HashMap;
@@ -240,6 +241,27 @@ fn ip_bucket(ip: IpAddr) -> IpAddr {
 pub trait StoreFactory: Send + Sync + 'static {
     type Store: BlobStore + Send + Sync + 'static;
     fn for_account(&self, label: &AccountLabel) -> Result<Self::Store, StoreError>;
+}
+
+/// Fábrica do binário: um `S3Store::with_prefix` por conta sobre o mesmo bucket base.
+pub struct S3Factory {
+    base: S3Store,
+}
+
+impl S3Factory {
+    pub fn new(base: S3Store) -> S3Factory {
+        S3Factory { base }
+    }
+}
+
+impl StoreFactory for S3Factory {
+    type Store = S3Store;
+    fn for_account(&self, label: &AccountLabel) -> Result<S3Store, StoreError> {
+        self.base
+            .clone()
+            .with_prefix(label.as_str())
+            .map_err(|_| StoreError::Unavailable(io::ErrorKind::Other))
+    }
 }
 
 struct Served {
@@ -782,12 +804,13 @@ async fn run_handle<S: BlobStore + Send + Sync + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account::AccountLabel;
+    use crate::account::{AccountId, AccountLabel};
     use crate::http::MIN_UPLOAD_RATE;
     use crate::ledger::{Ledger, Reserve};
     use crate::testutil::{label_a, label_b, obj, TempDir, SUB_A, SUB_B};
     use crate::token::{Verifier, TOKEN_TYP};
     use arca_core::object::{ObjectId, ObjectKind};
+    use arca_core::s3::S3Config;
     use arca_core::store::{BlobStore, Capabilities, StoreError};
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
@@ -799,6 +822,7 @@ mod tests {
     use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
+    use zeroize::Zeroizing;
 
     const AUD: &str = "arca-backup-staging";
     const ISS: &str = "https://arven.example";
@@ -1037,13 +1061,60 @@ mod tests {
         }
     }
 
-    async fn serve(gateway: Arc<Gateway<TestFactory>>) -> SocketAddr {
+    async fn serve<F: StoreFactory>(gateway: Arc<Gateway<F>>) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         drop(tokio::spawn(async move {
             let _ = gateway.serve(listener).await;
         }));
         addr
+    }
+
+    fn real_s3_base() -> Option<S3Store> {
+        let var = |key: &str| std::env::var(key).ok();
+        let config = (|| {
+            Some(S3Config {
+                endpoint: var("ARCA_S3_TEST_ENDPOINT")?,
+                region: var("ARCA_S3_TEST_REGION").unwrap_or_else(|| "garage".to_string()),
+                bucket: var("ARCA_S3_TEST_BUCKET")?,
+                access_key_id: var("ARCA_S3_TEST_KEY")?,
+                secret_access_key: Zeroizing::new(var("ARCA_S3_TEST_SECRET")?),
+                allow_http: true,
+                consistent_list: false,
+            })
+        })();
+        // o job `s3-garage` exige o servidor: sem as variáveis o teste falha, não passa vazio
+        assert!(
+            config.is_some() || std::env::var_os("ARCA_S3_TEST_REQUIRED").is_none(),
+            "ARCA_S3_TEST_REQUIRED está definida mas faltam variáveis ARCA_S3_TEST_*"
+        );
+        Some(S3Store::new(&config?).unwrap())
+    }
+
+    fn unique_sub() -> String {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).unwrap();
+        bytes[6] = (bytes[6] & 0x0f) | 0x70;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        let mut hex = String::with_capacity(32);
+        for byte in bytes {
+            hex.push_str(&format!("{byte:02x}"));
+        }
+        let mut sub = String::with_capacity(36);
+        sub.push_str(&hex[..8]);
+        sub.push('-');
+        sub.push_str(&hex[8..12]);
+        sub.push('-');
+        sub.push_str(&hex[12..16]);
+        sub.push('-');
+        sub.push_str(&hex[16..20]);
+        sub.push('-');
+        sub.push_str(&hex[20..]);
+        sub
+    }
+
+    fn label_for_sub(sub: &str) -> AccountLabel {
+        AccountLabel::of(&AccountId::parse(sub).unwrap())
     }
 
     fn url(id: &ObjectId) -> String {
@@ -1382,6 +1453,164 @@ mod tests {
             .all(|l| !l.as_str().contains(SUB_A) && !l.as_str().contains(SUB_B)));
         assert_eq!(setup.backend.count_for(&label_a()), 1);
         assert_eq!(setup.backend.count_for(&label_b()), 0);
+    }
+
+    #[tokio::test]
+    async fn real_s3_gateway_put_get_head_list_and_isolation_against_garage() {
+        let Some(base) = real_s3_base() else {
+            return;
+        };
+        let setup = Setup::new();
+        let clock = setup.clock.clone();
+        let logs = setup.logs.clone();
+        let gateway = Arc::new(
+            Gateway::new(
+                verifier(),
+                setup.ledger.clone(),
+                S3Factory::new(base),
+                vec![],
+            )
+            .with_limits(test_limits())
+            .with_clock(move || clock.load(Ordering::SeqCst))
+            .with_logger(move |line: &str| logs.lock().unwrap().push(line.to_string())),
+        );
+        let addr = serve(gateway).await;
+        let sub_a = unique_sub();
+        let sub_b = unique_sub();
+        let rw_a = rw_token(&sub_a, 1_000_000);
+        let rw_b = rw_token(&sub_b, 1_000_000);
+        let ro_a = token_for(&sub_a, "backup:ro", 0, NOW + 1800);
+        let (id, body) = obj(ObjectKind::Blob, format!("{sub_a}-conteudo").as_bytes());
+        let label_a = label_for_sub(&sub_a);
+
+        assert_eq!(
+            send_ok(addr, &request("PUT", &url(&id), Some(&rw_a), &body))
+                .await
+                .status,
+            204
+        );
+        assert_eq!(
+            setup
+                .ledger
+                .state_for_test(&label_a, &id)
+                .unwrap()
+                .as_deref(),
+            Some("committed")
+        );
+        assert_eq!(setup.ledger.usage_for_test(&label_a).unwrap(), (4096, 1));
+
+        let got = send_ok(addr, &request("GET", &url(&id), Some(&rw_a), &[])).await;
+        assert_eq!(got.status, 200);
+        assert_eq!(got.body, body);
+        assert_eq!(
+            send_ok(addr, &request("HEAD", &url(&id), Some(&rw_a), &[]))
+                .await
+                .status,
+            200
+        );
+        let list = send_ok(
+            addr,
+            &request("GET", "/arca/v1/objects?kind=blob", Some(&rw_a), &[]),
+        )
+        .await;
+        assert_eq!(list.status, 200);
+        let json: Value = serde_json::from_slice(&list.body).unwrap();
+        let ids = json["ids"].as_array().unwrap();
+        let expected_hex: String = id.hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].as_str(), Some(expected_hex.as_str()));
+
+        assert_eq!(
+            send_ok(addr, &request("GET", &url(&id), Some(&rw_b), &[]))
+                .await
+                .status,
+            404
+        );
+        assert_eq!(
+            send_ok(addr, &request("HEAD", &url(&id), Some(&rw_b), &[]))
+                .await
+                .status,
+            404
+        );
+        let list_b = send_ok(
+            addr,
+            &request("GET", "/arca/v1/objects?kind=blob", Some(&rw_b), &[]),
+        )
+        .await;
+        assert_eq!(list_b.status, 200);
+        let json_b: Value = serde_json::from_slice(&list_b.body).unwrap();
+        assert!(json_b["ids"].as_array().unwrap().is_empty());
+
+        let (id_denied, body_denied) = obj(ObjectKind::Blob, format!("{sub_a}-negado").as_bytes());
+        assert_eq!(
+            send_ok(
+                addr,
+                &request("PUT", &url(&id_denied), Some(&ro_a), &body_denied)
+            )
+            .await
+            .status,
+            403
+        );
+        assert_eq!(
+            send_ok(addr, &request("GET", &url(&id), Some(&ro_a), &[]))
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            send_ok(addr, &request("GET", &url(&id_denied), Some(&rw_a), &[]))
+                .await
+                .status,
+            404
+        );
+
+        let rw_zero = rw_token(&sub_a, 0);
+        assert_eq!(
+            send_ok(
+                addr,
+                &request("PUT", &url(&id_denied), Some(&rw_zero), &body_denied)
+            )
+            .await
+            .status,
+            507
+        );
+        assert_eq!(
+            send_ok(addr, &request("GET", &url(&id_denied), Some(&rw_a), &[]))
+                .await
+                .status,
+            404
+        );
+        assert_eq!(setup.ledger.usage_for_test(&label_a).unwrap(), (4096, 1));
+        assert_eq!(
+            setup.ledger.state_for_test(&label_a, &id_denied).unwrap(),
+            None
+        );
+
+        let marker = "TOKEN-SECRETO-NAO-LOGAR";
+        assert_eq!(
+            send_ok(addr, &request("GET", &url(&id), Some(marker), &[]))
+                .await
+                .status,
+            401
+        );
+        let logs = setup.logs.lock().unwrap().join("\n");
+        assert!(!logs.is_empty(), "esperava log de recusa de auth");
+        for (index, forbidden) in [
+            marker,
+            sub_a.as_str(),
+            sub_b.as_str(),
+            rw_a.as_str(),
+            rw_b.as_str(),
+            ro_a.as_str(),
+            rw_zero.as_str(),
+            "Authorization",
+            "Bearer",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!logs.contains(forbidden), "log vazou o caso {index}");
+        }
     }
 
     #[tokio::test]

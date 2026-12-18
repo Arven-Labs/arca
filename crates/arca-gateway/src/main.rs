@@ -3,13 +3,10 @@
 //! `/arca/v1/` sobre S3.
 
 use arca_core::s3::S3Store;
-use arca_core::store::StoreError;
-use arca_gateway::account::AccountLabel;
 use arca_gateway::config::{self, ConfigError, GatewayConfig};
-use arca_gateway::host::{Gateway, StartupError, StoreFactory};
+use arca_gateway::host::{Gateway, S3Factory, StartupError};
 use arca_gateway::ledger::Ledger;
 use std::fmt;
-use std::io;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
@@ -38,27 +35,13 @@ impl fmt::Display for MainError {
     }
 }
 
-struct S3Factory {
-    base: S3Store,
-}
-
-impl StoreFactory for S3Factory {
-    type Store = S3Store;
-    fn for_account(&self, label: &AccountLabel) -> Result<S3Store, StoreError> {
-        self.base
-            .clone()
-            .with_prefix(label.as_str())
-            .map_err(|_| StoreError::Unavailable(io::ErrorKind::Other))
-    }
-}
-
 fn run() -> Result<(), MainError> {
     // Antes de montar o cliente S3 e o runtime: o `object_store` honra `HTTP_PROXY`/`ALL_PROXY`.
     config::remove_proxy_env();
     let config = GatewayConfig::from_env().map_err(MainError::Config)?;
     let ledger = Ledger::open(&config.ledger_path).map_err(|_| MainError::Ledger)?;
     let base = S3Store::new(&config.s3).map_err(|_| MainError::S3)?;
-    let factory = S3Factory { base };
+    let factory = S3Factory::new(base);
     let gateway = Arc::new(Gateway::new(
         config.verifier,
         ledger,
