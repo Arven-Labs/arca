@@ -222,6 +222,7 @@ impl Journal {
         let journal: Journal =
             serde_json::from_slice(&read.bytes).map_err(|_| EngineError::CorruptJournal)?;
         journal.validate()?;
+        journal.kept.clear();
         Ok(Some(journal))
     }
 
