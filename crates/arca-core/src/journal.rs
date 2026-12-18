@@ -739,12 +739,10 @@ fn keep(
         let relative = relative_for_kept(root, slot.dir, &target)?;
         if !journal.kept.iter().any(|k| k == &relative) {
             journal.kept.push(relative);
-            if let Err(e) = journal.save(root) {
-                // o `unlink` ainda não rodou: o nome antigo fica e será retentado; o `save` pode
-                // ter trocado o diário antes de falhar no `fsync` da pasta, então não desfazemos
-                // a entrada em memória (a próxima recuperação relê o que estiver no disco)
-                return Err(e);
-            }
+            // o `unlink` ainda não rodou: se o `save` falhar, o nome antigo fica e será
+            // retentado; ele pode ter trocado o diário antes de falhar no `fsync` da pasta, então
+            // não desfazemos a entrada em memória (a próxima recuperação relê o disco)
+            journal.save(root)?;
         }
     }
     match folder.unlink(name) {
