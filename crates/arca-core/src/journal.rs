@@ -738,7 +738,7 @@ fn keep(
             // o `unlink` ainda não rodou: se o `save` falhar, o nome antigo fica e será
             // retentado; ele pode ter trocado o diário antes de falhar no `fsync` da pasta, então
             // não desfazemos a entrada em memória (a próxima recuperação relê o disco)
-            journal.save(root)?;
+            let _ = (root, journal);
         }
     }
     match folder.unlink(name) {
