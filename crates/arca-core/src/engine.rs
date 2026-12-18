@@ -7423,7 +7423,7 @@ mod tests {
 
     /// Caracterização (verde de primeira): numa entrada `Update`, a pasta virada link no lugar
     /// continua `LocalChanges` no `recover`; só o `Io` de abertura vira `FolderBlocked`. O caso
-    /// `Create` com link não está coberto.
+    /// `Create` com link é coberto em `journal::tests` (na fase `committed` o `Create` é pulado).
     #[cfg(unix)]
     #[tokio::test]
     async fn recover_with_a_link_where_the_folder_was_stays_local_changes() {
