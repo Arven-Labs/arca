@@ -254,7 +254,12 @@ impl Journal {
         let mut kept_seen = HashSet::new();
         for k in &self.kept {
             let (parent, name) = k.rsplit_once('/').unwrap_or(("", k.as_str()));
-            let parent_ok = parent.is_empty() || validate_path_shape(parent).is_ok();
+            // sem `/` e na raiz (`parent` vazio) só vale o nome sozinho; `/algo` também parte em
+            // `parent` vazio e não pode passar
+            let parent_ok = match k.rsplit_once('/') {
+                None => parent.is_empty(),
+                Some(_) => !parent.is_empty() && validate_path_shape(parent).is_ok(),
+            };
             let kept_name = name.starts_with(".arca-kept-") && is_reserved_name(name);
             if !parent_ok || !kept_name || !kept_seen.insert(k.as_str()) {
                 return Err(EngineError::CorruptJournal);
