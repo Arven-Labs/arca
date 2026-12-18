@@ -422,8 +422,8 @@ fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootReco
             for e in &journal.entries {
                 let dest = dest_of(root, e);
                 // sem a pasta (ou a raiz) não há nada dela para terminar; para `Update`/`Remove`,
-                // um link no caminho é `LocalChanges` e uma pasta que nem abre (`Io`) mantém o
-                // diário (P-44); `Create` não tem original de lado a limpar (como em `finish`,
+                // um link no caminho é `LocalChanges` e uma pasta que nem abre (`FolderBlocked`)
+                // mantém o diário (P-44); `Create` não tem original de lado a limpar (como em `finish`,
                 // P-44 (2)): pasta linkada ou sem permissão não pode prender o diário (um
                 // `.arca-new-<n>` que tenha sobrado fica na pasta que não abre)
                 let folder = match open_recovery_folder(root, &dest) {
@@ -1278,7 +1278,8 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink(&outside, c.root.join("sub")).unwrap();
 
-        assert!(recover_root(&c.root).is_err());
+        assert_eq!(recover_root(&c.root), Err(EngineError::LocalChanges));
+        assert!(Journal::exists(&c.root), "o diário devia ter ficado");
         assert_eq!(fs::read(outside.join("b.md")).unwrap(), b"B1");
         assert_eq!(fs::read(outside.join(".arca-old-1")).unwrap(), b"B0");
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 2);
