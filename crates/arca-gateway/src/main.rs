@@ -7,7 +7,6 @@ use arca_gateway::config::{self, ConfigError, GatewayConfig};
 use arca_gateway::host::{Gateway, S3Factory, StartupError};
 use arca_gateway::ledger::Ledger;
 use std::fmt;
-use std::io;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 

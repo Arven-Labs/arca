@@ -1515,12 +1515,10 @@ mod tests {
         .await;
         assert_eq!(list.status, 200);
         let json: Value = serde_json::from_slice(&list.body).unwrap();
-        let id_text = id.to_string();
-        assert!(json["ids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|value| value.as_str() == Some(id_text.as_str())));
+        let ids = json["ids"].as_array().unwrap();
+        let expected_hex: String = id.hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].as_str(), Some(expected_hex.as_str()));
 
         assert_eq!(
             send_ok(addr, &request("GET", &url(&id), Some(&rw_b), &[]))
