@@ -706,15 +706,14 @@ mod tests {
         assert_eq!(ledger.usage_for_test(&label).unwrap(), (0, 0));
     }
 
+    type Gate = (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    );
+    type Gates = Arc<Mutex<Vec<Gate>>>;
+
     struct GatedStore {
-        gates: Arc<
-            Mutex<
-                Vec<(
-                    tokio::sync::oneshot::Sender<()>,
-                    tokio::sync::oneshot::Receiver<()>,
-                )>,
-            >,
-        >,
+        gates: Gates,
     }
 
     impl BlobStore for GatedStore {
