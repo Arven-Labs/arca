@@ -1336,8 +1336,8 @@ mod tests {
 
     /// P-44 (4), fase `open`, caracterização (verde de primeira): o `Remove` com pasta-pai
     /// virada link numa raiz bloqueia a volta da mesma forma; a raiz B já desfeita antes do erro
-    /// em A não volta atrás e os dois diários ficam para a tentativa seguinte, que desfaz as
-    /// duas depois de o link ser desfeito.
+    /// em A continua desfeita; os dois diários ficam para a tentativa seguinte, que restaura A
+    /// e confirma B (o diário de B, já limpo, é idempotente) e conta as duas como desfeitas.
     #[cfg(unix)]
     #[test]
     fn an_open_remove_with_a_linked_folder_in_one_of_two_roots_keeps_both_journals() {
@@ -1361,7 +1361,7 @@ mod tests {
             from: Some(entry("y.md", b"Y0")),
             to: Some(entry("y.md", b"Y1")),
         };
-        let (planned, _) = plan(vec![remove, update]).unwrap();
+        let (planned, _) = plan(vec![update, remove]).unwrap();
         assert_eq!(planned.len(), 2);
         let group = ApplyGroup::new(2).unwrap();
         for root in [&a, &b] {
@@ -1371,12 +1371,19 @@ mod tests {
                 .unwrap();
         }
         let mut log = Vec::new();
-        stage(&mut log, &planned[1], b"Y1").unwrap();
+        stage(&mut log, &planned[0], b"Y1").unwrap();
         commit(&mut log, &planned).unwrap();
         drop(log);
         assert!(Journal::exists(&a) && Journal::exists(&b));
-        assert_eq!(fs::read(a.join("sub/.arca-old-0")).unwrap(), b"C0");
-        assert_eq!(fs::read(b.join(".arca-old-1")).unwrap(), b"Y0");
+        let ja = Journal::load(&a).unwrap().unwrap();
+        let jb = Journal::load(&b).unwrap().unwrap();
+        assert_eq!((ja.phase, jb.phase), (Phase::Open, Phase::Open));
+        assert!(ja.apply_id.is_some());
+        assert_eq!(ja.apply_id, jb.apply_id);
+        assert_eq!((ja.peers, jb.peers), (Some(2), Some(2)));
+        assert_eq!(fs::read(a.join("sub/.arca-old-1")).unwrap(), b"C0");
+        assert!(!a.join("sub/c.md").exists());
+        assert_eq!(fs::read(b.join(".arca-old-0")).unwrap(), b"Y0");
         assert_eq!(fs::read(b.join("y.md")).unwrap(), b"Y1");
         let elsewhere = dir.path().join("fora");
         fs::rename(a.join("sub"), &elsewhere).unwrap();
@@ -1391,8 +1398,8 @@ mod tests {
             "os dois diários deviam ficar"
         );
         assert_eq!(fs::read(b.join("y.md")).unwrap(), b"Y0");
-        assert!(!b.join(".arca-old-1").exists());
-        assert_eq!(fs::read(elsewhere.join(".arca-old-0")).unwrap(), b"C0");
+        assert!(!b.join(".arca-old-0").exists());
+        assert_eq!(fs::read(elsewhere.join(".arca-old-1")).unwrap(), b"C0");
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 1);
 
         fs::remove_file(a.join("sub")).unwrap();
@@ -1402,7 +1409,7 @@ mod tests {
         assert!(done.kept.is_empty());
         assert_eq!(fs::read(b.join("y.md")).unwrap(), b"Y0");
         assert_eq!(fs::read(a.join("sub/c.md")).unwrap(), b"C0");
-        assert!(!a.join("sub/.arca-old-0").exists());
+        assert!(!a.join("sub/.arca-old-1").exists());
         assert!(!Journal::exists(&a) && !Journal::exists(&b));
     }
 
