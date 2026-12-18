@@ -73,7 +73,7 @@ const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS objects (
 )";
 
 const CREATE_TOMBSTONES: &str = "CREATE TABLE IF NOT EXISTS tombstones (
-    account_label TEXT PRIMARY KEY,
+    account_label TEXT NOT NULL PRIMARY KEY,
     state TEXT NOT NULL CHECK (state IN ('purging', 'purged'))
 )";
 
@@ -82,6 +82,8 @@ const CREATE_TOMBSTONES: &str = "CREATE TABLE IF NOT EXISTS tombstones (
 pub enum LedgerError {
     #[error("ledger operation failed")]
     Failed,
+    #[error("account lock failed")]
+    LockFailed,
     #[error("ledger schema version is unsupported")]
     UnsupportedSchema,
 }
@@ -260,10 +262,21 @@ fn open_lock_file_at(path: &Path) -> io::Result<File> {
             file.set_permissions(std::fs::Permissions::from_mode(0o660))?;
             Ok(file)
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            // Sem `O_NOFOLLOW` no `std`: recusa symlink/diretório/FIFO pelo metadata antes de
+            // abrir (janela symlink→open continua sob o diretório confiável do operador).
+            let meta = std::fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "lock file is not a regular file",
+                ));
+            }
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+        }
         Err(error) => Err(error),
     }
 }
@@ -374,11 +387,12 @@ impl Ledger {
         &self,
         label: &AccountLabel,
     ) -> Result<Option<AccountLock>, LedgerError> {
-        let file = open_lock_file_at(&self.lock_path(label)).map_err(|_| LedgerError::Failed)?;
+        let file =
+            open_lock_file_at(&self.lock_path(label)).map_err(|_| LedgerError::LockFailed)?;
         match file.try_lock_shared() {
             Ok(()) => Ok(Some(AccountLock { _file: file })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(_)) => Err(LedgerError::Failed),
+            Err(std::fs::TryLockError::Error(_)) => Err(LedgerError::LockFailed),
         }
     }
 
@@ -642,6 +656,9 @@ impl Ledger {
                 Ok(true) => {
                     if self.confirm(owner).map_err(ledger_to_store)? {
                         report.confirmed += 1;
+                    } else if self.is_tombstoned(label).map_err(ledger_to_store)? {
+                        // O purge drenou/limpou as linhas entre a leitura e o confirm.
+                        return Ok(ReconcileReport::default());
                     } else {
                         return Err(StoreError::Unavailable(io::ErrorKind::Other));
                     }
@@ -649,6 +666,8 @@ impl Ledger {
                 Ok(false) => {
                     if self.release(owner).map_err(ledger_to_store)? {
                         report.released += 1;
+                    } else if self.is_tombstoned(label).map_err(ledger_to_store)? {
+                        return Ok(ReconcileReport::default());
                     } else {
                         return Err(StoreError::Unavailable(io::ErrorKind::Other));
                     }
@@ -712,17 +731,18 @@ impl Ledger {
     pub fn begin_purge(&self, label: &AccountLabel) -> Result<AccountLock, LedgerError> {
         // Abre/cria o lock antes de commitar o tombstone: falha de permissão aborta sem tumba a
         // conta (nada foi apagado ainda e o operador corrige e repete).
-        let file = open_lock_file_at(&self.lock_path(label)).map_err(|_| LedgerError::Failed)?;
+        let file =
+            open_lock_file_at(&self.lock_path(label)).map_err(|_| LedgerError::LockFailed)?;
         self.mark_purging(label)?;
         #[cfg(unix)]
         {
-            file.lock().map_err(|_| LedgerError::Failed)?;
+            file.lock().map_err(|_| LedgerError::LockFailed)?;
             Ok(AccountLock { _file: file })
         }
         #[cfg(not(unix))]
         {
             let _ = file;
-            Err(LedgerError::Failed)
+            Err(LedgerError::LockFailed)
         }
     }
 }
@@ -1827,6 +1847,48 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn reconcile_stopped_by_concurrent_purge_returns_empty_for_confirm_and_release() {
+        for present in [true, false] {
+            let dir = TempDir::new();
+            let path = dir.path().join("ledger.sqlite");
+            let label = label_a();
+            let object = id(1);
+            {
+                let setup = Ledger::open(&path).unwrap();
+                assert!(matches!(
+                    setup.reserve(&label, &object, 4096, 100_000).unwrap(),
+                    Reserve::Reserved(_)
+                ));
+            }
+            let ledger = Ledger::open(&path).unwrap();
+            let fake = Arc::new(FakeBlobStore::new());
+            if present {
+                fake.mark_present(object);
+            }
+            let (gate_tx, gate_rx) = oneshot::channel();
+            let (entered_tx, entered_rx) = oneshot::channel();
+            fake.block_next_has(gate_rx, Some(entered_tx));
+            let ledger_task = ledger.clone();
+            let label_task = label.clone();
+            let fake_task = Arc::clone(&fake);
+            let handle = tokio::spawn(async move {
+                let fake_ref: &FakeBlobStore = fake_task.as_ref();
+                ledger_task.reconcile(&label_task, fake_ref).await
+            });
+            entered_rx.await.unwrap();
+            ledger.mark_purging(&label).unwrap();
+            ledger.purge_account(&label).unwrap();
+            let _ = gate_tx.send(());
+            let report = handle.await.unwrap().unwrap();
+            assert_eq!(report, ReconcileReport::default(), "present={present}");
+            assert_eq!(
+                ledger.tombstone_state(&label).unwrap(),
+                Some(Tombstone::Purged)
+            );
+        }
+    }
+
     #[test]
     fn pending_labels_lists_each_account_with_pending_rows_once() {
         let (_dir, ledger) = temp_ledger();
@@ -2075,6 +2137,14 @@ mod tests {
             params![label.as_str()],
         );
         assert!(invalid.is_err(), "estado inválido deveria ser recusado");
+        let null_label = conn.execute(
+            "INSERT INTO tombstones (account_label, state) VALUES (NULL, 'purging')",
+            (),
+        );
+        assert!(
+            null_label.is_err(),
+            "account_label NULL deveria ser recusado"
+        );
         assert!(conn
             .execute(
                 "INSERT INTO tombstones (account_label, state) VALUES (?1, 'purging')",
@@ -2211,7 +2281,7 @@ mod tests {
         let lock_path = ledger.lock_path(&a);
         std::fs::create_dir(&lock_path).unwrap();
         let outcome = ledger.begin_purge(&a);
-        assert!(matches!(outcome, Err(LedgerError::Failed)));
+        assert!(matches!(outcome, Err(LedgerError::LockFailed)));
         assert_eq!(ledger.tombstone_state(&a).unwrap(), None);
         std::fs::remove_dir(&lock_path).unwrap();
         let guard = ledger.begin_purge(&a).unwrap();
@@ -2221,6 +2291,25 @@ mod tests {
             Some(Tombstone::Purging)
         );
         drop(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_path_symlink_is_refused_without_tombstone() {
+        let (dir, ledger) = temp_ledger();
+        let a = label_a();
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"").unwrap();
+        std::os::unix::fs::symlink(&target, ledger.lock_path(&a)).unwrap();
+        assert!(matches!(
+            ledger.try_lock_shared(&a),
+            Err(LedgerError::LockFailed)
+        ));
+        assert!(matches!(
+            ledger.begin_purge(&a),
+            Err(LedgerError::LockFailed)
+        ));
+        assert_eq!(ledger.tombstone_state(&a).unwrap(), None);
     }
 
     #[cfg(unix)]
