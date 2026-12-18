@@ -402,13 +402,7 @@ pub(crate) fn recover_root(root: &Path) -> Result<Option<RootRecovery>, EngineEr
 /// malformado, inalcançável após `validate`) vira `FolderBlocked` com o mesmo `kind`, nas duas
 /// fases (P-44): link no caminho segue `LocalChanges`.
 fn open_recovery_folder(root: &Path, dest: &Path) -> Result<Option<Folder>, EngineError> {
-    match open_parent(root, dest) {
-        Ok(folder) => Ok(folder),
-        Err(EngineError::Io(kind)) if kind != io::ErrorKind::InvalidInput => {
-            Err(EngineError::FolderBlocked(kind))
-        }
-        Err(other) => Err(other),
-    }
+    open_parent(root, dest)
 }
 
 /// Recupera uma raiz como se o diário estivesse em `phase`. Não apaga o diário.
