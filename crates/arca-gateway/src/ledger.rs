@@ -401,7 +401,7 @@ impl Ledger {
         &self,
         _label: &AccountLabel,
     ) -> Result<Option<AccountLock>, LedgerError> {
-        Err(LedgerError::Failed)
+        Err(LedgerError::LockFailed)
     }
 
     /// Tenta pegar o `flock` compartilhado da conta sem bloquear; `None` é `WouldBlock`.
