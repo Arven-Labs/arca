@@ -7197,6 +7197,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recover_removes_orphan_temporaries_only_in_enabled_roots() {
+        let h = hist().await;
+        let config = h.rig.tmp.path().join("config");
+        fs::create_dir_all(&config).unwrap();
+        let vault_tmp = h.target.join(".tmp-0123456789abcdef");
+        let config_tmp = config.join(".tmp-fedcba9876543210");
+        fs::write(&vault_tmp, b"sobra").unwrap();
+        fs::write(&config_tmp, b"sobra").unwrap();
+        let eng = h.rig.engine("pc");
+
+        assert_eq!(
+            eng.recover(&vault_only(&h.target)).await,
+            Ok(Recovered::default())
+        );
+        assert!(!vault_tmp.exists());
+        assert_eq!(fs::read(&config_tmp).unwrap(), b"sobra");
+
+        let roots = Roots {
+            vault: Some(h.target.clone()),
+            config: Some(config.clone()),
+            secret: None,
+        };
+        assert_eq!(eng.recover(&roots).await, Ok(Recovered::default()));
+        assert!(!config_tmp.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recover_removes_temporaries_only_while_holding_the_folder_lock() {
+        let h = hist().await;
+        let tmp = h.target.join(".tmp-0123456789abcdef");
+        fs::write(&tmp, b"sobra").unwrap();
+        let eng = h.rig.engine("pc");
+        let roots = vault_only(&h.target);
+
+        let held = lock_roots(std::slice::from_ref(&h.target)).unwrap();
+        assert_eq!(eng.recover(&roots).await, Err(EngineError::Busy));
+        assert!(tmp.exists());
+        drop(held);
+
+        assert_eq!(eng.recover(&roots).await, Ok(Recovered::default()));
+        assert!(!tmp.exists());
+    }
+
+    #[tokio::test]
     async fn recover_reports_what_it_would_not_touch() {
         let h = hist().await;
         interrupt_apply(&h.target);

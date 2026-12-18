@@ -1178,6 +1178,157 @@ mod tests {
         assert!(!Journal::exists(&root));
     }
 
+    // ---------- temporários órfãos do `write_atomic` (P-44 5, P-25) ----------
+
+    #[test]
+    fn recover_removes_orphan_temporaries_in_the_whole_tree_without_touching_other_names() {
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        fs::create_dir_all(root.join("sub/deep")).unwrap();
+        let removed = [
+            ".tmp-0123456789abcdef",
+            "sub/.tmp-fedcba9876543210",
+            "sub/deep/.tmp-0000000000000000",
+        ];
+        for rel in removed {
+            fs::write(root.join(rel), b"sobra").unwrap();
+        }
+        let kept = [
+            ".tmp-notes",
+            ".tmp-0123456789ABCDEF",
+            ".tmp-0123456789abcde",
+            ".tmp-0123456789abcdef0",
+            ".TMP-0123456789abcdef",
+            "ok.md",
+            "sub/outro.txt",
+        ];
+        for rel in kept {
+            fs::write(root.join(rel), rel.as_bytes()).unwrap();
+        }
+
+        assert_eq!(
+            recover_all(std::slice::from_ref(&root)),
+            Ok(Default::default())
+        );
+
+        for rel in removed {
+            assert!(!root.join(rel).exists(), "devia ter apagado {rel}");
+        }
+        for rel in kept {
+            assert_eq!(fs::read(root.join(rel)).unwrap(), rel.as_bytes(), "{rel}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recover_removes_only_regular_temporary_files_and_never_follows_links() {
+        use std::os::unix::fs::{symlink, symlink_metadata};
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        let outside = dir.path().join("fora");
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("alvo.txt"), b"alvo").unwrap();
+        fs::write(outside.join(".tmp-bbbbbbbbbbbbbbbb"), b"fora").unwrap();
+        let regular = root.join(".tmp-0123456789abcdef");
+        fs::write(&regular, b"nosso").unwrap();
+        symlink(outside.join("alvo.txt"), root.join(".tmp-aaaaaaaaaaaaaaaa")).unwrap();
+        symlink(&outside, root.join("ligada")).unwrap();
+        fs::create_dir(root.join(".tmp-cccccccccccccccc")).unwrap();
+        fs::write(root.join(".tmp-cccccccccccccccc/x"), b"dentro").unwrap();
+        fs::write(root.join("real/.tmp-dddddddddddddddd"), b"nosso").unwrap();
+
+        assert_eq!(
+            recover_all(std::slice::from_ref(&root)),
+            Ok(Default::default())
+        );
+
+        assert!(!regular.exists());
+        assert!(!root.join("real/.tmp-dddddddddddddddd").exists());
+        assert!(symlink_metadata(root.join(".tmp-aaaaaaaaaaaaaaaa")).is_ok());
+        assert!(symlink_metadata(root.join("ligada")).is_ok());
+        assert_eq!(fs::read(outside.join("alvo.txt")).unwrap(), b"alvo");
+        assert_eq!(
+            fs::read(outside.join(".tmp-bbbbbbbbbbbbbbbb")).unwrap(),
+            b"fora"
+        );
+        assert_eq!(
+            fs::read(root.join(".tmp-cccccccccccccccc/x")).unwrap(),
+            b"dentro"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_temporary_that_cannot_be_removed_fails_recover_with_io_permission_denied() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let tmp = root.join("sub/.tmp-0123456789abcdef");
+        fs::write(&tmp, b"sobra").unwrap();
+        fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::remove_file(&tmp).is_ok() {
+            // rodando como root: a permissão não barra o unlink, o teste não prova nada
+            fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let first = recover_all(std::slice::from_ref(&root));
+        fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(first, Err(EngineError::Io(io::ErrorKind::PermissionDenied)));
+        assert!(tmp.exists());
+        assert_eq!(
+            recover_all(std::slice::from_ref(&root)),
+            Ok(Default::default())
+        );
+        assert!(!tmp.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_folder_fails_recover_with_io_permission_denied_and_keeps_the_temporary() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let tmp = root.join("sub/.tmp-0123456789abcdef");
+        fs::write(&tmp, b"sobra").unwrap();
+        fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(root.join("sub")).is_ok() {
+            // rodando como root: a permissão não barra a leitura, o teste não prova nada
+            fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let first = recover_all(std::slice::from_ref(&root));
+        fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(first, Err(EngineError::Io(io::ErrorKind::PermissionDenied)));
+        assert!(tmp.exists());
+        assert_eq!(
+            recover_all(std::slice::from_ref(&root)),
+            Ok(Default::default())
+        );
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn recover_removes_a_temporary_deeper_than_the_open_chain() {
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        let deep = (0..70).fold(root.clone(), |p, _| p.join("d"));
+        fs::create_dir_all(&deep).unwrap();
+        let tmp = deep.join(".tmp-0123456789abcdef");
+        fs::write(&tmp, b"sobra").unwrap();
+
+        assert_eq!(
+            recover_all(std::slice::from_ref(&root)),
+            Ok(Default::default())
+        );
+        assert!(!tmp.exists());
+        assert!(deep.exists());
+    }
+
     /// P-44 (2): pular o `Create` bloqueado não pode pular as entradas seguintes do diário.
     #[cfg(unix)]
     #[test]
