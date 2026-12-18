@@ -697,12 +697,6 @@ impl Ledger {
                 params![label.as_str()],
             )
             .map_err(|_| LedgerError::Failed)?;
-        tx.execute(
-            "INSERT INTO tombstones (account_label, state) VALUES (?1, 'purged')
-             ON CONFLICT(account_label) DO UPDATE SET state = 'purged'",
-            params![label.as_str()],
-        )
-        .map_err(|_| LedgerError::Failed)?;
         tx.commit().map_err(|_| LedgerError::Failed)?;
         u64::try_from(removed).map_err(|_| LedgerError::Failed)
     }
