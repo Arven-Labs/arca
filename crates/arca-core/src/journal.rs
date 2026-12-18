@@ -398,6 +398,19 @@ pub(crate) fn recover_root(root: &Path) -> Result<Option<RootRecovery>, EngineEr
     Ok(Some(recovery))
 }
 
+/// Abre a pasta do destino para a recuperação. `Io` que não seja `InvalidInput` (caminho
+/// malformado, inalcançável após `validate`) vira `FolderBlocked` com o mesmo `kind`, nas duas
+/// fases (P-44): link no caminho segue `LocalChanges`.
+fn open_recovery_folder(root: &Path, dest: &Path) -> Result<Option<Folder>, EngineError> {
+    match open_parent(root, dest) {
+        Ok(folder) => Ok(folder),
+        Err(EngineError::Io(kind)) if kind != io::ErrorKind::InvalidInput => {
+            Err(EngineError::FolderBlocked(kind))
+        }
+        Err(other) => Err(other),
+    }
+}
+
 /// Recupera uma raiz como se o diário estivesse em `phase`. Não apaga o diário.
 fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootRecovery, EngineError> {
     let mut recovery = RootRecovery::default();
@@ -409,19 +422,14 @@ fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootReco
             for e in &journal.entries {
                 let dest = dest_of(root, e);
                 // sem a pasta (ou a raiz) não há nada dela para terminar; para `Update`/`Remove`,
-                // um link no caminho é `LocalChanges` e uma pasta que nem abre (`Io`) mantém o
-                // diário (P-44); `Create` não tem original de lado a limpar (como em `finish`,
+                // um link no caminho é `LocalChanges` e uma pasta que nem abre (`FolderBlocked`)
+                // mantém o diário (P-44); `Create` não tem original de lado a limpar (como em `finish`,
                 // P-44 (2)): pasta linkada ou sem permissão não pode prender o diário (um
                 // `.arca-new-<n>` que tenha sobrado fica na pasta que não abre)
-                let folder = match open_parent(root, &dest) {
+                let folder = match open_recovery_folder(root, &dest) {
                     Ok(Some(folder)) => folder,
                     Ok(None) => continue,
                     Err(_) if e.kind == Kind::Create => continue,
-                    // `InvalidInput` é caminho malformado (inalcançável após `validate`), não
-                    // pasta que não abre: segue `Io`
-                    Err(EngineError::Io(kind)) if kind != io::ErrorKind::InvalidInput => {
-                        return Err(EngineError::FolderBlocked(kind));
-                    }
                     Err(other) => return Err(other),
                 };
                 let dir = dest
@@ -462,7 +470,7 @@ fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootReco
         Phase::Open => {
             for e in journal.entries.iter().rev() {
                 let dest = dest_of(root, e);
-                let Some(folder) = open_parent(root, &dest)? else {
+                let Some(folder) = open_recovery_folder(root, &dest)? else {
                     continue;
                 };
                 let dir = dest
@@ -1130,6 +1138,49 @@ mod tests {
         assert_eq!(fs::read(elsewhere.join(".arca-old-0")).unwrap(), b"C0");
     }
 
+    /// P-44: a fase `open` também explica a pasta que não abre (`FolderBlocked`, não `Io`
+    /// genérico), mantém o diário e termina quando a permissão volta.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_opened_in_the_open_phase_is_folder_blocked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/c.md"), b"C0").unwrap();
+        let (planned, _) = plan(vec![Item {
+            kind: Kind::Update,
+            root: root.clone(),
+            dest: root.join("sub/c.md"),
+            from: Some(entry("sub/c.md", b"C0")),
+            to: Some(entry("sub/c.md", b"C1")),
+        }])
+        .unwrap();
+        let journal = Journal::open(&root, &planned);
+        journal.save(&root).unwrap();
+        let mut log = Vec::new();
+        stage(&mut log, &planned[0], b"C1").unwrap();
+        fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(root.join("sub")).is_ok() {
+            // rodando como root: a permissão não barra a abertura, o teste não prova nada
+            fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let result = recover_root(&root);
+        fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(
+            result,
+            Err(EngineError::FolderBlocked(io::ErrorKind::PermissionDenied))
+        );
+        assert!(Journal::exists(&root), "o diário devia ter ficado");
+        let r = recover_root(&root).unwrap().unwrap();
+        assert_eq!(r.rolled_back, 1);
+        assert_eq!(fs::read(root.join("sub/c.md")).unwrap(), b"C0");
+        assert!(!root.join("sub/.arca-new-0").exists());
+        assert!(!Journal::exists(&root));
+    }
+
     // ---------- a pessoa mexeu depois da queda: nada é sobrescrito ----------
 
     #[test]
@@ -1227,7 +1278,8 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink(&outside, c.root.join("sub")).unwrap();
 
-        assert!(recover_root(&c.root).is_err());
+        assert_eq!(recover_root(&c.root), Err(EngineError::LocalChanges));
+        assert!(Journal::exists(&c.root), "o diário devia ter ficado");
         assert_eq!(fs::read(outside.join("b.md")).unwrap(), b"B1");
         assert_eq!(fs::read(outside.join(".arca-old-1")).unwrap(), b"B0");
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 2);
