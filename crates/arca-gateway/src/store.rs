@@ -1,8 +1,11 @@
 //! `QuotaStore<S>`: wrapper `BlobStore` que reserva a cota antes do `PUT` no store interno
 //! (ADR 0019 item 6, P-50 fatia 3b). É construído por requisição com o `label` da conta, a
 //! `cota` da claim do token verificado e o store já prefixado da conta; não há mapa global de
-//! stores. `put` reserva (`QuotaExceeded` → `507`; `InFlight`/erro técnico → `Unavailable`) →
-//! chama `inner.put` → confirma ou libera. `get`/`has`/`list` passam; `delete` é
+//! stores. `put` pega o `flock` compartilhado da conta, consulta o tombstone (conta excluída →
+//! `StoreError::AccountGone` → `410`, ADR 0019 item 9), reserva (`QuotaExceeded` → `507`;
+//! `InFlight`/erro técnico → `Unavailable`; `WouldBlock` no lock com tombstone → `AccountGone`,
+//! sem tombstone → `Unavailable`) → chama `inner.put` → confirma ou libera, soltando o lock só
+//! no fim. `get`/`has`/`list` passam sem consultar tombstone; `delete` é
 //! `Unavailable(Unsupported)`; `capabilities` delega ao interno.
 //!
 //! Se o `confirm` falhar depois de um `inner.put` que deu `Ok`, ou se um `PUT` que deu `Err`
@@ -42,8 +45,9 @@ impl<S> QuotaStore<S> {
 
     /// Pré-checagem antes de ler o corpo (o host 3c chama com o id do alvo e o
     /// `Content-Length`): `Ok(())` para reserva nova admissível ou id já `committed`;
-    /// `QuotaExceeded` para cota/teto (`507`); `Unavailable(WouldBlock)` para id `pending`
-    /// (`503`); `Unavailable(Other)` para falha técnica do ledger (`503`). Não insere linha.
+    /// `QuotaExceeded` para cota/teto (`507`); `AccountGone` para conta tumbada (`410`);
+    /// `Unavailable(WouldBlock)` para id `pending` (`503`); `Unavailable(Other)` para falha
+    /// técnica do ledger (`503`). Não insere linha.
     pub fn check(&self, id: &ObjectId, size: u64) -> Result<(), StoreError> {
         let cost = cost_bytes(size);
         match self
@@ -54,6 +58,7 @@ impl<S> QuotaStore<S> {
             Check::Admit | Check::AlreadyConfirmed => Ok(()),
             Check::InFlight => Err(StoreError::Unavailable(io::ErrorKind::WouldBlock)),
             Check::QuotaExceeded => Err(StoreError::QuotaExceeded),
+            Check::Gone => Err(StoreError::AccountGone),
         }
     }
 }
@@ -69,6 +74,35 @@ impl<S: BlobStore + Sync> BlobStore for QuotaStore<S> {
     async fn put(&self, id: &ObjectId, bytes: &[u8]) -> Result<(), StoreError> {
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let cost = cost_bytes(size);
+        // ADR 0019 item 9: cada `PUT` abre o seu próprio fd de `flock` compartilhado (não
+        // bloqueante) e o segura até o fim, inclusive no caminho `AlreadyConfirmed`. O purge
+        // grava `purging` antes de pedir o exclusivo; aqui a consulta do tombstone vem antes do
+        // `reserve`, que consulta de novo na transação (fecha a corrida com o commit do purge).
+        let _lock = match self
+            .ledger
+            .try_lock_shared(&self.label)
+            .map_err(ledger_to_store)?
+        {
+            Some(lock) => lock,
+            None => {
+                let gone = self
+                    .ledger
+                    .is_tombstoned(&self.label)
+                    .map_err(ledger_to_store)?;
+                return if gone {
+                    Err(StoreError::AccountGone)
+                } else {
+                    Err(StoreError::Unavailable(io::ErrorKind::Other))
+                };
+            }
+        };
+        if self
+            .ledger
+            .is_tombstoned(&self.label)
+            .map_err(ledger_to_store)?
+        {
+            return Err(StoreError::AccountGone);
+        }
         match self
             .ledger
             .reserve(&self.label, id, cost, self.cota)
@@ -76,6 +110,7 @@ impl<S: BlobStore + Sync> BlobStore for QuotaStore<S> {
         {
             Reserve::QuotaExceeded => Err(StoreError::QuotaExceeded),
             Reserve::InFlight => Err(StoreError::Unavailable(io::ErrorKind::WouldBlock)),
+            Reserve::Gone => Err(StoreError::AccountGone),
             Reserve::AlreadyConfirmed => self.inner.put(id, bytes).await,
             Reserve::Reserved(owner) => match self.inner.put(id, bytes).await {
                 Ok(()) => {
@@ -596,5 +631,167 @@ mod tests {
         assert!(!store.capabilities().consistent_list);
         let other = QuotaStore::new(ledger, label, 0, FakeStore::new());
         assert!(other.capabilities().consistent_list);
+    }
+
+    #[tokio::test]
+    async fn put_refuses_tombstoned_account_after_precheck_without_touching_s3() {
+        let dir = TempDir::new();
+        let ledger = open_ledger(&dir);
+        let label = label_a();
+        let fake = FakeStore::new();
+        let store = QuotaStore::new(ledger.clone(), label.clone(), 100_000, fake.clone());
+        let (id, bytes) = obj(ObjectKind::Blob, b"x");
+        assert_eq!(store.check(&id, bytes.len() as u64), Ok(()));
+        ledger.mark_purging(&label).unwrap();
+
+        assert_eq!(store.put(&id, &bytes).await, Err(StoreError::AccountGone));
+        assert_eq!(fake.puts(), 0);
+        assert_eq!(ledger.usage_for_test(&label).unwrap(), (0, 0));
+        let reply = server::handle(&store, "PUT", &url(&id), &bytes).await;
+        assert_eq!(reply.status, 410);
+        assert_eq!(reply.body.as_slice(), b"account gone");
+    }
+
+    #[tokio::test]
+    async fn put_would_block_lock_is_503_without_tombstone_and_410_with_tombstone() {
+        let dir = TempDir::new();
+        let ledger = open_ledger(&dir);
+        let label = label_a();
+        let fake = FakeStore::new();
+        let store = QuotaStore::new(ledger.clone(), label.clone(), 100_000, fake.clone());
+        let (id, bytes) = obj(ObjectKind::Blob, b"x");
+        let lock_path = ledger.lock_path(&label);
+        let exclusive = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(exclusive.try_lock().is_ok());
+
+        assert_eq!(
+            store.put(&id, &bytes).await,
+            Err(StoreError::Unavailable(io::ErrorKind::Other)),
+            "sem tombstone, WouldBlock no lock é erro técnico"
+        );
+        assert_eq!(fake.puts(), 0);
+        ledger.mark_purging(&label).unwrap();
+        assert_eq!(
+            store.put(&id, &bytes).await,
+            Err(StoreError::AccountGone),
+            "com tombstone, WouldBlock no lock é 410"
+        );
+        assert_eq!(fake.puts(), 0);
+        drop(exclusive);
+        assert_eq!(store.put(&id, &bytes).await, Err(StoreError::AccountGone));
+        assert_eq!(fake.puts(), 0);
+        assert_eq!(ledger.usage_for_test(&label).unwrap(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn put_lock_open_failure_is_503_and_does_not_write() {
+        let dir = TempDir::new();
+        let ledger = open_ledger(&dir);
+        let label = label_a();
+        let fake = FakeStore::new();
+        let store = QuotaStore::new(ledger.clone(), label.clone(), 100_000, fake.clone());
+        let (id, bytes) = obj(ObjectKind::Blob, b"x");
+        assert_eq!(store.check(&id, bytes.len() as u64), Ok(()));
+        let lock_path = ledger.lock_path(&label);
+        std::fs::create_dir(&lock_path).unwrap();
+        assert_eq!(
+            store.put(&id, &bytes).await,
+            Err(StoreError::Unavailable(io::ErrorKind::Other))
+        );
+        assert_eq!(fake.puts(), 0);
+        assert_eq!(ledger.usage_for_test(&label).unwrap(), (0, 0));
+    }
+
+    type Gate = (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    );
+    type Gates = Arc<Mutex<Vec<Gate>>>;
+
+    struct GatedStore {
+        gates: Gates,
+    }
+
+    impl BlobStore for GatedStore {
+        async fn put(&self, _id: &ObjectId, _bytes: &[u8]) -> Result<(), StoreError> {
+            let (entered, release) = {
+                let mut gates = self.gates.lock().unwrap();
+                gates.pop().expect("gate")
+            };
+            let _ = entered.send(());
+            let _ = release.await;
+            Ok(())
+        }
+
+        async fn get(&self, _id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(None)
+        }
+
+        async fn has(&self, _id: &ObjectId) -> Result<bool, StoreError> {
+            Ok(false)
+        }
+
+        async fn list(&self, _kind: ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
+            Ok(Vec::new())
+        }
+
+        async fn delete(&self, _id: &ObjectId) -> Result<(), StoreError> {
+            Err(StoreError::Unavailable(io::ErrorKind::Unsupported))
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::new(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn two_concurrent_puts_keep_independent_shared_locks() {
+        let dir = TempDir::new();
+        let ledger = open_ledger(&dir);
+        let label = label_a();
+        let (entered1, entered1_rx) = tokio::sync::oneshot::channel();
+        let (release1_tx, release1_rx) = tokio::sync::oneshot::channel();
+        let gate1 = GatedStore {
+            gates: Arc::new(Mutex::new(vec![(entered1, release1_rx)])),
+        };
+        let (entered2, entered2_rx) = tokio::sync::oneshot::channel();
+        let (release2_tx, release2_rx) = tokio::sync::oneshot::channel();
+        let gate2 = GatedStore {
+            gates: Arc::new(Mutex::new(vec![(entered2, release2_rx)])),
+        };
+        let (id1, bytes1) = obj(ObjectKind::Blob, b"um");
+        let (id2, bytes2) = obj(ObjectKind::Blob, b"dois");
+
+        let store1 = QuotaStore::new(ledger.clone(), label.clone(), 100_000, gate1);
+        let store2 = QuotaStore::new(ledger.clone(), label.clone(), 100_000, gate2);
+        let task1 = tokio::spawn(async move { store1.put(&id1, &bytes1).await });
+        assert!(entered1_rx.await.is_ok());
+        let task2 = tokio::spawn(async move { store2.put(&id2, &bytes2).await });
+        assert!(entered2_rx.await.is_ok());
+
+        let lock_path = ledger.lock_path(&label);
+        let exclusive = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(matches!(
+            exclusive.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let _ = release1_tx.send(());
+        task1.await.unwrap().unwrap();
+        assert!(matches!(
+            exclusive.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let _ = release2_tx.send(());
+        task2.await.unwrap().unwrap();
+        assert!(exclusive.try_lock().is_ok());
     }
 }

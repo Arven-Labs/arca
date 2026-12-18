@@ -780,6 +780,7 @@ fn store_error_answer(error: StoreError, retry_after_secs: u64) -> Answer {
             Answer::text(503, "storage unavailable").with_retry_after(retry_after_secs)
         }
         StoreError::Corrupt | StoreError::IdMismatch => Answer::text(500, "storage inconsistent"),
+        StoreError::AccountGone => Answer::text(410, server::ACCOUNT_GONE_BODY),
     }
 }
 
@@ -1693,6 +1694,69 @@ mod tests {
         // Nada foi gravado nem cobrado pelos casos de recusa acima.
         assert_eq!(setup.backend.puts(), 0);
         assert_eq!(setup.ledger.usage_for_test(&label_a()).unwrap(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn tombstoned_account_put_is_410_after_framing_and_before_quota_and_size() {
+        let setup = Setup::new();
+        let gateway = setup.gateway(test_limits(), vec![]);
+        let addr = serve(gateway).await;
+        let la = label_a();
+        let lb = label_b();
+        setup.ledger.mark_purging(&la).unwrap();
+        let (id, bytes) = obj(ObjectKind::Blob, b"x");
+        let rw_a = rw_token(SUB_A, 1_000_000);
+        let ro_a = ro_token(SUB_A, 1_000_000);
+        let rw_zero = rw_token(SUB_A, 0);
+
+        let resp = send_ok(addr, &request("PUT", &url(&id), Some(&rw_a), &bytes)).await;
+        assert_eq!(resp.status, 410);
+        assert_eq!(resp.body.as_slice(), b"account gone");
+        assert!(!resp.headers.contains_key("retry-after"));
+        assert_eq!(
+            resp.headers.get("connection").map(String::as_str),
+            Some("close")
+        );
+
+        let resp = send_ok(addr, &request("PUT", &url(&id), Some(&ro_a), &bytes)).await;
+        assert_eq!(resp.status, 403);
+
+        let no_len = format!(
+            "PUT {} HTTP/1.1\r\nHost: gateway\r\nAuthorization: Bearer {rw_a}\r\n\r\n",
+            url(&id)
+        );
+        assert_eq!(send_ok(addr, no_len.as_bytes()).await.status, 411);
+        let bad = request("PUT", "/arca/v1/objects/blob/nothex", Some(&rw_a), b"x");
+        assert_eq!(send_ok(addr, &bad).await.status, 400);
+
+        let oversized = arca_core::server::MAX_MANIFEST_OBJECT_BYTES + 1;
+        let head = format!(
+            "PUT /arca/v1/objects/manifest/{} HTTP/1.1\r\nHost: gateway\r\nAuthorization: Bearer {rw_zero}\r\nContent-Length: {oversized}\r\n\r\n",
+            "a".repeat(64)
+        );
+        let resp = send_ok(addr, head.as_bytes()).await;
+        assert_eq!(resp.status, 410);
+        assert!(!resp.headers.contains_key("retry-after"));
+
+        let get = send_ok(addr, &request("GET", &url(&id), Some(&rw_a), &[])).await;
+        assert_eq!(get.status, 404);
+        let head = send_ok(addr, &request("HEAD", &url(&id), Some(&rw_a), &[])).await;
+        assert_eq!(head.status, 404);
+        let list = send_ok(
+            addr,
+            &request("GET", "/arca/v1/objects?kind=blob", Some(&rw_a), &[]),
+        )
+        .await;
+        assert_eq!(list.status, 200);
+
+        let (id_b, bytes_b) = obj(ObjectKind::Blob, b"b");
+        let rw_b = rw_token(SUB_B, 1_000_000);
+        let resp = send_ok(addr, &request("PUT", &url(&id_b), Some(&rw_b), &bytes_b)).await;
+        assert_eq!(resp.status, 204);
+        assert_eq!(setup.backend.puts(), 1);
+        assert_eq!(setup.backend.count_for(&la), 0);
+        assert_eq!(setup.backend.count_for(&lb), 1);
+        assert_eq!(setup.ledger.usage_for_test(&la).unwrap(), (0, 0));
     }
 
     #[tokio::test]

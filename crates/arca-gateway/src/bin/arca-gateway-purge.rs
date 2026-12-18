@@ -3,10 +3,10 @@
 //! Usa configuração própria (`ARCA_GATEWAY_PURGE_*`) com a credencial S3 de exclusão.
 
 use arca_gateway::config::remove_proxy_env;
-use arca_gateway::ledger::Ledger;
+use arca_gateway::ledger::{Ledger, LedgerError};
 use arca_gateway::purge::{
-    confirmation_matches, label_from_account_id, purge_account, ObjectStorePurge, PurgeConfig,
-    PurgeConfigError, PurgeError,
+    confirmation_matches, label_from_account_id, purge_account_guarded, ObjectStorePurge,
+    PurgeConfig, PurgeConfigError, PurgeError,
 };
 use std::fmt;
 use std::io::{self, BufRead, Write};
@@ -49,7 +49,7 @@ fn run() -> Result<(), MainError> {
         .build()
         .map_err(|_| MainError::Runtime)?;
     let report = runtime
-        .block_on(purge_account(
+        .block_on(purge_account_guarded(
             &adapter,
             &label,
             |scanned| {
@@ -63,6 +63,12 @@ fn run() -> Result<(), MainError> {
                     Ok(_) => confirmation_matches(&line, &account_text),
                     Err(_) => false,
                 }
+            },
+            || {
+                ledger.begin_purge(&label).map_err(|error| match error {
+                    LedgerError::LockFailed => PurgeError::Lock,
+                    LedgerError::Failed | LedgerError::UnsupportedSchema => PurgeError::Ledger,
+                })
             },
             || ledger.purge_account(&label).map_err(|_| PurgeError::Ledger),
         ))

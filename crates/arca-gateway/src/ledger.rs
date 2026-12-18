@@ -20,6 +20,23 @@
 //! reconciliar todas, em sequência, antes de aceitar requisições). Um guard `Drop` devolve a
 //! fase a `Startup` se a future de `reconcile` for cancelada ou entrar em pânico.
 //!
+//! Schema v2 (ADR 0019 item 9): tabela `tombstones` (`account_label`, `state`
+//! `purging`/`purged`). Conta tumbada recusa `PUT` em `check`/`reserve` antes de olhar o id
+//! (`Check::Gone`/`Reserve::Gone`); `pending_labels` e `reconcile` ignoram a conta tumbada, e
+//! `purge_account` apaga as linhas e marca `purged` na mesma transação (`purging` pode virar
+//! `purged`; `purged` nunca é rebaixado para `purging`). `Ledger::open` migra v0/v1 para v2;
+//! `open_existing` exige v2 sem migrar.
+//!
+//! Lock por conta (ADR 0019 item 9): um arquivo `<dir canonicalizado do ledger>/<label sem />`
+//! (criado `0660`) coordena `PUT` e purge por `flock` consultivo. Cada `PUT` abre o seu próprio
+//! fd e pega `try_lock_shared` (não bloqueante) segurando até o fim; o purge usa `begin_purge`
+//! (abre o lock, commita `purging`, espera `lock` exclusivo sem prazo próprio — o teto é o
+//! prazo/retry de cada `PUT` em voo no S3) e solta no `Drop`. O arquivo de lock não pode ser
+//! apagado/reposto durante a operação: um `PUT` com um inode antigo e um purge com um inode novo
+//! coordenariam sobre arquivos diferentes. Só Unix: fora do Unix o lock falha fechado. A
+//! canonicalização do caminho do ledger é feita depois de o arquivo existir (`Ledger::open`
+//! cria); os dois binários precisam do mesmo caminho/volume.
+//!
 //! Limites: o arquivo SQLite é local confiável do operador (quem tem escrita no disco pode
 //! editar a cota; o gateway é instância única); a exclusividade de fase vale dentro da mesma
 //! instância `Ledger` (outra instância no mesmo arquivo tem fase própria), e entre duas
@@ -30,8 +47,9 @@ use crate::account::AccountLabel;
 use arca_core::object::{ObjectId, ObjectKind};
 use arca_core::store::{BlobStore, StoreError};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -42,8 +60,9 @@ pub const BLOCK_BYTES: u64 = 4096;
 pub const MAX_OBJECTS_PER_ACCOUNT: u64 = 900_000;
 /// Tempo de espera do SQLite quando outra conexão segura a trava de escrita.
 pub const BUSY_TIMEOUT_MS: u64 = 5000;
-/// Versão do esquema gravada em `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 1;
+/// Versão do esquema gravada em `PRAGMA user_version`: v2 acrescenta a tabela `tombstones`
+/// (ADR 0019 item 9). `Ledger::open` migra v0/v1 para v2; `open_existing` exige v2.
+const SCHEMA_VERSION: i64 = 2;
 
 const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS objects (
     account_label TEXT NOT NULL,
@@ -56,11 +75,18 @@ const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS objects (
     PRIMARY KEY (account_label, kind, hash)
 )";
 
+const CREATE_TOMBSTONES: &str = "CREATE TABLE IF NOT EXISTS tombstones (
+    account_label TEXT NOT NULL PRIMARY KEY,
+    state TEXT NOT NULL CHECK (state IN ('purging', 'purged'))
+)";
+
 /// Erro técnico do ledger. O texto é fixo: nunca carrega caminho, SQL, `account_id` ou valor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum LedgerError {
     #[error("ledger operation failed")]
     Failed,
+    #[error("account lock failed")]
+    LockFailed,
     #[error("ledger schema version is unsupported")]
     UnsupportedSchema,
 }
@@ -88,6 +114,8 @@ pub enum Reserve {
     InFlight,
     /// `soma + custo > cota` ou teto de objetos da conta atingido (`507`).
     QuotaExceeded,
+    /// A conta tem tombstone (`410`, ADR 0019 item 9).
+    Gone,
 }
 
 /// Resultado de `Ledger::check` (pré-checagem sem inserir).
@@ -101,6 +129,21 @@ pub enum Check {
     InFlight,
     /// Não cabe reserva nova agora (`507`).
     QuotaExceeded,
+    /// A conta tem tombstone (`410`, ADR 0019 item 9).
+    Gone,
+}
+
+/// Tombstone permanente de uma conta excluída (ADR 0019 item 9): `purging` já recusa `PUT`;
+/// `purged` é o estado final e nunca volta para `purging`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tombstone {
+    Purging,
+    Purged,
+}
+
+/// Guarda de um `flock` de conta (compartilhado num `PUT`, exclusivo no purge); solta no `Drop`.
+pub struct AccountLock {
+    _file: File,
 }
 
 /// Contagem do que a reconciliação da subida mexeu.
@@ -139,6 +182,7 @@ pub struct Ledger {
     conn: Arc<Mutex<Connection>>,
     max_objects: u64,
     phase: Arc<Mutex<Phase>>,
+    lock_dir: PathBuf,
 }
 
 fn kind_name(kind: ObjectKind) -> &'static str {
@@ -185,6 +229,69 @@ fn usage(conn: &Connection, label: &AccountLabel) -> Result<(i64, i64), LedgerEr
     .map_err(|_| LedgerError::Failed)
 }
 
+fn tombstone_state_conn(
+    conn: &Connection,
+    label: &AccountLabel,
+) -> Result<Option<Tombstone>, LedgerError> {
+    let state: Option<String> = conn
+        .query_row(
+            "SELECT state FROM tombstones WHERE account_label = ?1",
+            params![label.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| LedgerError::Failed)?;
+    match state.as_deref() {
+        None => Ok(None),
+        Some("purging") => Ok(Some(Tombstone::Purging)),
+        Some("purged") => Ok(Some(Tombstone::Purged)),
+        Some(_) => Err(LedgerError::Failed),
+    }
+}
+
+#[cfg(unix)]
+fn open_lock_file_at(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o660)
+        .open(path)
+    {
+        Ok(file) => {
+            // `mode` no open é filtrado pelo umask; o fchmod explícito deixa o arquivo novo em
+            // 0660 (o gateway e o purge podem rodar com o mesmo usuário ou grupo comum).
+            file.set_permissions(std::fs::Permissions::from_mode(0o660))?;
+            Ok(file)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            // Sem `O_NOFOLLOW` no `std`: recusa symlink/diretório/FIFO pelo metadata antes de
+            // abrir (janela symlink→open continua sob o diretório confiável do operador).
+            let meta = std::fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "lock file is not a regular file",
+                ));
+            }
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(unix))]
+fn open_lock_file_at(_path: &Path) -> io::Result<File> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "account lock requires unix",
+    ))
+}
+
 fn within_limits(sum: i64, count: i64, cost: u64, cota: u64, max_objects: u64) -> bool {
     if sum < 0 || count < 0 {
         return false;
@@ -195,14 +302,15 @@ fn within_limits(sum: i64, count: i64, cost: u64, cota: u64, max_objects: u64) -
 }
 
 impl Ledger {
-    /// Abre (ou inicializa) o ledger em `path`. Recusa esquema de versão futura. Configura WAL,
-    /// `synchronous = FULL` e `busy_timeout` de 5 s.
+    /// Abre (ou inicializa) o ledger em `path`, migrando v0/v1 para v2 numa transação. Recusa
+    /// esquema de versão futura. Configura WAL, `synchronous = FULL` e `busy_timeout` de 5 s.
     pub fn open(path: impl AsRef<Path>) -> Result<Ledger, LedgerError> {
         Self::open_with(path.as_ref(), true)
     }
 
     /// Abre um ledger que já existe, sem criar arquivo se `path` estiver ausente (o purge não
-    /// pode limpar um ledger vazio novo por caminho errado). Mesmo esquema/PRAGMAs de `open`.
+    /// pode limpar um ledger vazio novo por caminho errado), e exige esquema v2 sem migrar.
+    /// Mesmos PRAGMAs de `open`.
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Ledger, LedgerError> {
         Self::open_with(path.as_ref(), false)
     }
@@ -242,6 +350,18 @@ impl Ledger {
                     .map_err(|_| LedgerError::Failed)?;
                 tx.execute_batch(CREATE_TABLE)
                     .map_err(|_| LedgerError::Failed)?;
+                tx.execute_batch(CREATE_TOMBSTONES)
+                    .map_err(|_| LedgerError::Failed)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                    .map_err(|_| LedgerError::Failed)?;
+                tx.commit().map_err(|_| LedgerError::Failed)?;
+            }
+            1 => {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|_| LedgerError::Failed)?;
+                tx.execute_batch(CREATE_TOMBSTONES)
+                    .map_err(|_| LedgerError::Failed)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                     .map_err(|_| LedgerError::Failed)?;
                 tx.commit().map_err(|_| LedgerError::Failed)?;
@@ -249,11 +369,50 @@ impl Ledger {
             SCHEMA_VERSION => {}
             _ => return Err(LedgerError::UnsupportedSchema),
         }
+        let canonical = std::fs::canonicalize(path).map_err(|_| LedgerError::Failed)?;
+        let lock_dir = canonical.parent().ok_or(LedgerError::Failed)?.to_path_buf();
         Ok(Ledger {
             conn: Arc::new(Mutex::new(conn)),
             max_objects: MAX_OBJECTS_PER_ACCOUNT,
             phase: Arc::new(Mutex::new(Phase::Startup { reconciling: false })),
+            lock_dir,
         })
+    }
+
+    /// Caminho do arquivo de lock da conta no mesmo diretório canonicalizado do ledger: só o
+    /// rótulo sem a barra final, sem subdiretório.
+    pub(crate) fn lock_path(&self, label: &AccountLabel) -> PathBuf {
+        self.lock_dir.join(label.as_str().trim_end_matches('/'))
+    }
+
+    #[cfg(unix)]
+    fn try_lock_shared_impl(
+        &self,
+        label: &AccountLabel,
+    ) -> Result<Option<AccountLock>, LedgerError> {
+        let file =
+            open_lock_file_at(&self.lock_path(label)).map_err(|_| LedgerError::LockFailed)?;
+        match file.try_lock_shared() {
+            Ok(()) => Ok(Some(AccountLock { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(_)) => Err(LedgerError::LockFailed),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn try_lock_shared_impl(
+        &self,
+        _label: &AccountLabel,
+    ) -> Result<Option<AccountLock>, LedgerError> {
+        Err(LedgerError::LockFailed)
+    }
+
+    /// Tenta pegar o `flock` compartilhado da conta sem bloquear; `None` é `WouldBlock`.
+    pub(crate) fn try_lock_shared(
+        &self,
+        label: &AccountLabel,
+    ) -> Result<Option<AccountLock>, LedgerError> {
+        self.try_lock_shared_impl(label)
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, LedgerError> {
@@ -274,7 +433,8 @@ impl Ledger {
         }
     }
 
-    /// Reserva o objeto `id` para a conta `label` (transação `BEGIN IMMEDIATE`).
+    /// Reserva o objeto `id` para a conta `label` (transação `BEGIN IMMEDIATE`). Conta com
+    /// tombstone (`purging`/`purged`) devolve `Reserve::Gone` antes de olhar o id e a cota.
     pub fn reserve(
         &self,
         label: &AccountLabel,
@@ -290,6 +450,10 @@ impl Ledger {
         let tx = guard
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| LedgerError::Failed)?;
+        if tombstone_state_conn(&tx, label)?.is_some() {
+            tx.commit().map_err(|_| LedgerError::Failed)?;
+            return Ok(Reserve::Gone);
+        }
         match state_of(&tx, label, id)?.as_deref() {
             Some("committed") => {
                 tx.commit().map_err(|_| LedgerError::Failed)?;
@@ -328,6 +492,7 @@ impl Ledger {
     }
 
     /// Pré-checagem sem inserir: diz o que `reserve` faria agora, sem consumir cota nem linha.
+    /// Conta com tombstone devolve `Check::Gone` antes de olhar o id e a cota.
     pub fn check(
         &self,
         label: &AccountLabel,
@@ -343,16 +508,20 @@ impl Ledger {
         let tx = guard
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(|_| LedgerError::Failed)?;
-        let outcome = match state_of(&tx, label, id)?.as_deref() {
-            Some("committed") => Check::AlreadyConfirmed,
-            Some("pending") => Check::InFlight,
-            Some(_) => return Err(LedgerError::Failed),
-            None => {
-                let (sum, count) = usage(&tx, label)?;
-                if within_limits(sum, count, cost, cota, self.max_objects) {
-                    Check::Admit
-                } else {
-                    Check::QuotaExceeded
+        let outcome = if tombstone_state_conn(&tx, label)?.is_some() {
+            Check::Gone
+        } else {
+            match state_of(&tx, label, id)?.as_deref() {
+                Some("committed") => Check::AlreadyConfirmed,
+                Some("pending") => Check::InFlight,
+                Some(_) => return Err(LedgerError::Failed),
+                None => {
+                    let (sum, count) = usage(&tx, label)?;
+                    if within_limits(sum, count, cost, cota, self.max_objects) {
+                        Check::Admit
+                    } else {
+                        Check::QuotaExceeded
+                    }
                 }
             }
         };
@@ -421,9 +590,12 @@ impl Ledger {
         let guard = self.lock()?;
         let mut stmt = guard
             .prepare(
-                "SELECT DISTINCT account_label FROM objects
-                 WHERE state = 'pending'
-                 ORDER BY account_label",
+                "SELECT DISTINCT o.account_label FROM objects o
+                 WHERE o.state = 'pending'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM tombstones t WHERE t.account_label = o.account_label
+                   )
+                 ORDER BY o.account_label",
             )
             .map_err(|_| LedgerError::Failed)?;
         let rows = stmt
@@ -479,6 +651,9 @@ impl Ledger {
         label: &AccountLabel,
         store: &S,
     ) -> Result<ReconcileReport, StoreError> {
+        if self.is_tombstoned(label).map_err(ledger_to_store)? {
+            return Ok(ReconcileReport::default());
+        }
         let pending = self.pending_rows(label).map_err(ledger_to_store)?;
         let mut report = ReconcileReport::default();
         for (id, owner) in pending {
@@ -486,6 +661,9 @@ impl Ledger {
                 Ok(true) => {
                     if self.confirm(owner).map_err(ledger_to_store)? {
                         report.confirmed += 1;
+                    } else if self.is_tombstoned(label).map_err(ledger_to_store)? {
+                        // O purge drenou/limpou as linhas entre a leitura e o confirm.
+                        return Ok(ReconcileReport::default());
                     } else {
                         return Err(StoreError::Unavailable(io::ErrorKind::Other));
                     }
@@ -493,6 +671,8 @@ impl Ledger {
                 Ok(false) => {
                     if self.release(owner).map_err(ledger_to_store)? {
                         report.released += 1;
+                    } else if self.is_tombstoned(label).map_err(ledger_to_store)? {
+                        return Ok(ReconcileReport::default());
                     } else {
                         return Err(StoreError::Unavailable(io::ErrorKind::Other));
                     }
@@ -517,8 +697,58 @@ impl Ledger {
                 params![label.as_str()],
             )
             .map_err(|_| LedgerError::Failed)?;
+        tx.execute(
+            "INSERT INTO tombstones (account_label, state) VALUES (?1, 'purged')
+             ON CONFLICT(account_label) DO UPDATE SET state = 'purged'",
+            params![label.as_str()],
+        )
+        .map_err(|_| LedgerError::Failed)?;
         tx.commit().map_err(|_| LedgerError::Failed)?;
         u64::try_from(removed).map_err(|_| LedgerError::Failed)
+    }
+
+    /// Marca a conta como `purging` numa transação commitada; nunca rebaixa `purged`.
+    pub fn mark_purging(&self, label: &AccountLabel) -> Result<(), LedgerError> {
+        let guard = self.lock()?;
+        guard
+            .execute(
+                "INSERT INTO tombstones (account_label, state) VALUES (?1, 'purging')
+                 ON CONFLICT(account_label) DO NOTHING",
+                params![label.as_str()],
+            )
+            .map_err(|_| LedgerError::Failed)?;
+        Ok(())
+    }
+
+    /// Estado atual do tombstone da conta, ou `None` se ela não foi tumbada.
+    pub fn tombstone_state(&self, label: &AccountLabel) -> Result<Option<Tombstone>, LedgerError> {
+        let guard = self.lock()?;
+        tombstone_state_conn(&guard, label)
+    }
+
+    /// `true` se a conta tem tombstone (`purging` ou `purged`).
+    pub fn is_tombstoned(&self, label: &AccountLabel) -> Result<bool, LedgerError> {
+        Ok(self.tombstone_state(label)?.is_some())
+    }
+
+    /// Abre o arquivo de lock da conta, grava `purging` e espera o `flock` exclusivo dos `PUT`
+    /// em voo. O guarda solta o lock no `Drop`.
+    pub fn begin_purge(&self, label: &AccountLabel) -> Result<AccountLock, LedgerError> {
+        // Abre/cria o lock antes de commitar o tombstone: falha de permissão aborta sem tumba a
+        // conta (nada foi apagado ainda e o operador corrige e repete).
+        let file =
+            open_lock_file_at(&self.lock_path(label)).map_err(|_| LedgerError::LockFailed)?;
+        self.mark_purging(label)?;
+        #[cfg(unix)]
+        {
+            file.lock().map_err(|_| LedgerError::LockFailed)?;
+            Ok(AccountLock { _file: file })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file;
+            Err(LedgerError::LockFailed)
+        }
     }
 }
 
@@ -644,7 +874,7 @@ mod tests {
         let version: i64 = guard
             .query_row("PRAGMA user_version", (), |row| row.get(0))
             .unwrap();
-        assert_eq!((journal.as_str(), sync, busy, version), ("wal", 2, 5000, 1));
+        assert_eq!((journal.as_str(), sync, busy, version), ("wal", 2, 5000, 2));
     }
 
     struct RawRow<'a> {
@@ -841,7 +1071,7 @@ mod tests {
         let path = dir.path().join("ledger.sqlite");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("PRAGMA user_version = 2").unwrap();
+            conn.execute_batch("PRAGMA user_version = 3").unwrap();
         }
         assert!(matches!(
             Ledger::open(&path),
@@ -1622,6 +1852,48 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn reconcile_stopped_by_concurrent_purge_returns_empty_for_confirm_and_release() {
+        for present in [true, false] {
+            let dir = TempDir::new();
+            let path = dir.path().join("ledger.sqlite");
+            let label = label_a();
+            let object = id(1);
+            {
+                let setup = Ledger::open(&path).unwrap();
+                assert!(matches!(
+                    setup.reserve(&label, &object, 4096, 100_000).unwrap(),
+                    Reserve::Reserved(_)
+                ));
+            }
+            let ledger = Ledger::open(&path).unwrap();
+            let fake = Arc::new(FakeBlobStore::new());
+            if present {
+                fake.mark_present(object);
+            }
+            let (gate_tx, gate_rx) = oneshot::channel();
+            let (entered_tx, entered_rx) = oneshot::channel();
+            fake.block_next_has(gate_rx, Some(entered_tx));
+            let ledger_task = ledger.clone();
+            let label_task = label.clone();
+            let fake_task = Arc::clone(&fake);
+            let handle = tokio::spawn(async move {
+                let fake_ref: &FakeBlobStore = fake_task.as_ref();
+                ledger_task.reconcile(&label_task, fake_ref).await
+            });
+            entered_rx.await.unwrap();
+            ledger.mark_purging(&label).unwrap();
+            ledger.purge_account(&label).unwrap();
+            let _ = gate_tx.send(());
+            let report = handle.await.unwrap().unwrap();
+            assert_eq!(report, ReconcileReport::default(), "present={present}");
+            assert_eq!(
+                ledger.tombstone_state(&label).unwrap(),
+                Some(Tombstone::Purged)
+            );
+        }
+    }
+
     #[test]
     fn pending_labels_lists_each_account_with_pending_rows_once() {
         let (_dir, ledger) = temp_ledger();
@@ -1806,5 +2078,407 @@ mod tests {
         let reopened = Ledger::open(&path).unwrap();
         assert_eq!(usage(&reopened, &a), (0, 0));
         assert_eq!(usage(&reopened, &b), (4096, 1));
+        assert_eq!(
+            reopened.tombstone_state(&a).unwrap(),
+            Some(Tombstone::Purged)
+        );
+    }
+
+    const V1_DDL: &str = "CREATE TABLE objects (
+        account_label TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('blob', 'manifest')),
+        hash BLOB NOT NULL CHECK (length(hash) = 32),
+        cost_bytes INTEGER NOT NULL CHECK (cost_bytes > 0),
+        state TEXT NOT NULL CHECK (state IN ('pending', 'committed')),
+        owner BLOB NOT NULL UNIQUE CHECK (length(owner) = 16),
+        created_at INTEGER NOT NULL CHECK (created_at >= 0),
+        PRIMARY KEY (account_label, kind, hash)
+    )";
+
+    fn write_v1_ledger(path: &Path, label: &AccountLabel) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(V1_DDL).unwrap();
+        conn.execute(
+            "INSERT INTO objects (account_label, kind, hash, cost_bytes, state, owner, created_at)
+             VALUES (?1, 'blob', ?2, 4096, 'committed', ?3, 1)",
+            params![
+                label.as_str(),
+                ObjectId::of(ObjectKind::Blob, b"v1").hash.as_slice(),
+                &[7u8; 16][..]
+            ],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+    }
+
+    #[test]
+    fn fresh_ledger_is_schema_v2_and_has_tombstones_table() {
+        let dir = TempDir::new();
+        let path = dir.path().join("ledger.sqlite");
+        drop(Ledger::open(&path).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", (), |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tombstones", (), |row| row.get(0))
+            .unwrap_or(-1);
+        assert_eq!(count, 0);
+        let mut stmt = conn.prepare("PRAGMA table_info(tombstones)").unwrap();
+        let columns: HashSet<String> = stmt
+            .query_map((), |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let expected: HashSet<String> = ["account_label", "state"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(columns, expected);
+        let label = label_a();
+        let invalid = conn.execute(
+            "INSERT INTO tombstones (account_label, state) VALUES (?1, 'outro')",
+            params![label.as_str()],
+        );
+        assert!(invalid.is_err(), "estado inválido deveria ser recusado");
+        let null_label = conn.execute(
+            "INSERT INTO tombstones (account_label, state) VALUES (NULL, 'purging')",
+            (),
+        );
+        assert!(
+            null_label.is_err(),
+            "account_label NULL deveria ser recusado"
+        );
+        assert!(conn
+            .execute(
+                "INSERT INTO tombstones (account_label, state) VALUES (?1, 'purging')",
+                params![label.as_str()],
+            )
+            .is_ok());
+        assert!(conn
+            .execute(
+                "INSERT INTO tombstones (account_label, state) VALUES (?1, 'purging')",
+                params![label.as_str()],
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn open_migrates_v1_ledger_to_v2_preserving_objects() {
+        let dir = TempDir::new();
+        let path = dir.path().join("ledger.sqlite");
+        let label = label_a();
+        write_v1_ledger(&path, &label);
+        let ledger = Ledger::open(&path).expect("v1 deve migrar");
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", (), |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(usage(&ledger, &label), (4096, 1));
+        assert_eq!(
+            state(&ledger, &label, &ObjectId::of(ObjectKind::Blob, b"v1")).as_deref(),
+            Some("committed")
+        );
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tombstones", (), |row| row.get(0))
+            .unwrap_or(-1);
+        assert_eq!(count, 0);
+        assert!(matches!(
+            ledger.reserve(&label, &id(9), 4096, 100_000).unwrap(),
+            Reserve::Reserved(_)
+        ));
+        ledger.mark_purging(&label).unwrap();
+        assert_eq!(
+            ledger.tombstone_state(&label).unwrap(),
+            Some(Tombstone::Purging)
+        );
+    }
+
+    #[test]
+    fn open_existing_refuses_v1_ledger_without_migrating() {
+        let dir = TempDir::new();
+        let path = dir.path().join("ledger.sqlite");
+        let label = label_a();
+        write_v1_ledger(&path, &label);
+        let outcome = Ledger::open_existing(&path);
+        assert!(matches!(outcome, Err(LedgerError::UnsupportedSchema)));
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", (), |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+    }
+
+    #[test]
+    fn tombstone_mark_is_insert_only_and_purged_is_never_downgraded() {
+        let (_dir, ledger) = temp_ledger();
+        let a = label_a();
+        let b = label_b();
+        assert_eq!(ledger.tombstone_state(&a).unwrap(), None);
+        ledger.mark_purging(&a).unwrap();
+        assert_eq!(
+            ledger.tombstone_state(&a).unwrap(),
+            Some(Tombstone::Purging)
+        );
+        ledger.mark_purging(&a).unwrap();
+        assert_eq!(
+            ledger.tombstone_state(&a).unwrap(),
+            Some(Tombstone::Purging)
+        );
+        ledger.purge_account(&a).unwrap();
+        assert_eq!(ledger.tombstone_state(&a).unwrap(), Some(Tombstone::Purged));
+        ledger.mark_purging(&a).unwrap();
+        assert_eq!(ledger.tombstone_state(&a).unwrap(), Some(Tombstone::Purged));
+        assert_eq!(ledger.tombstone_state(&b).unwrap(), None);
+    }
+
+    #[test]
+    fn check_and_reserve_refuse_tombstoned_account_before_id_state() {
+        let (_dir, ledger) = temp_ledger();
+        let a = label_a();
+        let b = label_b();
+        let committed = id(1);
+        let pending = id(2);
+        let fresh = id(3);
+        let Reserve::Reserved(owner) = ledger.reserve(&a, &committed, 4096, 100_000).unwrap()
+        else {
+            panic!("esperava reserva");
+        };
+        ledger.confirm(owner).unwrap();
+        assert!(matches!(
+            ledger.reserve(&a, &pending, 4096, 100_000).unwrap(),
+            Reserve::Reserved(_)
+        ));
+        ledger.mark_purging(&a).unwrap();
+        for object in [&committed, &pending, &fresh] {
+            assert_eq!(
+                ledger.check(&a, object, 4096, 100_000).unwrap(),
+                Check::Gone
+            );
+            assert_eq!(
+                ledger.reserve(&a, object, 4096, 100_000).unwrap(),
+                Reserve::Gone
+            );
+        }
+        assert_eq!(
+            ledger.check(&a, &fresh, 4096, 0).unwrap(),
+            Check::Gone,
+            "tombstone vence a cota zero"
+        );
+        // Conta B continua normal; a conta tumbada não ganhou linha nova.
+        assert_eq!(
+            ledger.check(&b, &fresh, 4096, 100_000).unwrap(),
+            Check::Admit
+        );
+        assert!(matches!(
+            ledger.reserve(&b, &fresh, 4096, 100_000).unwrap(),
+            Reserve::Reserved(_)
+        ));
+        assert_eq!(ledger.usage_for_test(&a).unwrap(), (8192, 2));
+    }
+
+    #[test]
+    fn begin_purge_lock_open_failure_leaves_no_tombstone() {
+        let (dir, ledger) = temp_ledger();
+        let a = label_a();
+        let lock_path = ledger.lock_path(&a);
+        std::fs::create_dir(&lock_path).unwrap();
+        let outcome = ledger.begin_purge(&a);
+        assert!(matches!(outcome, Err(LedgerError::LockFailed)));
+        assert_eq!(ledger.tombstone_state(&a).unwrap(), None);
+        std::fs::remove_dir(&lock_path).unwrap();
+        let guard = ledger.begin_purge(&a).unwrap();
+        drop(guard);
+        assert_eq!(
+            ledger.tombstone_state(&a).unwrap(),
+            Some(Tombstone::Purging)
+        );
+        drop(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_path_symlink_is_refused_without_tombstone() {
+        let (dir, ledger) = temp_ledger();
+        let a = label_a();
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"").unwrap();
+        std::os::unix::fs::symlink(&target, ledger.lock_path(&a)).unwrap();
+        assert!(matches!(
+            ledger.try_lock_shared(&a),
+            Err(LedgerError::LockFailed)
+        ));
+        assert!(matches!(
+            ledger.begin_purge(&a),
+            Err(LedgerError::LockFailed)
+        ));
+        assert_eq!(ledger.tombstone_state(&a).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn begin_purge_marks_purging_before_waiting_for_shared_lock() {
+        let (_dir, ledger) = temp_ledger();
+        let a = label_a();
+        let shared = ledger
+            .try_lock_shared(&a)
+            .unwrap()
+            .expect("lock compartilhado livre");
+        let other = ledger.clone();
+        let label = a.clone();
+        let handle = thread::spawn(move || {
+            let guard = other.begin_purge(&label)?;
+            drop(guard);
+            Ok::<(), LedgerError>(())
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if ledger.tombstone_state(&a).unwrap() == Some(Tombstone::Purging) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "begin_purge não gravou purging antes de esperar o lock"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        // O purge está bloqueado esperando o lock compartilhado, então ainda não terminou.
+        assert!(!handle.is_finished());
+        drop(shared);
+        handle.join().unwrap().unwrap();
+        assert_eq!(
+            ledger.tombstone_state(&a).unwrap(),
+            Some(Tombstone::Purging)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_path_is_canonical_for_symlink_relative_and_mode_0660() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let path = dir.path().join("ledger.sqlite");
+        let real = Ledger::open(&path).unwrap();
+        let a = label_a();
+        let shared = real
+            .try_lock_shared(&a)
+            .unwrap()
+            .expect("lock compartilhado livre");
+        let lock_path = real.lock_path(&a);
+        let meta = std::fs::metadata(&lock_path).ok();
+        assert_eq!(
+            meta.as_ref().map(|m| m.permissions().mode() & 0o777),
+            Some(0o660),
+            "arquivo novo do lock deve nascer 0660"
+        );
+
+        let outro = TempDir::new();
+        let link = outro.path().join("alias.sqlite");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let by_link = Ledger::open(&link).unwrap();
+        assert_eq!(by_link.lock_path(&a), lock_path);
+        let exclusive = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(by_link.lock_path(&a))
+            .unwrap();
+        assert!(matches!(
+            exclusive.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+
+        let relative = relative_from_cwd(&path);
+        let by_relative = Ledger::open(&relative).unwrap();
+        assert_eq!(by_relative.lock_path(&a), lock_path);
+        let exclusive = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(by_relative.lock_path(&a))
+            .unwrap();
+        assert!(matches!(
+            exclusive.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+
+        // Permissão de um arquivo de lock já existente é preservada (não força 0660 de novo).
+        let b = label_b();
+        let existing = real.lock_path(&b);
+        std::fs::write(&existing, b"").unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _shared_b = real.try_lock_shared(&b).unwrap().expect("lock de B livre");
+        let mode_b = std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_b, 0o600);
+        drop(shared);
+    }
+
+    #[cfg(unix)]
+    fn relative_from_cwd(path: &Path) -> PathBuf {
+        let cwd = std::env::current_dir().unwrap();
+        let absolute = std::fs::canonicalize(path).unwrap();
+        let cwd_parts: Vec<_> = cwd.components().collect();
+        let path_parts: Vec<_> = absolute.components().collect();
+        let common = cwd_parts
+            .iter()
+            .zip(path_parts.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut relative = PathBuf::new();
+        for _ in common..cwd_parts.len() {
+            relative.push("..");
+        }
+        for part in &path_parts[common..] {
+            relative.push(part.as_os_str());
+        }
+        relative
+    }
+
+    #[tokio::test]
+    async fn pending_labels_and_reconcile_skip_tombstoned_accounts() {
+        let dir = TempDir::new();
+        let path = dir.path().join("ledger.sqlite");
+        let a = label_a();
+        let b = label_b();
+        let pending_a = id(1);
+        let pending_b = id(2);
+        {
+            let ledger = Ledger::open(&path).unwrap();
+            assert!(matches!(
+                ledger.reserve(&a, &pending_a, 4096, 100_000).unwrap(),
+                Reserve::Reserved(_)
+            ));
+            assert!(matches!(
+                ledger.reserve(&b, &pending_b, 4096, 100_000).unwrap(),
+                Reserve::Reserved(_)
+            ));
+            ledger.mark_purging(&a).unwrap();
+        }
+        // Reabre para voltar à fase de subida (reserve/check já põem o ledger em Serving).
+        let ledger = Ledger::open(&path).unwrap();
+        assert_eq!(ledger.pending_labels().unwrap(), vec![b.clone()]);
+
+        let store = FakeBlobStore::default();
+        store.mark_present(pending_a);
+        store.mark_present(pending_b);
+        let report = ledger.reconcile(&a, &store).await.unwrap();
+        assert_eq!(report, ReconcileReport::default());
+        assert_eq!(
+            store.has_calls(),
+            0,
+            "reconcile de conta tumbada não lê o store"
+        );
+        assert_eq!(usage(&ledger, &a), (4096, 1));
+        assert_eq!(state(&ledger, &a, &pending_a).as_deref(), Some("pending"));
+        let report = ledger.reconcile(&b, &store).await.unwrap();
+        assert_eq!(
+            report,
+            ReconcileReport {
+                confirmed: 1,
+                released: 0,
+            }
+        );
+        assert_eq!(state(&ledger, &b, &pending_b).as_deref(), Some("committed"));
+        assert_eq!(state(&ledger, &a, &pending_a).as_deref(), Some("pending"));
     }
 }

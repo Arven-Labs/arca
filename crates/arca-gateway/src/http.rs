@@ -173,6 +173,7 @@ pub fn status_line(status: u16) -> &'static str {
         404 => "404 Not Found",
         405 => "405 Method Not Allowed",
         408 => "408 Request Timeout",
+        410 => "410 Gone",
         411 => "411 Length Required",
         413 => "413 Payload Too Large",
         414 => "414 URI Too Long",
@@ -611,6 +612,7 @@ mod tests {
         assert_eq!(status_line(204), "204 No Content");
         assert_eq!(status_line(401), "401 Unauthorized");
         assert_eq!(status_line(403), "403 Forbidden");
+        assert_eq!(status_line(410), "410 Gone");
         assert_eq!(status_line(413), "413 Payload Too Large");
         assert_eq!(status_line(429), "429 Too Many Requests");
         assert_eq!(status_line(507), "507 Insufficient Storage");

@@ -16,14 +16,25 @@
 //! das variáveis do gateway, e `Debug` da configuração não mostra segredo. O gateway continua
 //! sem permissão de apagar.
 //!
-//! Limites operacionais: rode com o gateway parado e sem `PUT` em voo da conta alvo (não há
-//! coordenação entre processos; um `PUT` concorrente pode gravar objeto depois da listagem e
-//! deixá-lo fora da exclusão ou fora do ledger). Uma chave fora do padrão que só apareça na
-//! segunda passada aborta a execução depois de apagar as anteriores e, por ser recusada de novo
-//! na primeira passada de qualquer retentativa, precisa ser removida manualmente. `deleted`
-//! conta chaves processadas, inclusive as que já não existiam (tratadas como já apagadas).
-//! Versionamento/Object Lock, logs externos e cópias do bucket não são apagados por esta
-//! ferramenta.
+//! Coordenação com o gateway (ADR 0019 item 9): o fluxo do binário é [`purge_account_guarded`]:
+//! depois da confirmação, o callback `begin` abre/cria o lock da conta, commita o tombstone
+//! `purging` e espera o `flock` exclusivo dos `PUT` em voo; o `cleanup` apaga as linhas da conta
+//! e marca `purged` na mesma transação. Enquanto `purging`/`purged`, o gateway recusa `PUT` com
+//! `410` (a leitura `GET`/`HEAD`/`LIST` não consulta o tombstone). Falhar ao abrir/criar o lock
+//! ou ao commitar `purging` aborta sem tombstone; falha depois no `flock` exclusivo deixa a conta
+//! tumbada (`purging`) sem nada apagado, e o operador repete o purge para concluir. Chave fora
+//! do padrão que só apareça na segunda passada aborta depois de apagar as anteriores e precisa
+//! ser removida manualmente. `deleted` conta chaves processadas, inclusive as que já não
+//! existiam (tratadas como já apagadas).
+//!
+//! Limites operacionais: `flock` consultivo e só Unix (fora dele o purge recusa rodar), mesmo
+//! caminho/volume canonicalizado do ledger para gateway e purge (o arquivo de lock não pode ser
+//! apagado/reposto durante a operação), instância única do gateway; `begin_purge` espera o lock
+//! exclusivo sem prazo próprio (o teto é o prazo/retry de cada `PUT` em voo no S3); um gateway
+//! anterior ao item 9 não respeita o tombstone; se o gateway morrer no meio de um `PUT` já
+//! entregue ao S3, é preciso repetir o purge; o `DELETE` de até 900 mil linhas pode passar do
+//! `busy_timeout` de 5 s e dar `503` a outra conta. Versionamento/Object Lock, logs externos e
+//! cópias do bucket não são apagados por esta ferramenta.
 
 use crate::account::{AccountId, AccountLabel};
 use futures_util::{Stream, StreamExt};
@@ -94,6 +105,8 @@ pub enum PurgeError {
     Ledger,
     #[error("purge was not confirmed; nothing was deleted")]
     NotConfirmed,
+    #[error("account lock failed")]
+    Lock,
 }
 
 /// Contagem da exclusão.
@@ -223,9 +236,9 @@ pub async fn scan_account<S: PurgeStore + ?Sized>(
     Ok(scanned)
 }
 
-/// Fluxo completo: primeira passada valida e conta, `confirm(scanned)` decide se segue,
-/// segunda passada revalida cada chave antes do `delete`, e só então `cleanup` apaga as
-/// linhas do ledger (S3 → SQLite).
+/// Fluxo completo para os testes: como [`purge_account_guarded`] com um `begin` vazio (o
+/// binário usa sempre o guardado, que grava o tombstone e toma o lock exclusivo).
+#[cfg(test)]
 pub async fn purge_account<S: PurgeStore + ?Sized, F, C>(
     store: &S,
     label: &AccountLabel,
@@ -236,10 +249,31 @@ where
     F: FnOnce(u64) -> bool,
     C: FnOnce() -> Result<u64, PurgeError>,
 {
+    purge_account_guarded(store, label, confirm, || Ok(()), cleanup).await
+}
+
+/// Chama `begin` depois da confirmação e mantém o guarda devolvido até o fim (o purge do
+/// binário grava `purging` e toma o `flock` exclusivo ali; ADR 0019 item 9). A variante sem
+/// guarda fica só para os testes.
+pub async fn purge_account_guarded<S: PurgeStore + ?Sized, F, B, G, C>(
+    store: &S,
+    label: &AccountLabel,
+    confirm: F,
+    begin: B,
+    cleanup: C,
+) -> Result<PurgeReport, PurgeError>
+where
+    F: FnOnce(u64) -> bool,
+    B: FnOnce() -> Result<G, PurgeError>,
+    C: FnOnce() -> Result<u64, PurgeError>,
+{
     let scanned = scan_account(store, label).await?;
     if !confirm(scanned) {
         return Err(PurgeError::NotConfirmed);
     }
+    // O guarda (lock exclusivo da conta) fica vivo até o fim, inclusive depois da listagem
+    // final e do cleanup do ledger; o `begin` já gravou `purging` antes de esperar o lock.
+    let _guard = begin()?;
     let mut deleted = 0u64;
     {
         let mut stream = store.list_keys(label);
@@ -383,7 +417,7 @@ impl PurgeConfig {
 mod tests {
     use super::*;
     use crate::account::AccountId;
-    use crate::ledger::{cost_bytes, Ledger, Reserve};
+    use crate::ledger::{cost_bytes, Ledger, Reserve, Tombstone};
     use crate::testutil::{label_a, label_b, TempDir};
     use arca_core::object::{ObjectId, ObjectKind};
     use futures_util::stream;
@@ -393,6 +427,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     const VALID_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -419,6 +455,7 @@ mod tests {
         (format!("{}{}", label.as_str(), id), id)
     }
 
+    #[derive(Clone)]
     struct FakeStore {
         state: Arc<Mutex<FakeState>>,
     }
@@ -924,6 +961,224 @@ mod tests {
             ledger.usage_for_test(&b).unwrap(),
             (cost_bytes(2) as i64, 1)
         );
+    }
+
+    #[test]
+    fn lock_error_text_is_fixed() {
+        assert_eq!(PurgeError::Lock.to_string(), "account lock failed");
+    }
+
+    #[test]
+    fn purge_guarded_calls_begin_after_confirm_and_before_cleanup() {
+        let a = label_a();
+        let key = valid_key(&a, "blob", VALID_HEX);
+        let fake = FakeStore::with_passes(vec![vec![Ok(key.clone())], vec![Ok(key)]]);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let begin_order = Arc::clone(&order);
+        let cleanup_order = Arc::clone(&order);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let report = runtime
+            .block_on(purge_account_guarded(
+                &fake,
+                &a,
+                |scanned| scanned == 1,
+                move || {
+                    begin_order.lock().unwrap().push("begin");
+                    Ok(())
+                },
+                move || {
+                    cleanup_order.lock().unwrap().push("cleanup");
+                    Ok(1)
+                },
+            ))
+            .unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["begin", "cleanup"],
+            "relatório {report:?}"
+        );
+    }
+
+    #[test]
+    fn purge_guarded_does_not_call_begin_when_confirmation_denied_or_first_pass_invalid() {
+        let a = label_a();
+        let good = valid_key(&a, "blob", VALID_HEX);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let denied = FakeStore::with_passes(vec![vec![Ok(good.clone())]]);
+        let begin_denied = AtomicBool::new(false);
+        let result = runtime.block_on(purge_account_guarded(
+            &denied,
+            &a,
+            |_| false,
+            || {
+                begin_denied.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || Ok(0),
+        ));
+        assert_eq!(result, Err(PurgeError::NotConfirmed));
+        assert!(!begin_denied.load(Ordering::SeqCst));
+        assert!(denied.deleted().is_empty());
+
+        let invalid = FakeStore::with_passes(vec![vec![Ok(format!("{}blob/not-hex", a.as_str()))]]);
+        let begin_invalid = AtomicBool::new(false);
+        let result = runtime.block_on(purge_account_guarded(
+            &invalid,
+            &a,
+            |_| true,
+            || {
+                begin_invalid.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || Ok(0),
+        ));
+        assert_eq!(result, Err(PurgeError::InvalidKey));
+        assert!(!begin_invalid.load(Ordering::SeqCst));
+        assert!(invalid.deleted().is_empty());
+    }
+
+    #[test]
+    fn purge_waits_for_in_flight_put_then_deletes_and_marks_purged() {
+        let a = label_a();
+        let (key, id) = key_for(&a, ObjectKind::Blob, b"wait");
+        let dir = TempDir::new();
+        let ledger = Ledger::open(dir.path().join("ledger.sqlite")).unwrap();
+        let Reserve::Reserved(owner) = ledger.reserve(&a, &id, cost_bytes(4), 1_000_000).unwrap()
+        else {
+            panic!("esperava reserva nova");
+        };
+        ledger.confirm(owner).unwrap();
+        let fake = FakeStore::with_passes(vec![vec![Ok(key.clone())], vec![Ok(key.clone())]]);
+        let shared = ledger
+            .try_lock_shared(&a)
+            .unwrap()
+            .expect("lock compartilhado livre");
+        let ledger_thread = ledger.clone();
+        let fake_thread = fake.clone();
+        let label = a.clone();
+        let handle = thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(purge_account_guarded(
+                &fake_thread,
+                &label,
+                |scanned| scanned == 1,
+                || {
+                    ledger_thread
+                        .begin_purge(&label)
+                        .map_err(|_| PurgeError::Lock)
+                },
+                || {
+                    ledger_thread
+                        .purge_account(&label)
+                        .map_err(|_| PurgeError::Ledger)
+                },
+            ))
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if ledger.tombstone_state(&a).unwrap() == Some(Tombstone::Purging) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "purge não gravou purging antes de esperar o lock"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !handle.is_finished(),
+            "purge não deve concluir com PUT em voo"
+        );
+        assert!(fake.deleted().is_empty());
+        drop(shared);
+        let report = handle.join().unwrap().unwrap();
+        assert_eq!(
+            report,
+            PurgeReport {
+                scanned: 1,
+                deleted: 1,
+                ledger_rows: 1,
+            }
+        );
+        assert_eq!(ledger.tombstone_state(&a).unwrap(), Some(Tombstone::Purged));
+        assert_eq!(ledger.usage_for_test(&a).unwrap(), (0, 0));
+        assert_eq!(fake.deleted(), vec![key]);
+    }
+
+    #[test]
+    fn purge_failure_after_tombstone_keeps_purging_and_retry_ends_purged() {
+        let a = label_a();
+        let (key, id) = key_for(&a, ObjectKind::Blob, b"retry");
+        let dir = TempDir::new();
+        let ledger = Ledger::open(dir.path().join("ledger.sqlite")).unwrap();
+        let Reserve::Reserved(owner) = ledger.reserve(&a, &id, cost_bytes(5), 1_000_000).unwrap()
+        else {
+            panic!("esperava reserva nova");
+        };
+        ledger.confirm(owner).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let failing =
+            FakeStore::with_fail_key(vec![vec![Ok(key.clone())], vec![Ok(key.clone())]], &key);
+        let first = runtime.block_on(purge_account_guarded(
+            &failing,
+            &a,
+            |_| true,
+            || ledger.begin_purge(&a).map_err(|_| PurgeError::Lock),
+            || ledger.purge_account(&a).map_err(|_| PurgeError::Ledger),
+        ));
+        assert_eq!(first, Err(PurgeError::Storage));
+        assert_eq!(
+            ledger.tombstone_state(&a).unwrap(),
+            Some(Tombstone::Purging)
+        );
+        assert_eq!(ledger.usage_for_test(&a).unwrap(), (4096, 1));
+
+        let working = FakeStore::with_passes(vec![vec![Ok(key.clone())], vec![Ok(key)]]);
+        let second = runtime
+            .block_on(purge_account_guarded(
+                &working,
+                &a,
+                |_| true,
+                || ledger.begin_purge(&a).map_err(|_| PurgeError::Lock),
+                || ledger.purge_account(&a).map_err(|_| PurgeError::Ledger),
+            ))
+            .unwrap();
+        assert_eq!(
+            second,
+            PurgeReport {
+                scanned: 1,
+                deleted: 1,
+                ledger_rows: 1,
+            }
+        );
+        assert_eq!(ledger.tombstone_state(&a).unwrap(), Some(Tombstone::Purged));
+
+        let empty = FakeStore::with_passes(Vec::new());
+        let third = runtime
+            .block_on(purge_account_guarded(
+                &empty,
+                &a,
+                |_| true,
+                || ledger.begin_purge(&a).map_err(|_| PurgeError::Lock),
+                || ledger.purge_account(&a).map_err(|_| PurgeError::Ledger),
+            ))
+            .unwrap();
+        assert_eq!(third, PurgeReport::default());
+        assert_eq!(ledger.tombstone_state(&a).unwrap(), Some(Tombstone::Purged));
     }
 
     #[test]
