@@ -757,7 +757,8 @@ mod tests {
     fn account_gone_maps_to_410_with_fixed_body() {
         let reply = from_store(StoreError::AccountGone);
         assert_eq!(reply.status, 410);
-        assert_eq!(reply.body, ACCOUNT_GONE_BODY.as_bytes());
+        assert_eq!(ACCOUNT_GONE_BODY, "account gone");
+        assert_eq!(reply.body.as_slice(), b"account gone");
     }
 
     #[tokio::test]

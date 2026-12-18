@@ -173,6 +173,7 @@ pub fn status_line(status: u16) -> &'static str {
         404 => "404 Not Found",
         405 => "405 Method Not Allowed",
         408 => "408 Request Timeout",
+        410 => "410 Gone",
         411 => "411 Length Required",
         413 => "413 Payload Too Large",
         414 => "414 URI Too Long",
