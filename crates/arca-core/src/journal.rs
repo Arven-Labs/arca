@@ -771,7 +771,8 @@ fn relative_for_kept(root: &Path, dir: &Path, name: &str) -> Result<String, Engi
         }
     }
     parts.push(name);
-    Ok(parts.join("/"))
+    parts.clear();
+    Ok(name.to_string())
 }
 
 #[cfg(test)]
