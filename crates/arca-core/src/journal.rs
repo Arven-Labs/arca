@@ -748,6 +748,28 @@ mod tests {
         }
     }
 
+    /// Um diário `committed` de um `Create` só, com o arquivo já no lugar (como depois do
+    /// `commit` e antes de o processo gravar o marcador ou morrer antes do `close_apply`).
+    fn committed_create(root: &Path, rel: &str, data: &[u8]) -> Journal {
+        let (planned, _) = plan(vec![Item {
+            kind: Kind::Create,
+            root: root.to_path_buf(),
+            dest: root.join(rel),
+            from: None,
+            to: Some(entry(rel, data)),
+        }])
+        .unwrap();
+        let mut journal = Journal::open(root, &planned);
+        journal.save(root).unwrap();
+        let mut log = Vec::new();
+        stage(&mut log, &planned[0], data).unwrap();
+        commit(&mut log, &planned).unwrap();
+        drop(log);
+        journal.phase = Phase::Committed;
+        journal.save(root).unwrap();
+        journal
+    }
+
     fn original() -> BTreeMap<String, Vec<u8>> {
         files(&before())
     }
@@ -974,6 +996,52 @@ mod tests {
             files(&[("a.md", b"A1"), ("sub/b.md", b"B1"), ("d.md", b"D1")])
         );
         assert!(!Journal::exists(&c.root));
+    }
+
+    /// P-44 (2): `Create` não tem original de lado a limpar (como em `finish`). Uma pasta
+    /// virada link depois do commit não pode prender o diário para sempre.
+    #[cfg(unix)]
+    #[test]
+    fn a_committed_create_whose_folder_became_a_link_does_not_block_recovery() {
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        committed_create(&root, "sub/d.md", b"D1");
+        let elsewhere = dir.path().join("fora");
+        fs::rename(root.join("sub"), &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("sub")).unwrap();
+
+        let r = recover_root(&root).unwrap().unwrap();
+        assert_eq!((r.rolled_back, r.completed), (0, 1));
+        assert_eq!(r.kept, Vec::<PathBuf>::new());
+        assert_eq!(fs::read(elsewhere.join("d.md")).unwrap(), b"D1");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 1);
+        assert!(!Journal::exists(&root));
+    }
+
+    /// P-44 (2): o mesmo para uma pasta que não abre (sem permissão): nada de gravar o diário
+    /// pelo que um `Create` não tem a limpar.
+    #[cfg(unix)]
+    #[test]
+    fn a_committed_create_whose_folder_cannot_be_opened_does_not_block_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        committed_create(&root, "sub/d.md", b"D1");
+        fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(root.join("sub")).is_ok() {
+            // rodando como root: a permissão não barra a abertura, o teste não prova nada
+            fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let result = recover_root(&root);
+        fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let r = result.unwrap().unwrap();
+        assert_eq!((r.rolled_back, r.completed), (0, 1));
+        assert_eq!(fs::read(root.join("sub/d.md")).unwrap(), b"D1");
+        assert!(!Journal::exists(&root));
     }
 
     // ---------- a pessoa mexeu depois da queda: nada é sobrescrito ----------
