@@ -780,7 +780,7 @@ fn store_error_answer(error: StoreError, retry_after_secs: u64) -> Answer {
             Answer::text(503, "storage unavailable").with_retry_after(retry_after_secs)
         }
         StoreError::Corrupt | StoreError::IdMismatch => Answer::text(500, "storage inconsistent"),
-        StoreError::AccountGone => Answer::text(410, server::ACCOUNT_GONE_BODY),
+        StoreError::AccountGone => Answer::text(503, "storage unavailable"),
     }
 }
 
