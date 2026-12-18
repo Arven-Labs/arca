@@ -90,9 +90,9 @@ impl<S: BlobStore + Sync> BlobStore for QuotaStore<S> {
                     .is_tombstoned(&self.label)
                     .map_err(ledger_to_store)?;
                 return if gone {
-                    Err(StoreError::AccountGone)
-                } else {
                     Err(StoreError::Unavailable(io::ErrorKind::Other))
+                } else {
+                    Err(StoreError::AccountGone)
                 };
             }
         };
