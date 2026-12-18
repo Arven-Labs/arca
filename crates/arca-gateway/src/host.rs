@@ -1712,7 +1712,7 @@ mod tests {
         let resp = send_ok(addr, &request("PUT", &url(&id), Some(&rw_a), &bytes)).await;
         assert_eq!(resp.status, 410);
         assert_eq!(resp.body.as_slice(), b"account gone");
-        assert!(resp.headers.get("retry-after").is_none());
+        assert!(!resp.headers.contains_key("retry-after"));
         assert_eq!(
             resp.headers.get("connection").map(String::as_str),
             Some("close")
@@ -1736,7 +1736,7 @@ mod tests {
         );
         let resp = send_ok(addr, head.as_bytes()).await;
         assert_eq!(resp.status, 410);
-        assert!(resp.headers.get("retry-after").is_none());
+        assert!(!resp.headers.contains_key("retry-after"));
 
         let get = send_ok(addr, &request("GET", &url(&id), Some(&rw_a), &[])).await;
         assert_eq!(get.status, 404);

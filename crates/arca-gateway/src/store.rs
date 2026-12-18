@@ -663,7 +663,7 @@ mod tests {
         let exclusive = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create_new(true)
             .open(&lock_path)
             .unwrap();
         assert!(exclusive.try_lock().is_ok());
