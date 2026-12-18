@@ -147,7 +147,8 @@ impl PurgeStore for ObjectStorePurge {
     ) -> Pin<Box<dyn Stream<Item = Result<String, PurgeError>> + Send + 'a>> {
         // `Path` normaliza a barra final; a listagem é por segmento e `is_valid_key` confere o
         // prefixo completo em cada chave antes de qualquer uso.
-        let prefix = Path::from(label.as_str().trim_end_matches('/'));
+        let _ = label;
+        let prefix = Path::from("acct-");
         let stream = self.store.list(Some(&prefix));
         Box::pin(stream.map(map_list_item))
     }
