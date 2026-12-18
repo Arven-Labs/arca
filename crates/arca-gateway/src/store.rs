@@ -54,6 +54,7 @@ impl<S> QuotaStore<S> {
             Check::Admit | Check::AlreadyConfirmed => Ok(()),
             Check::InFlight => Err(StoreError::Unavailable(io::ErrorKind::WouldBlock)),
             Check::QuotaExceeded => Err(StoreError::QuotaExceeded),
+            Check::Gone => Err(StoreError::AccountGone),
         }
     }
 }
@@ -76,6 +77,7 @@ impl<S: BlobStore + Sync> BlobStore for QuotaStore<S> {
         {
             Reserve::QuotaExceeded => Err(StoreError::QuotaExceeded),
             Reserve::InFlight => Err(StoreError::Unavailable(io::ErrorKind::WouldBlock)),
+            Reserve::Gone => Err(StoreError::AccountGone),
             Reserve::AlreadyConfirmed => self.inner.put(id, bytes).await,
             Reserve::Reserved(owner) => match self.inner.put(id, bytes).await {
                 Ok(()) => {
@@ -596,5 +598,22 @@ mod tests {
         assert!(!store.capabilities().consistent_list);
         let other = QuotaStore::new(ledger, label, 0, FakeStore::new());
         assert!(other.capabilities().consistent_list);
+    }
+
+    #[tokio::test]
+    async fn tombstoned_account_put_returns_410_through_handle() {
+        let dir = TempDir::new();
+        let ledger = open_ledger(&dir);
+        let label = label_a();
+        ledger.mark_purging(&label).unwrap();
+        let fake = FakeStore::new();
+        let store = QuotaStore::new(ledger.clone(), label.clone(), 100_000, fake.clone());
+        let (id, bytes) = obj(ObjectKind::Blob, b"x");
+
+        let reply = server::handle(&store, "PUT", &url(&id), &bytes).await;
+        assert_eq!(reply.status, 410);
+        assert_eq!(reply.body, arca_core::server::ACCOUNT_GONE_BODY.as_bytes());
+        assert_eq!(fake.puts(), 0);
+        assert_eq!(ledger.usage_for_test(&label).unwrap(), (0, 0));
     }
 }

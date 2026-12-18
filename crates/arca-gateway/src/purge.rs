@@ -94,6 +94,8 @@ pub enum PurgeError {
     Ledger,
     #[error("purge was not confirmed; nothing was deleted")]
     NotConfirmed,
+    #[error("account lock failed")]
+    Lock,
 }
 
 /// Contagem da exclusão.
@@ -236,10 +238,28 @@ where
     F: FnOnce(u64) -> bool,
     C: FnOnce() -> Result<u64, PurgeError>,
 {
+    purge_account_guarded(store, label, confirm, || Ok(()), cleanup).await
+}
+
+/// Como [`purge_account`], mas chama `begin` depois da confirmação e mantém o guarda devolvido
+/// até o fim (o purge do binário grava `purging` e toma o `flock` exclusivo ali; ADR 0019 item 9).
+pub async fn purge_account_guarded<S: PurgeStore + ?Sized, F, B, G, C>(
+    store: &S,
+    label: &AccountLabel,
+    confirm: F,
+    begin: B,
+    cleanup: C,
+) -> Result<PurgeReport, PurgeError>
+where
+    F: FnOnce(u64) -> bool,
+    B: FnOnce() -> Result<G, PurgeError>,
+    C: FnOnce() -> Result<u64, PurgeError>,
+{
     let scanned = scan_account(store, label).await?;
     if !confirm(scanned) {
         return Err(PurgeError::NotConfirmed);
     }
+    let _ = begin;
     let mut deleted = 0u64;
     {
         let mut stream = store.list_keys(label);
@@ -923,6 +943,40 @@ mod tests {
         assert_eq!(
             ledger.usage_for_test(&b).unwrap(),
             (cost_bytes(2) as i64, 1)
+        );
+    }
+
+    #[test]
+    fn purge_guarded_calls_begin_after_confirm_and_before_cleanup() {
+        let a = label_a();
+        let key = valid_key(&a, "blob", VALID_HEX);
+        let fake = FakeStore::with_passes(vec![vec![Ok(key.clone())], vec![Ok(key)]]);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let begin_order = Arc::clone(&order);
+        let cleanup_order = Arc::clone(&order);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let report = runtime
+            .block_on(purge_account_guarded(
+                &fake,
+                &a,
+                |scanned| scanned == 1,
+                move || {
+                    begin_order.lock().unwrap().push("begin");
+                    Ok(())
+                },
+                move || {
+                    cleanup_order.lock().unwrap().push("cleanup");
+                    Ok(1)
+                },
+            ))
+            .unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["begin", "cleanup"],
+            "relatório {report:?}"
         );
     }
 

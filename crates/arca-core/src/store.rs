@@ -21,6 +21,9 @@ pub enum StoreError {
     /// O backend recusou a reserva por cota (`507` do gateway, ADR 0019 item 6 e I-A).
     #[error("storage quota exceeded")]
     QuotaExceeded,
+    /// A conta foi excluída e o gateway recusa gravações nela (`410`, ADR 0019 item 9).
+    #[error("account is gone")]
+    AccountGone,
 }
 
 /// O que um backend garante. A v1 não depende de nada aqui (SPEC-TECNICA §4).

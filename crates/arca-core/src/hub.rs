@@ -1065,6 +1065,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_410_is_permission_denied_and_not_retried() {
+        let (hub, store) = setup().await;
+        hub.state.lock().unwrap().force_status = Some(410);
+        let blob = obj(ObjectKind::Blob, b"x");
+        assert_eq!(
+            store.put(&blob.0, &blob.1).await,
+            Err(StoreError::Unavailable(io::ErrorKind::PermissionDenied))
+        );
+        assert_eq!(
+            store.get(&blob.0).await,
+            Err(StoreError::Unavailable(io::ErrorKind::PermissionDenied))
+        );
+        assert_eq!(
+            store.has(&blob.0).await,
+            Err(StoreError::Unavailable(io::ErrorKind::PermissionDenied))
+        );
+        assert_eq!(
+            store.list(ObjectKind::Blob).await,
+            Err(StoreError::Unavailable(io::ErrorKind::PermissionDenied))
+        );
+        assert_eq!(hub.seen().len(), 4);
+    }
+
+    #[tokio::test]
     async fn a_507_with_retry_after_zero_repeats_once() {
         let (hub, store) = setup().await;
         {

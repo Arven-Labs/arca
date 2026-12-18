@@ -17,6 +17,8 @@ pub const MAX_BLOB_OBJECT_BYTES: u64 = crate::scan::MAX_FILE_BYTES + 1024;
 pub const MAX_MANIFEST_OBJECT_BYTES: u64 = crate::manifest::MAX_MANIFEST_JSON_BYTES as u64 + 1024;
 /// Ids por página de listagem, no máximo.
 pub const MAX_PAGE_IDS: usize = 1000;
+/// Corpo fixo da resposta `410` de conta excluída (ADR 0019 item 9); sem dado da conta.
+pub const ACCOUNT_GONE_BODY: &str = "account gone";
 
 /// A resposta de um pedido, já em termos de HTTP mas sem transporte.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +94,7 @@ fn from_store(error: StoreError) -> Reply {
         // que não bate com o id. Nos dois casos o hub não serve nem confia.
         StoreError::Corrupt | StoreError::IdMismatch => fail(500, "storage inconsistent"),
         StoreError::QuotaExceeded => fail(507, "quota exceeded"),
+        StoreError::AccountGone => fail(503, "storage unavailable"),
     }
 }
 
@@ -748,6 +751,13 @@ mod tests {
     fn quota_exceeded_maps_to_507() {
         let reply = from_store(StoreError::QuotaExceeded);
         assert_eq!(reply.status, 507);
+    }
+
+    #[test]
+    fn account_gone_maps_to_410_with_fixed_body() {
+        let reply = from_store(StoreError::AccountGone);
+        assert_eq!(reply.status, 410);
+        assert_eq!(reply.body, ACCOUNT_GONE_BODY.as_bytes());
     }
 
     #[tokio::test]

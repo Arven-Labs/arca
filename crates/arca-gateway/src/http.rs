@@ -611,6 +611,7 @@ mod tests {
         assert_eq!(status_line(204), "204 No Content");
         assert_eq!(status_line(401), "401 Unauthorized");
         assert_eq!(status_line(403), "403 Forbidden");
+        assert_eq!(status_line(410), "410 Gone");
         assert_eq!(status_line(413), "413 Payload Too Large");
         assert_eq!(status_line(429), "429 Too Many Requests");
         assert_eq!(status_line(507), "507 Insufficient Storage");

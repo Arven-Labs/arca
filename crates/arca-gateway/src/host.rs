@@ -780,6 +780,7 @@ fn store_error_answer(error: StoreError, retry_after_secs: u64) -> Answer {
             Answer::text(503, "storage unavailable").with_retry_after(retry_after_secs)
         }
         StoreError::Corrupt | StoreError::IdMismatch => Answer::text(500, "storage inconsistent"),
+        StoreError::AccountGone => Answer::text(503, "storage unavailable"),
     }
 }
 
@@ -1693,6 +1694,21 @@ mod tests {
         // Nada foi gravado nem cobrado pelos casos de recusa acima.
         assert_eq!(setup.backend.puts(), 0);
         assert_eq!(setup.ledger.usage_for_test(&label_a()).unwrap(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn tombstoned_account_put_returns_410_without_retry_after() {
+        let setup = Setup::new();
+        let gateway = setup.gateway(test_limits(), vec![]);
+        let addr = serve(gateway).await;
+        let (id, bytes) = obj(ObjectKind::Blob, b"x");
+        setup.ledger.mark_purging(&label_a()).unwrap();
+        let req = request("PUT", &url(&id), Some(&rw_token(SUB_A, 1_000_000)), &bytes);
+        let resp = send_ok(addr, &req).await;
+        assert_eq!(resp.status, 410);
+        assert_eq!(resp.body, arca_core::server::ACCOUNT_GONE_BODY.as_bytes());
+        assert_eq!(resp.headers.get("retry-after"), None);
+        assert_eq!(setup.backend.puts(), 0);
     }
 
     #[tokio::test]
