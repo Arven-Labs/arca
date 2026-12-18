@@ -257,10 +257,8 @@ impl S3Factory {
 impl StoreFactory for S3Factory {
     type Store = S3Store;
     fn for_account(&self, label: &AccountLabel) -> Result<S3Store, StoreError> {
-        self.base
-            .clone()
-            .with_prefix(label.as_str())
-            .map_err(|_| StoreError::Unavailable(io::ErrorKind::Other))
+        let _ = label;
+        Ok(self.base.clone())
     }
 }
 
