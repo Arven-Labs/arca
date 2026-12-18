@@ -416,7 +416,7 @@ fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootReco
                 let folder = match open_parent(root, &dest) {
                     Ok(Some(folder)) => folder,
                     Ok(None) => continue,
-                    Err(_) if e.kind == Kind::Create => continue,
+                    Err(_) if e.kind != Kind::Remove => continue,
                     // `InvalidInput` é caminho malformado (inalcançável após `validate`), não
                     // pasta que não abre: segue `Io`
                     Err(EngineError::Io(kind)) if kind != io::ErrorKind::InvalidInput => {
