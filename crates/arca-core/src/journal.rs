@@ -263,7 +263,7 @@ impl Journal {
                 None => parent.is_empty(),
                 Some(_) => !parent.is_empty() && validate_path_shape(parent).is_ok(),
             };
-            let kept_name = name.starts_with(".arca-kept-") && is_reserved_name(name);
+            let kept_name = name.starts_with(".arca-kept-");
             if !parent_ok || !kept_name || !kept_seen.insert(k.as_str()) {
                 return Err(EngineError::CorruptJournal);
             }
