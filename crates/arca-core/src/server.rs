@@ -94,7 +94,7 @@ fn from_store(error: StoreError) -> Reply {
         // que não bate com o id. Nos dois casos o hub não serve nem confia.
         StoreError::Corrupt | StoreError::IdMismatch => fail(500, "storage inconsistent"),
         StoreError::QuotaExceeded => fail(507, "quota exceeded"),
-        StoreError::AccountGone => fail(410, ACCOUNT_GONE_BODY),
+        StoreError::AccountGone => fail(503, "storage unavailable"),
     }
 }
 
