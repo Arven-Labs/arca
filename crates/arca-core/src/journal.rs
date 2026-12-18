@@ -405,7 +405,7 @@ fn open_recovery_folder(root: &Path, dest: &Path) -> Result<Option<Folder>, Engi
     match open_parent(root, dest) {
         Ok(folder) => Ok(folder),
         Err(EngineError::Io(kind)) if kind != io::ErrorKind::InvalidInput => {
-            Err(EngineError::FolderBlocked(kind))
+            Err(EngineError::Io(kind))
         }
         Err(other) => Err(other),
     }
