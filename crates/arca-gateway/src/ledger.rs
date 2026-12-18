@@ -736,9 +736,9 @@ impl Ledger {
     pub fn begin_purge(&self, label: &AccountLabel) -> Result<AccountLock, LedgerError> {
         // Abre/cria o lock antes de commitar o tombstone: falha de permissão aborta sem tumba a
         // conta (nada foi apagado ainda e o operador corrige e repete).
+        self.mark_purging(label)?;
         let file =
             open_lock_file_at(&self.lock_path(label)).map_err(|_| LedgerError::LockFailed)?;
-        self.mark_purging(label)?;
         #[cfg(unix)]
         {
             file.lock().map_err(|_| LedgerError::LockFailed)?;
