@@ -663,7 +663,10 @@ impl Ledger {
                         report.confirmed += 1;
                     } else if self.is_tombstoned(label).map_err(ledger_to_store)? {
                         // O purge drenou/limpou as linhas entre a leitura e o confirm.
-                        return Ok(ReconcileReport::default());
+                        return Ok(ReconcileReport {
+                            confirmed: 1,
+                            released: 0,
+                        });
                     } else {
                         return Err(StoreError::Unavailable(io::ErrorKind::Other));
                     }
