@@ -356,16 +356,7 @@ impl Ledger {
                     .map_err(|_| LedgerError::Failed)?;
                 tx.commit().map_err(|_| LedgerError::Failed)?;
             }
-            1 => {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(|_| LedgerError::Failed)?;
-                tx.execute_batch(CREATE_TOMBSTONES)
-                    .map_err(|_| LedgerError::Failed)?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-                    .map_err(|_| LedgerError::Failed)?;
-                tx.commit().map_err(|_| LedgerError::Failed)?;
-            }
+            1 => {}
             SCHEMA_VERSION => {}
             _ => return Err(LedgerError::UnsupportedSchema),
         }
