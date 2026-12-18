@@ -222,7 +222,10 @@ impl Journal {
         let journal: Journal =
             serde_json::from_slice(&read.bytes).map_err(|_| EngineError::CorruptJournal)?;
         journal.validate()?;
-        Ok(Some(journal))
+        Ok(Some(Journal {
+            kept: Vec::new(),
+            ..journal
+        }))
     }
 
     /// Versão conhecida, caminhos que ficam dentro da raiz e não são nomes de trabalho da
