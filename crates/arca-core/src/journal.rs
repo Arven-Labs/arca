@@ -72,7 +72,9 @@ pub(crate) struct Journal {
     /// moveu para `.arca-kept-<16 hex>` antes de falhar (P-44 1). O diário ficou, e a entrada
     /// correspondente já não tem mais o `.arca-old-<n>` para conferir; sem isto, a tentativa
     /// seguinte terminaria sem reportá-los. São nomes reservados e relativos à raiz, validados
-    /// no `load` como os das entradas.
+    /// no `load` como os das entradas. Limites: um binário antigo recusa um diário com este
+    /// campo preenchido (`CorruptJournal`, como `dirs`); um caminho anotado depois apagado pela
+    /// pessoa continua no relato (é o que a tentativa anterior guardou, sem conferir o disco).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<String>,
 }
@@ -160,8 +162,9 @@ impl Journal {
         Ok(json)
     }
 
-    /// Grava de forma atômica (`0600`), trocando o diário que existir. Só para o `apply` que já
-    /// é dono dele (marcar `committed`); para criar, `create`.
+    /// Grava de forma atômica (`0600`), trocando o diário que existir. Só para quem já é dono
+    /// dele: o `apply` (marcar `committed`) e o `recover` (anotar `kept`, P-44 1); para criar,
+    /// `create`.
     pub(crate) fn save(&self, root: &Path) -> Result<(), EngineError> {
         write_atomic(&Journal::path(root), &self.encode()?).map_err(io_error)
     }
@@ -261,7 +264,11 @@ impl Journal {
                 Some(_) => !parent.is_empty() && validate_path_shape(parent).is_ok(),
             };
             let kept_name = name.starts_with(".arca-kept-") && is_reserved_name(name);
-            if !parent_ok || !kept_name || !kept_seen.insert(k.as_str()) {
+            if !parent_ok
+                || k.len() > crate::manifest::MAX_PATH_BYTES
+                || !kept_name
+                || !kept_seen.insert(k.as_str())
+            {
                 return Err(EngineError::CorruptJournal);
             }
         }
@@ -675,9 +682,11 @@ fn remove_if_ours(
 /// com o arquivo ainda preso aos dois nomes (`link` + `unlink`): se a tentativa morrer depois,
 /// ou o `recover` falhar numa entrada seguinte, a próxima recuperação lê `Journal::kept` e o
 /// reporta de novo, em vez de só achar `NotFound` no `.arca-old-<n>`. Se gravar o diário falhar,
-/// o nome antigo fica onde está e a recuperação para (nada se perde). O caminho no diário é
-/// relativo à raiz e vai como está em `journal.kept`; `kept` devolvido pode repetir o caminho
-/// do destino (dois originais de mesmo conteúdo).
+/// o nome antigo fica onde está (o `unlink` não roda) e a recuperação para; a gravação pode ter
+/// trocado o diário antes de falhar no `fsync` da pasta, e aí a próxima tentativa relê a entrada
+/// (nada se perde). O caminho no diário é relativo à raiz e vai como está em `journal.kept`;
+/// `kept` devolvido pode repetir o caminho do destino (dois originais de mesmo conteúdo, ou o
+/// retry de um `keep` que já tinha anotado o caminho no diário).
 ///
 /// **Destino já existente (P-44 5):** se `.arca-kept-<16 hex>` já existe com o **mesmo** `sha256`
 /// inteiro (os 16 hex do nome são só 64 dos 256 bits), o original de lado é uma cópia idêntica e
@@ -731,9 +740,9 @@ fn keep(
         if !journal.kept.iter().any(|k| k == &relative) {
             journal.kept.push(relative);
             if let Err(e) = journal.save(root) {
-                // a gravação atômica falhou antes de trocar o diário: o nome antigo fica
-                // (ainda não foi desligado) e ele será retentado na próxima recuperação
-                journal.kept.pop();
+                // o `unlink` ainda não rodou: o nome antigo fica e será retentado; o `save` pode
+                // ter trocado o diário antes de falhar no `fsync` da pasta, então não desfazemos
+                // a entrada em memória (a próxima recuperação relê o que estiver no disco)
                 return Err(e);
             }
         }
@@ -1404,10 +1413,11 @@ mod tests {
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 2);
     }
 
-    /// P-44 (1): um `recover` que guardou um original em `.arca-kept-*` e depois falhou numa
-    /// entrada seguinte (aqui `sub` virou link) deixa o diário com o caminho anotado; quando a
-    /// causa some, o `recover` seguinte o reporta de novo, mesmo com o `.arca-old-<n>` já fora
-    /// do lugar (`stat` daria `NotFound`).
+    /// P-44 (1): um `recover` que guardou um original em subpasta (`sub/.arca-kept-*`) e depois
+    /// falhou numa entrada seguinte (aqui um diretório no lugar de `.arca-new-0` faz
+    /// `remove_if_ours` dar `AlreadyExists`) deixa no diário o caminho **relativo com o pai**;
+    /// quando a causa some, o `recover` seguinte o reporta de novo, mesmo com o `.arca-old-<n>`
+    /// já fora do lugar (`stat` daria `NotFound`).
     #[cfg(unix)]
     #[test]
     fn kept_from_a_failed_recovery_is_reported_by_the_next_one() {
@@ -1415,32 +1425,32 @@ mod tests {
         let mut log = Vec::new();
         commit(&mut log, &c.planned).unwrap();
         drop(log);
-        // a pessoa recriou c.md depois da queda: C0 vai para `.arca-kept-*` (entrada do meio,
-        // processada antes de `sub/b.md` porque a fase `open` desfaz de trás para a frente)
-        fs::write(c.root.join("c.md"), b"recriado").unwrap();
-        let target = kept_at(&c.root, b"C0");
-        let elsewhere = c.root.parent().unwrap().join("fora");
-        fs::create_dir_all(&elsewhere).unwrap();
-        fs::rename(c.root.join("sub"), elsewhere.join("sub-velha")).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, c.root.join("sub")).unwrap();
+        // a pessoa editou sub/b.md: B0 vai para sub/.arca-kept-* (processado antes de a.md,
+        // porque a fase `open` desfaz de trás para a frente); e um diretório no scratch de
+        // a.md faz a entrada seguinte falhar
+        fs::write(c.root.join("sub/b.md"), b"editado").unwrap();
+        fs::create_dir(c.root.join(".arca-new-0")).unwrap();
+        let target = kept_at(&c.root.join("sub"), b"B0");
 
-        assert_eq!(recover_root(&c.root), Err(EngineError::LocalChanges));
+        assert_eq!(
+            recover_root(&c.root),
+            Err(EngineError::Io(io::ErrorKind::AlreadyExists))
+        );
         assert!(Journal::exists(&c.root));
-        assert_eq!(fs::read(&target).unwrap(), b"C0");
+        assert_eq!(fs::read(&target).unwrap(), b"B0");
         let saved = Journal::load(&c.root).unwrap().unwrap();
         assert_eq!(
             saved.kept,
-            vec![format!(".arca-kept-{}", &sha(b"C0").to_string()[..16])]
+            vec![format!("sub/.arca-kept-{}", &sha(b"B0").to_string()[..16])]
         );
 
-        // devolve a pasta `sub` e repete: o caminho guardado volta em `kept`
-        fs::remove_file(c.root.join("sub")).unwrap();
-        fs::rename(elsewhere.join("sub-velha"), c.root.join("sub")).unwrap();
+        // tira o diretório do scratch e repete: o caminho guardado (com `sub/`) volta em `kept`
+        fs::remove_dir(c.root.join(".arca-new-0")).unwrap();
         let r = recover_root(&c.root).unwrap().unwrap();
         assert_eq!(r.kept, vec![target.clone()]);
-        assert_eq!(fs::read(c.root.join("c.md")).unwrap(), b"recriado");
-        assert_eq!(fs::read(c.root.join("sub/b.md")).unwrap(), b"B0");
         assert_eq!(fs::read(c.root.join("a.md")).unwrap(), b"A0");
+        assert_eq!(fs::read(c.root.join("sub/b.md")).unwrap(), b"editado");
+        assert_eq!(fs::read(c.root.join("c.md")).unwrap(), b"C0");
         assert!(!c.root.join("d.md").exists());
         assert!(!Journal::exists(&c.root));
         assert!(target.exists());
@@ -1462,6 +1472,7 @@ mod tests {
             "/sub/../.arca-kept-0123456789abcdef".to_string(),
             format!("sub//{good}"),
             "sub/.arca-old-0".to_string(),
+            "sub/.arca-new-0".to_string(),
             "sub/.arca-kept-0123456789ABCDEF".to_string(),
             "sub/x.md".to_string(),
         ] {
@@ -1475,6 +1486,14 @@ mod tests {
                 "{bad}"
             );
         }
+        // caminho total acima de MAX_PATH_BYTES: o pai cabe, o nome junto não
+        let parent = format!("{}/{}", vec!["a".repeat(250); 16].join("/"), "a".repeat(74));
+        assert_eq!(parent.len(), 4090);
+        let c = prepared();
+        let mut journal = c.journal.clone();
+        journal.kept = vec![format!("{parent}/{good}")];
+        journal.save(&c.root).unwrap();
+        assert_eq!(Journal::load(&c.root), Err(EngineError::CorruptJournal));
         // repetido também é corrompido
         let c = prepared();
         let mut journal = c.journal.clone();

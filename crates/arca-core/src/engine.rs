@@ -409,7 +409,9 @@ pub struct Recovered {
     /// Entradas de um `apply` que já tinha trocado todos os arquivos, apenas terminadas.
     pub completed: usize,
     /// Arquivos que a recuperação **não tocou** porque o disco não bate com o diário (a pessoa
-    /// mexeu depois da queda): ficam onde estão, para ela decidir.
+    /// mexeu depois da queda): ficam onde estão, para ela decidir. Inclui os que uma tentativa
+    /// anterior já tinha guardado em `.arca-kept-*` e ficaram anotados no diário (P-44 1); o
+    /// caminho é o que foi guardado, sem conferir se ainda existe no disco.
     pub kept: Vec<PathBuf>,
 }
 
@@ -7415,7 +7417,7 @@ mod tests {
         assert_eq!(fs::read(sub.join("c.md")).unwrap(), b"2");
         assert!(!Journal::exists(&target));
         // não sobrou original de lado e o próximo apply volta a poder rodar
-        assert!(!target.join("sub/.arca-old-0").exists());
+        assert!(!target.join("sub/.arca-old-1").exists());
     }
 
     /// P-44: se nem dá para conferir se o original de lado existe (`stat` falha com erro que não
