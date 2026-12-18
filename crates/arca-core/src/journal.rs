@@ -1260,10 +1260,10 @@ mod tests {
         assert_eq!(fs::read(elsewhere.join(".arca-old-0")).unwrap(), b"C0");
     }
 
-    /// P-44 (4): `Remove` com pasta-pai virada link numa raiz não pode prender o diário das
-    /// outras raízes. Com duas raízes, a B recuperada primeiro e a A bloqueada depois, o erro
-    /// mantém os dois diários; ao desfazer o link a recuperação seguinte termina as duas (o
-    /// diário de B, já limpo, é idempotente).
+    /// P-44 (4), caracterização (verde de primeira): o bloqueio de `Remove` com pasta-pai
+    /// virada link numa raiz mantém os dois diários (a decisão é do `apply`), mas a raiz B já
+    /// recuperada antes do erro em A não volta atrás; ao desfazer o link a recuperação seguinte
+    /// termina as duas (o diário de B, já limpo, é idempotente) e remove a pasta esvaziada.
     #[cfg(unix)]
     #[test]
     fn a_linked_remove_folder_in_one_of_two_roots_keeps_both_journals() {
@@ -1288,6 +1288,7 @@ mod tests {
             to: Some(entry("y.md", b"Y1")),
         };
         let (planned, _) = plan(vec![remove, update]).unwrap();
+        assert_eq!(planned.len(), 2);
         let group = ApplyGroup::new(2).unwrap();
         for root in [&a, &b] {
             Journal::open(root, &planned)
@@ -1300,6 +1301,9 @@ mod tests {
         commit(&mut log, &planned).unwrap();
         drop(log);
         mark_committed_in(&b);
+        assert!(Journal::exists(&a) && Journal::exists(&b));
+        assert_eq!(fs::read(a.join("sub/.arca-old-0")).unwrap(), b"C0");
+        assert_eq!(fs::read(b.join(".arca-old-1")).unwrap(), b"Y0");
         let elsewhere = dir.path().join("fora");
         fs::rename(a.join("sub"), &elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, a.join("sub")).unwrap();
@@ -1321,9 +1325,12 @@ mod tests {
         fs::rename(&elsewhere, a.join("sub")).unwrap();
         let done = recover_all(&[b.clone(), a.clone()]).unwrap();
         assert_eq!((done.completed, done.rolled_back), (2, 0));
+        assert!(done.kept.is_empty());
         assert_eq!(fs::read(b.join("y.md")).unwrap(), b"Y1");
-        assert!(!a.join("sub/c.md").exists());
-        assert!(!a.join("sub/.arca-old-0").exists());
+        assert!(
+            !a.join("sub").exists(),
+            "a pasta esvaziada pelo Remove devia sair"
+        );
         assert!(!Journal::exists(&a) && !Journal::exists(&b));
     }
 
