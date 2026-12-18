@@ -1334,6 +1334,78 @@ mod tests {
         assert!(!Journal::exists(&a) && !Journal::exists(&b));
     }
 
+    /// P-44 (4), fase `open`, caracterização (verde de primeira): o `Remove` com pasta-pai
+    /// virada link numa raiz bloqueia a volta da mesma forma; a raiz B já desfeita antes do erro
+    /// em A não volta atrás e os dois diários ficam para a tentativa seguinte, que desfaz as
+    /// duas depois de o link ser desfeito.
+    #[cfg(unix)]
+    #[test]
+    fn an_open_remove_with_a_linked_folder_in_one_of_two_roots_keeps_both_journals() {
+        let dir = TempDir::new();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::create_dir_all(a.join("sub")).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("sub/c.md"), b"C0").unwrap();
+        fs::write(b.join("y.md"), b"Y0").unwrap();
+        let remove = Item {
+            kind: Kind::Remove,
+            root: a.clone(),
+            dest: a.join("sub/c.md"),
+            from: Some(entry("sub/c.md", b"C0")),
+            to: None,
+        };
+        let update = Item {
+            kind: Kind::Update,
+            root: b.clone(),
+            dest: b.join("y.md"),
+            from: Some(entry("y.md", b"Y0")),
+            to: Some(entry("y.md", b"Y1")),
+        };
+        let (planned, _) = plan(vec![remove, update]).unwrap();
+        assert_eq!(planned.len(), 2);
+        let group = ApplyGroup::new(2).unwrap();
+        for root in [&a, &b] {
+            Journal::open(root, &planned)
+                .in_apply(&group)
+                .save(root)
+                .unwrap();
+        }
+        let mut log = Vec::new();
+        stage(&mut log, &planned[1], b"Y1").unwrap();
+        commit(&mut log, &planned).unwrap();
+        drop(log);
+        assert!(Journal::exists(&a) && Journal::exists(&b));
+        assert_eq!(fs::read(a.join("sub/.arca-old-0")).unwrap(), b"C0");
+        assert_eq!(fs::read(b.join(".arca-old-1")).unwrap(), b"Y0");
+        assert_eq!(fs::read(b.join("y.md")).unwrap(), b"Y1");
+        let elsewhere = dir.path().join("fora");
+        fs::rename(a.join("sub"), &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, a.join("sub")).unwrap();
+
+        assert_eq!(
+            recover_all(&[b.clone(), a.clone()]),
+            Err(EngineError::LocalChanges)
+        );
+        assert!(
+            Journal::exists(&a) && Journal::exists(&b),
+            "os dois diários deviam ficar"
+        );
+        assert_eq!(fs::read(b.join("y.md")).unwrap(), b"Y0");
+        assert!(!b.join(".arca-old-1").exists());
+        assert_eq!(fs::read(elsewhere.join(".arca-old-0")).unwrap(), b"C0");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 1);
+
+        fs::remove_file(a.join("sub")).unwrap();
+        fs::rename(&elsewhere, a.join("sub")).unwrap();
+        let done = recover_all(&[b.clone(), a.clone()]).unwrap();
+        assert_eq!((done.completed, done.rolled_back), (0, 2));
+        assert!(done.kept.is_empty());
+        assert_eq!(fs::read(b.join("y.md")).unwrap(), b"Y0");
+        assert_eq!(fs::read(a.join("sub/c.md")).unwrap(), b"C0");
+        assert!(!a.join("sub/.arca-old-0").exists());
+        assert!(!Journal::exists(&a) && !Journal::exists(&b));
+    }
+
     /// P-44: a fase `open` também explica a pasta que não abre (`FolderBlocked`, não `Io`
     /// genérico), mantém o diário e termina quando a permissão volta.
     #[cfg(unix)]
