@@ -392,7 +392,7 @@ impl Ledger {
     ) -> Result<Option<AccountLock>, LedgerError> {
         let file =
             open_lock_file_at(&self.lock_path(label)).map_err(|_| LedgerError::LockFailed)?;
-        match file.try_lock_shared() {
+        match file.try_lock() {
             Ok(()) => Ok(Some(AccountLock { _file: file })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(_)) => Err(LedgerError::LockFailed),
