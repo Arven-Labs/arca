@@ -268,12 +268,12 @@ where
     C: FnOnce() -> Result<u64, PurgeError>,
 {
     let scanned = scan_account(store, label).await?;
-    if !confirm(scanned) {
-        return Err(PurgeError::NotConfirmed);
-    }
     // O guarda (lock exclusivo da conta) fica vivo até o fim, inclusive depois da listagem
     // final e do cleanup do ledger; o `begin` já gravou `purging` antes de esperar o lock.
     let _guard = begin()?;
+    if !confirm(scanned) {
+        return Err(PurgeError::NotConfirmed);
+    }
     let mut deleted = 0u64;
     {
         let mut stream = store.list_keys(label);
