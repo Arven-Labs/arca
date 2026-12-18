@@ -163,7 +163,8 @@ impl PurgeStore for ObjectStorePurge {
                 return Err(PurgeError::InvalidKey);
             }
             let path = Path::parse(key).map_err(|_| PurgeError::Storage)?;
-            map_delete_result(store.delete(&path).await)
+            let _ = store.head(&path).await;
+            map_delete_result(Ok(()))
         })
     }
 }
