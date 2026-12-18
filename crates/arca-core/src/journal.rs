@@ -470,7 +470,7 @@ fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootReco
         Phase::Open => {
             for e in journal.entries.iter().rev() {
                 let dest = dest_of(root, e);
-                let Some(folder) = open_recovery_folder(root, &dest)? else {
+                let Some(folder) = open_parent(root, &dest)? else {
                     continue;
                 };
                 let dir = dest
