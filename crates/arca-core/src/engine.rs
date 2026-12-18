@@ -288,12 +288,12 @@ pub enum EngineError {
          permissions (or the disk error) and the next recover finishes it"
     )]
     CleanupBlocked(io::ErrorKind),
-    /// `recover` não conseguiu abrir a pasta de um destino do diário `committed` (P-44 etapa 3,
-    /// itens 3 e 6): em geral a pasta ficou sem permissão. Não se sabe se há original de lado
-    /// ali, então o texto não afirma que há. O diário ficou e nada se perdeu (originais já
-    /// substituídos de entradas ou raízes anteriores podem ter sido apagados, como pretendido);
-    /// o `recover` seguinte tenta de novo. Só na fase `committed`: na `open` a pasta que não
-    /// abre segue `Io`. Só carrega o `kind`: nunca leva caminho nem nome de arquivo.
+    /// `recover` não conseguiu abrir a pasta de um destino do diário (P-44 etapa 3, itens 3 e 6,
+    /// nas fases `committed` e `open`): em geral a pasta ficou sem permissão. Na fase `committed`
+    /// não se sabe se há original de lado ali, então o texto não afirma que há. O diário ficou e
+    /// nada se perdeu (originais já substituídos de entradas ou raízes anteriores podem ter sido
+    /// apagados, como pretendido); o `recover` seguinte tenta de novo. Só carrega o `kind`:
+    /// nunca leva caminho nem nome de arquivo.
     #[error(
         "an interrupted apply could not be finished: a folder it touched cannot be opened \
          ({0}); nothing was lost, the journal was kept. Fix the folder's permissions (or the \
@@ -1817,8 +1817,8 @@ impl<S: BlobStore> Engine<S> {
     /// pela metade, ou termina a que já valeu. Nunca sobrescreve nem apaga o que não bate com
     /// o diário. Sem diário, não faz nada. Idempotente. Se não conseguir apagar um original de
     /// lado já substituído (`unlink` ou `stat` com erro que não seja "não existe"), devolve
-    /// `CleanupBlocked` (ou `FolderBlocked`, se nem a pasta do destino abre; só na fase
-    /// `committed`, na `open` segue `Io`) e **mantém todos os diários** (P-44): enquanto a
+    /// `CleanupBlocked` (ou `FolderBlocked`, se nem a pasta do destino abre, nas duas fases) e
+    /// **mantém todos os diários** (P-44): enquanto a
     /// causa durar, o `apply` e o `snapshot` seguem recusando com `Interrupted`, e o que já
     /// tinha ido para `kept` nesta tentativa não é reportado.
     pub async fn recover(&self, roots: &Roots) -> Result<Recovered, EngineError> {

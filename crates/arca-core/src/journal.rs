@@ -398,6 +398,19 @@ pub(crate) fn recover_root(root: &Path) -> Result<Option<RootRecovery>, EngineEr
     Ok(Some(recovery))
 }
 
+/// Abre a pasta do destino para a recuperação. `Io` que não seja `InvalidInput` (caminho
+/// malformado, inalcançável após `validate`) vira `FolderBlocked` com o mesmo `kind`, nas duas
+/// fases (P-44): link no caminho segue `LocalChanges`.
+fn open_recovery_folder(root: &Path, dest: &Path) -> Result<Option<Folder>, EngineError> {
+    match open_parent(root, dest) {
+        Ok(folder) => Ok(folder),
+        Err(EngineError::Io(kind)) if kind != io::ErrorKind::InvalidInput => {
+            Err(EngineError::FolderBlocked(kind))
+        }
+        Err(other) => Err(other),
+    }
+}
+
 /// Recupera uma raiz como se o diário estivesse em `phase`. Não apaga o diário.
 fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootRecovery, EngineError> {
     let mut recovery = RootRecovery::default();
@@ -413,15 +426,10 @@ fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootReco
                 // diário (P-44); `Create` não tem original de lado a limpar (como em `finish`,
                 // P-44 (2)): pasta linkada ou sem permissão não pode prender o diário (um
                 // `.arca-new-<n>` que tenha sobrado fica na pasta que não abre)
-                let folder = match open_parent(root, &dest) {
+                let folder = match open_recovery_folder(root, &dest) {
                     Ok(Some(folder)) => folder,
                     Ok(None) => continue,
                     Err(_) if e.kind == Kind::Create => continue,
-                    // `InvalidInput` é caminho malformado (inalcançável após `validate`), não
-                    // pasta que não abre: segue `Io`
-                    Err(EngineError::Io(kind)) if kind != io::ErrorKind::InvalidInput => {
-                        return Err(EngineError::FolderBlocked(kind));
-                    }
                     Err(other) => return Err(other),
                 };
                 let dir = dest
@@ -462,7 +470,7 @@ fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootReco
         Phase::Open => {
             for e in journal.entries.iter().rev() {
                 let dest = dest_of(root, e);
-                let Some(folder) = open_parent(root, &dest)? else {
+                let Some(folder) = open_recovery_folder(root, &dest)? else {
                     continue;
                 };
                 let dir = dest
