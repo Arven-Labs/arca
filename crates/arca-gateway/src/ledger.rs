@@ -332,7 +332,7 @@ impl Ledger {
         let version: i64 = conn
             .query_row("PRAGMA user_version", (), |row| row.get(0))
             .map_err(|_| LedgerError::Failed)?;
-        if !create && version != SCHEMA_VERSION {
+        if !create && version > SCHEMA_VERSION {
             return Err(LedgerError::UnsupportedSchema);
         }
         let journal: String = conn
