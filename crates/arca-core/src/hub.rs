@@ -422,7 +422,7 @@ fn check_status(status: reqwest::StatusCode) -> Result<bool, StoreError> {
         StatusCode::NOT_FOUND => Ok(false),
         // sem token, token errado, dispositivo pendente ou revogado (o `401` renovável já foi
         // tratado em `send_authed`; aqui chega o segundo `401` ou o `403` de escopo)
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::GONE => {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             Err(unavailable(io::ErrorKind::PermissionDenied))
         }
         // o hub recusou o objeto (hash ou envelope)
