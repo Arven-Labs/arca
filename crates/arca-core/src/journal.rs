@@ -369,6 +369,7 @@ pub(crate) fn recover_all(roots: &[PathBuf]) -> Result<RootRecovery, EngineError
         total.rolled_back += done.rolled_back;
         total.completed += done.completed;
         total.kept.extend(done.kept);
+        Journal::remove(root);
     }
     for (root, _) in &loaded {
         Journal::remove(root);
