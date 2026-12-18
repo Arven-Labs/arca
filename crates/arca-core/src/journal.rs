@@ -407,7 +407,7 @@ fn open_recovery_folder(root: &Path, dest: &Path) -> Result<Option<Folder>, Engi
         Err(EngineError::Io(kind)) if kind != io::ErrorKind::InvalidInput => {
             Err(EngineError::FolderBlocked(kind))
         }
-        Err(other) => Err(other),
+        Err(_) => Err(EngineError::FolderBlocked(io::ErrorKind::PermissionDenied)),
     }
 }
 
