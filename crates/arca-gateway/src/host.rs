@@ -1580,9 +1580,36 @@ mod tests {
                 .status,
             404
         );
+        assert_eq!(setup.ledger.usage_for_test(&label_a).unwrap(), (4096, 1));
+        assert_eq!(
+            setup.ledger.state_for_test(&label_a, &id_denied).unwrap(),
+            None
+        );
+
+        let marker = "TOKEN-SECRETO-NAO-LOGAR";
+        assert_eq!(
+            send_ok(addr, &request("GET", &url(&id), Some(marker), &[]))
+                .await
+                .status,
+            401
+        );
         let logs = setup.logs.lock().unwrap().join("\n");
-        for forbidden in [&sub_a, &sub_b, &rw_a, &rw_b] {
-            assert!(!logs.contains(forbidden.as_str()), "log vazou {forbidden}");
+        assert!(!logs.is_empty(), "esperava log de recusa de auth");
+        for (index, forbidden) in [
+            marker,
+            sub_a.as_str(),
+            sub_b.as_str(),
+            rw_a.as_str(),
+            rw_b.as_str(),
+            ro_a.as_str(),
+            rw_zero.as_str(),
+            "Authorization",
+            "Bearer",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!logs.contains(forbidden), "log vazou o caso {index}");
         }
     }
 
