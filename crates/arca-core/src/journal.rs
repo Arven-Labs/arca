@@ -1130,6 +1130,49 @@ mod tests {
         assert_eq!(fs::read(elsewhere.join(".arca-old-0")).unwrap(), b"C0");
     }
 
+    /// P-44: a fase `open` também explica a pasta que não abre (`FolderBlocked`, não `Io`
+    /// genérico), mantém o diário e termina quando a permissão volta.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_opened_in_the_open_phase_is_folder_blocked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/c.md"), b"C0").unwrap();
+        let (planned, _) = plan(vec![Item {
+            kind: Kind::Update,
+            root: root.clone(),
+            dest: root.join("sub/c.md"),
+            from: Some(entry("sub/c.md", b"C0")),
+            to: Some(entry("sub/c.md", b"C1")),
+        }])
+        .unwrap();
+        let journal = Journal::open(&root, &planned);
+        journal.save(&root).unwrap();
+        let mut log = Vec::new();
+        stage(&mut log, &planned[0], b"C1").unwrap();
+        fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(root.join("sub")).is_ok() {
+            // rodando como root: a permissão não barra a abertura, o teste não prova nada
+            fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let result = recover_root(&root);
+        fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(
+            result,
+            Err(EngineError::FolderBlocked(io::ErrorKind::PermissionDenied))
+        );
+        assert!(Journal::exists(&root), "o diário devia ter ficado");
+        let r = recover_root(&root).unwrap().unwrap();
+        assert_eq!(r.rolled_back, 1);
+        assert_eq!(fs::read(root.join("sub/c.md")).unwrap(), b"C0");
+        assert!(!root.join("sub/.arca-new-0").exists());
+        assert!(!Journal::exists(&root));
+    }
+
     // ---------- a pessoa mexeu depois da queda: nada é sobrescrito ----------
 
     #[test]
