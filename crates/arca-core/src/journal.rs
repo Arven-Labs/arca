@@ -469,7 +469,7 @@ fn recover_with(
                 let folder = match open_recovery_folder(root, &dest) {
                     Ok(Some(folder)) => folder,
                     Ok(None) => continue,
-                    Err(_) if e.kind == Kind::Create => continue,
+                    Err(_) if e.kind != Kind::Update => continue,
                     Err(other) => return Err(other),
                 };
                 let dir = dest
