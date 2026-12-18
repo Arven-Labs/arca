@@ -409,7 +409,9 @@ pub struct Recovered {
     /// Entradas de um `apply` que já tinha trocado todos os arquivos, apenas terminadas.
     pub completed: usize,
     /// Arquivos que a recuperação **não tocou** porque o disco não bate com o diário (a pessoa
-    /// mexeu depois da queda): ficam onde estão, para ela decidir.
+    /// mexeu depois da queda): ficam onde estão, para ela decidir. Inclui os que uma tentativa
+    /// anterior já tinha guardado em `.arca-kept-*` e ficaram anotados no diário (P-44 1); o
+    /// caminho é o que foi guardado, sem conferir se ainda existe no disco.
     pub kept: Vec<PathBuf>,
 }
 
@@ -1821,8 +1823,8 @@ impl<S: BlobStore> Engine<S> {
     /// lado já substituído (`unlink` ou `stat` com erro que não seja "não existe"), devolve
     /// `CleanupBlocked` (ou `FolderBlocked`, se nem a pasta do destino abre, nas duas fases) e
     /// **mantém todos os diários** (P-44): enquanto a causa durar, o `apply` e o `snapshot`
-    /// seguem recusando com `Interrupted`, e o que já tinha ido para `kept` nesta tentativa não
-    /// é reportado.
+    /// seguem recusando com `Interrupted`; o que já tinha ido para `kept` nesta tentativa fica
+    /// anotado no diário e volta a ser reportado quando o `recover` conseguir terminar (P-44 1).
     pub async fn recover(&self, roots: &Roots) -> Result<Recovered, EngineError> {
         // pastas iguais em duas classes são uma raiz só: o mesmo diário não entra duas vezes
         // (P-46 a). Mantém a ordem das classes; só tira a repetição exata.
@@ -7243,6 +7245,38 @@ mod tests {
         planned
     }
 
+    /// P-44 (1): dois arquivos no mesmo `apply` `committed`, para o primeiro ir para `kept` e o
+    /// segundo ainda poder falhar na limpeza.
+    fn committed_apply_two(target: &Path) {
+        let entry = |rel: &str, data: &[u8]| FileEntry {
+            path: rel.to_string(),
+            class: Class::Vault,
+            blob: Hash32([0u8; 32]),
+            size: data.len() as u64,
+            sha256: sha(data),
+        };
+        let item = |rel: &str, from: &[u8], to: &[u8]| Item {
+            kind: Kind::Update,
+            root: target.to_path_buf(),
+            dest: target.join(rel),
+            from: Some(entry(rel, from)),
+            to: Some(entry(rel, to)),
+        };
+        let (planned, _) = plan(vec![
+            item("a.md", b"A0", b"A1"),
+            item("sub/c.md", b"1", b"2"),
+        ])
+        .unwrap();
+        let mut journal = Journal::open(target, &planned);
+        journal.phase = Phase::Committed;
+        journal.save(target).unwrap();
+        let mut log = Vec::new();
+        for (p, new) in planned.iter().zip([&b"A1"[..], b"2"]) {
+            stage(&mut log, p, new).unwrap();
+        }
+        commit(&mut log, &planned).unwrap();
+    }
+
     /// Tira a escrita da pasta; `false` se rodando como root (a permissão não barra nada).
     #[cfg(unix)]
     fn lock_folder(dir: &Path) -> bool {
@@ -7343,6 +7377,47 @@ mod tests {
         assert_eq!(recovered.completed, 1);
         assert!(!Journal::exists(&target));
         assert!(!sub.join(".arca-old-0").exists());
+    }
+
+    /// P-44 (1): o `recover` guarda A0 em `.arca-kept-*` e falha na limpeza de `sub/c.md`; o
+    /// diário fica com o caminho guardado e o `recover` seguinte, já sem o `.arca-old-0`, ainda
+    /// reporta A0 em `Recovered.kept`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recover_reports_kept_from_a_previous_failed_attempt() {
+        let h = hist().await;
+        let target = h.target.clone();
+        write(&target, "a.md", b"A0");
+        write(&target, "sub/c.md", b"1");
+        committed_apply_two(&target);
+        // a pessoa editou a.md depois do commit: A1 não está no lugar, A0 vai para `kept`
+        fs::write(target.join("a.md"), b"da pessoa").unwrap();
+        let sub = target.join("sub");
+        let target_kept = target.join(format!(".arca-kept-{}", &sha(b"A0").to_string()[..16]));
+        if !lock_folder(&sub) {
+            return;
+        }
+        let eng = h.rig.engine("pc");
+        let roots = vault_only(&target);
+
+        let first = eng.recover(&roots).await;
+        assert_eq!(
+            first,
+            Err(EngineError::CleanupBlocked(io::ErrorKind::PermissionDenied))
+        );
+        assert!(Journal::exists(&target), "o diário devia ter ficado");
+        assert_eq!(fs::read(&target_kept).unwrap(), b"A0");
+        assert!(!target.join(".arca-old-0").exists());
+
+        unlock_folder(&sub);
+        let recovered = eng.recover(&roots).await.unwrap();
+        assert_eq!(recovered.completed, 2);
+        assert_eq!(recovered.kept, vec![target_kept.clone()]);
+        assert_eq!(fs::read(target.join("a.md")).unwrap(), b"da pessoa");
+        assert_eq!(fs::read(sub.join("c.md")).unwrap(), b"2");
+        assert!(!Journal::exists(&target));
+        // não sobrou original de lado e o próximo apply volta a poder rodar
+        assert!(!target.join("sub/.arca-old-1").exists());
     }
 
     /// P-44: se nem dá para conferir se o original de lado existe (`stat` falha com erro que não
