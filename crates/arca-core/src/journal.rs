@@ -1222,7 +1222,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn recover_removes_only_regular_temporary_files_and_never_follows_links() {
-        use std::os::unix::fs::{symlink, symlink_metadata};
+        use std::os::unix::fs::symlink;
         let dir = TempDir::new();
         let root = dir.path().join("raiz");
         let outside = dir.path().join("fora");
@@ -1245,8 +1245,8 @@ mod tests {
 
         assert!(!regular.exists());
         assert!(!root.join("real/.tmp-dddddddddddddddd").exists());
-        assert!(symlink_metadata(root.join(".tmp-aaaaaaaaaaaaaaaa")).is_ok());
-        assert!(symlink_metadata(root.join("ligada")).is_ok());
+        assert!(fs::symlink_metadata(root.join(".tmp-aaaaaaaaaaaaaaaa")).is_ok());
+        assert!(fs::symlink_metadata(root.join("ligada")).is_ok());
         assert_eq!(fs::read(outside.join("alvo.txt")).unwrap(), b"alvo");
         assert_eq!(
             fs::read(outside.join(".tmp-bbbbbbbbbbbbbbbb")).unwrap(),
