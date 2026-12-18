@@ -264,11 +264,7 @@ impl Journal {
                 Some(_) => !parent.is_empty() && validate_path_shape(parent).is_ok(),
             };
             let kept_name = name.starts_with(".arca-kept-") && is_reserved_name(name);
-            if !parent_ok
-                || k.len() > crate::manifest::MAX_PATH_BYTES
-                || !kept_name
-                || !kept_seen.insert(k.as_str())
-            {
+            if !parent_ok || !kept_name || !kept_seen.insert(k.as_str()) {
                 return Err(EngineError::CorruptJournal);
             }
         }
@@ -1436,6 +1432,7 @@ mod tests {
         );
         assert!(Journal::exists(&c.root));
         assert_eq!(fs::read(&target).unwrap(), b"B0");
+        assert!(!c.root.join("sub/.arca-old-1").exists());
         let saved = Journal::load(&c.root).unwrap().unwrap();
         assert_eq!(
             saved.kept,
@@ -1484,12 +1481,37 @@ mod tests {
                 "{bad}"
             );
         }
-        // caminho total acima de MAX_PATH_BYTES: o pai cabe, o nome junto não
-        let parent = format!("{}/{}", vec!["a".repeat(250); 16].join("/"), "a".repeat(74));
-        assert_eq!(parent.len(), 4090);
+        // o pai é validado em MAX_PATH_BYTES e o nome `.arca-kept-*` tem 27 bytes: um pai válido
+        // quase no teto pode dar caminho `kept` total acima de MAX_PATH_BYTES, e isso é legítimo
+        // (é o que `relative_for_kept` grava para uma entrada no limite) — não pode virar
+        // CorruptJournal
+        fn parent_of_len(n: usize) -> String {
+            let mut parts = Vec::new();
+            let mut left = n;
+            while left > 0 {
+                let sep = usize::from(!parts.is_empty());
+                let take = (left - sep).min(250);
+                parts.push("a".repeat(take));
+                left -= sep + take;
+            }
+            parts.join("/")
+        }
+        let parent = parent_of_len(crate::manifest::MAX_PATH_BYTES - 5);
+        assert!(parent.len() < crate::manifest::MAX_PATH_BYTES);
+        let kept = format!("{parent}/{good}");
+        assert!(kept.len() > crate::manifest::MAX_PATH_BYTES);
         let c = prepared();
         let mut journal = c.journal.clone();
-        journal.kept = vec![format!("{parent}/{good}")];
+        journal.kept = vec![kept];
+        journal.save(&c.root).unwrap();
+        assert!(Journal::load(&c.root).unwrap().is_some());
+        // pai acima de MAX_PATH_BYTES continua corrompido
+        let c = prepared();
+        let mut journal = c.journal.clone();
+        journal.kept = vec![format!(
+            "{}/{good}",
+            parent_of_len(crate::manifest::MAX_PATH_BYTES + 1)
+        )];
         journal.save(&c.root).unwrap();
         assert_eq!(Journal::load(&c.root), Err(EngineError::CorruptJournal));
         // repetido também é corrompido
