@@ -592,9 +592,6 @@ impl Ledger {
             .prepare(
                 "SELECT DISTINCT o.account_label FROM objects o
                  WHERE o.state = 'pending'
-                   AND NOT EXISTS (
-                       SELECT 1 FROM tombstones t WHERE t.account_label = o.account_label
-                   )
                  ORDER BY o.account_label",
             )
             .map_err(|_| LedgerError::Failed)?;
