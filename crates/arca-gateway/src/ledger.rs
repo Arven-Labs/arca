@@ -651,9 +651,6 @@ impl Ledger {
         label: &AccountLabel,
         store: &S,
     ) -> Result<ReconcileReport, StoreError> {
-        if self.is_tombstoned(label).map_err(ledger_to_store)? {
-            return Ok(ReconcileReport::default());
-        }
         let pending = self.pending_rows(label).map_err(ledger_to_store)?;
         let mut report = ReconcileReport::default();
         for (id, owner) in pending {
