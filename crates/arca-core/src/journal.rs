@@ -499,7 +499,7 @@ fn recover_with(
                 if in_place {
                     remove_aside(&folder, &aside)?;
                     if e.kind == Kind::Remove {
-                        remove_emptied_folders(root, &dest);
+                        remove_emptied_folders(root, root);
                     }
                 } else {
                     keep(
