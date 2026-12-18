@@ -68,6 +68,10 @@ pub(crate) struct Journal {
     /// e só com `rmdir` (pasta vazia): uma que já existia nunca entra aqui.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirs: Vec<String>,
+    /// Caminhos relativos à raiz dos originais que uma tentativa anterior de recuperação já
+    /// moveu para `.arca-kept-<16 hex>` antes de falhar (P-44 1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
 }
 
 /// O `apply` que reúne os diários de várias raízes.
@@ -123,6 +127,7 @@ impl Journal {
             apply_id: None,
             peers: None,
             dirs: Vec::new(),
+            kept: Vec::new(),
         }
     }
 
@@ -1285,6 +1290,90 @@ mod tests {
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 2);
     }
 
+    /// P-44 (1): um `recover` que guardou um original em `.arca-kept-*` e depois falhou numa
+    /// entrada seguinte (aqui `sub` virou link) deixa o diário com o caminho anotado; quando a
+    /// causa some, o `recover` seguinte o reporta de novo, mesmo com o `.arca-old-<n>` já fora
+    /// do lugar (`stat` daria `NotFound`).
+    #[cfg(unix)]
+    #[test]
+    fn kept_from_a_failed_recovery_is_reported_by_the_next_one() {
+        let c = prepared();
+        let mut log = Vec::new();
+        commit(&mut log, &c.planned).unwrap();
+        drop(log);
+        // a pessoa recriou c.md depois da queda: C0 vai para `.arca-kept-*` (entrada do meio,
+        // processada antes de `sub/b.md` porque a fase `open` desfaz de trás para a frente)
+        fs::write(c.root.join("c.md"), b"recriado").unwrap();
+        let target = kept_at(&c.root, b"C0");
+        let elsewhere = c.root.parent().unwrap().join("fora");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::rename(c.root.join("sub"), elsewhere.join("sub-velha")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, c.root.join("sub")).unwrap();
+
+        assert_eq!(recover_root(&c.root), Err(EngineError::LocalChanges));
+        assert!(Journal::exists(&c.root));
+        assert_eq!(fs::read(&target).unwrap(), b"C0");
+        let saved = Journal::load(&c.root).unwrap().unwrap();
+        assert_eq!(
+            saved.kept,
+            vec![format!(".arca-kept-{}", &sha(b"C0").to_string()[..16])]
+        );
+
+        // devolve a pasta `sub` e repete: o caminho guardado volta em `kept`
+        fs::remove_file(c.root.join("sub")).unwrap();
+        fs::rename(elsewhere.join("sub-velha"), c.root.join("sub")).unwrap();
+        let r = recover_root(&c.root).unwrap().unwrap();
+        assert_eq!(r.kept, vec![target.clone()]);
+        assert_eq!(fs::read(c.root.join("c.md")).unwrap(), b"recriado");
+        assert_eq!(fs::read(c.root.join("sub/b.md")).unwrap(), b"B0");
+        assert_eq!(fs::read(c.root.join("a.md")).unwrap(), b"A0");
+        assert!(!c.root.join("d.md").exists());
+        assert!(!Journal::exists(&c.root));
+        assert!(target.exists());
+    }
+
+    /// P-44 (1): `kept` no diário é validado como qualquer caminho: relativo, em pasta válida e
+    /// só com nome `.arca-kept-<16 hex minúsculo>`; o campo antigo (ausente) continua valendo.
+    #[test]
+    fn a_journal_with_an_invalid_kept_path_is_corrupt() {
+        let good = ".arca-kept-0123456789abcdef";
+        let c = prepared();
+        let mut journal = c.journal.clone();
+        journal.kept = vec![format!("sub/{good}")];
+        journal.save(&c.root).unwrap();
+        assert!(Journal::load(&c.root).unwrap().is_some());
+        for bad in [
+            format!("../fora/{good}"),
+            format!("/{good}"),
+            "/sub/../.arca-kept-0123456789abcdef".to_string(),
+            format!("sub//{good}"),
+            "sub/.arca-old-0".to_string(),
+            "sub/.arca-kept-0123456789ABCDEF".to_string(),
+            "sub/x.md".to_string(),
+        ] {
+            let c = prepared();
+            let mut journal = c.journal.clone();
+            journal.kept = vec![bad.clone()];
+            journal.save(&c.root).unwrap();
+            assert_eq!(
+                Journal::load(&c.root),
+                Err(EngineError::CorruptJournal),
+                "{bad}"
+            );
+        }
+        // repetido também é corrompido
+        let c = prepared();
+        let mut journal = c.journal.clone();
+        journal.kept = vec![good.to_string(), good.to_string()];
+        journal.save(&c.root).unwrap();
+        assert_eq!(Journal::load(&c.root), Err(EngineError::CorruptJournal));
+
+        // diário comum (sem kept) não ganha o campo no JSON
+        let c = prepared();
+        let raw = fs::read_to_string(Journal::path(&c.root)).unwrap();
+        assert!(!raw.contains("\"kept\""), "{raw}");
+    }
+
     /// Um FIFO no lugar do destino não trava a recuperação (abrir um FIFO sem `O_NONBLOCK`
     /// esperaria um escritor para sempre): fica onde está e o original vai para `kept`.
     #[cfg(unix)]
@@ -1373,6 +1462,7 @@ mod tests {
             apply_id: None,
             peers: None,
             dirs: vec![],
+            kept: vec![],
         };
         big.save(dir.path()).unwrap();
         assert_eq!(Journal::load(dir.path()), Ok(Some(big)));
@@ -1387,6 +1477,7 @@ mod tests {
             apply_id: None,
             peers: None,
             dirs: vec![],
+            kept: vec![],
         };
         let other = TempDir::new();
         assert_eq!(huge.save(other.path()), Err(EngineError::JournalTooLarge));
@@ -1414,6 +1505,7 @@ mod tests {
             apply_id: None,
             peers: None,
             dirs: vec![],
+            kept: vec![],
         };
         journal.save(dir.path()).unwrap();
         assert!(fs::metadata(Journal::path(dir.path())).unwrap().len() > 16 << 20);
@@ -1620,6 +1712,7 @@ mod tests {
             apply_id: None,
             peers: None,
             dirs: vec![],
+            kept: vec![],
         };
         assert_eq!(mine.create(&c.root), Err(EngineError::Interrupted));
         assert_eq!(fs::read(Journal::path(&c.root)).unwrap(), theirs);
@@ -1642,6 +1735,7 @@ mod tests {
             apply_id: None,
             peers: None,
             dirs: vec![],
+            kept: vec![],
         };
         let free = TempDir::new();
         let before = crate::dirfd::probe::syncs();
@@ -1663,6 +1757,7 @@ mod tests {
             apply_id: None,
             peers: None,
             dirs: dirs.iter().map(|d| (*d).to_string()).collect(),
+            kept: vec![],
         }
     }
 
