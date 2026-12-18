@@ -138,4 +138,5 @@ jobs:
 
       # `ARCA_S3_TEST_REQUIRED` faz um teste sem as variáveis falhar em vez de passar vazio.
       - name: Integration tests (real S3)
-        run: cargo test -p arca-core --features s3 --locked real_s3 -- --nocapture # pega os `real_s3_*` de s3.rs e de s3_e2e.rs
+        # pega os `real_s3_*` de `arca-core` (s3.rs e s3_e2e.rs) e do purge do `arca-gateway`
+        run: cargo test --workspace --all-features --locked real_s3 -- --nocapture

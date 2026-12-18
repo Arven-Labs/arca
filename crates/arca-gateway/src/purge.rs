@@ -1050,6 +1050,188 @@ mod tests {
         assert_eq!(ledger.usage_for_test(&a).unwrap(), (0, 0));
     }
 
+    // ---- integração com um S3 de verdade (Garage no CI) ----
+    //
+    // Só rodam com as variáveis `ARCA_S3_TEST_*` (o job `s3-garage` as define); sem elas,
+    // passam sem fazer nada, para o `cargo test` comum não precisar de servidor. O bucket é
+    // compartilhado com os testes de `arca-core`: as chaves aqui ficam sob o prefixo das
+    // contas (`acct-<sha256>/`) e são únicas por execução.
+
+    fn integration_store() -> Option<Arc<dyn ObjectStore>> {
+        let var = |key: &str| std::env::var(key).ok();
+        let settings = (|| {
+            Some((
+                var("ARCA_S3_TEST_ENDPOINT")?,
+                var("ARCA_S3_TEST_REGION").unwrap_or_else(|| "garage".to_string()),
+                var("ARCA_S3_TEST_BUCKET")?,
+                var("ARCA_S3_TEST_KEY")?,
+                var("ARCA_S3_TEST_SECRET")?,
+            ))
+        })();
+        // o job `s3-garage` exige o servidor: sem as variáveis o teste falha, não passa vazio
+        assert!(
+            settings.is_some() || std::env::var_os("ARCA_S3_TEST_REQUIRED").is_none(),
+            "ARCA_S3_TEST_REQUIRED está definida mas faltam variáveis ARCA_S3_TEST_*"
+        );
+        let (endpoint, region, bucket, key_id, secret) = settings?;
+        let store = AmazonS3Builder::new()
+            .with_endpoint(endpoint)
+            .with_region(region)
+            .with_bucket_name(bucket)
+            .with_access_key_id(key_id)
+            .with_secret_access_key(secret)
+            .with_virtual_hosted_style_request(false)
+            .with_client_options(ClientOptions::new().with_allow_http(true))
+            .build()
+            .unwrap();
+        Some(Arc::new(store))
+    }
+
+    fn unique_nonce() -> String {
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).unwrap();
+        let mut hex = String::with_capacity(32);
+        for byte in random {
+            hex.push_str(&format!("{byte:02x}"));
+        }
+        hex
+    }
+
+    async fn store_put(store: &dyn ObjectStore, key: &str, data: &[u8]) {
+        store
+            .put(&Path::parse(key).unwrap(), PutPayload::from(data.to_vec()))
+            .await
+            .unwrap();
+    }
+
+    async fn store_exists(store: &dyn ObjectStore, key: &str) -> bool {
+        store.head(&Path::parse(key).unwrap()).await.is_ok()
+    }
+
+    async fn store_delete(store: &dyn ObjectStore, key: &str) {
+        store.delete(&Path::parse(key).unwrap()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn real_s3_purge_deletes_only_target_account_and_clears_ledger() {
+        let Some(store) = integration_store() else {
+            return;
+        };
+        let adapter = ObjectStorePurge::new(Arc::clone(&store));
+        let a = label_a();
+        let b = label_b();
+        let nonce = unique_nonce();
+        let data_a1 = format!("{nonce}-a1").into_bytes();
+        let data_a2 = format!("{nonce}-a2").into_bytes();
+        let data_b = format!("{nonce}-b").into_bytes();
+        let (key_a1, id_a1) = key_for(&a, ObjectKind::Blob, &data_a1);
+        let (key_a2, id_a2) = key_for(&a, ObjectKind::Manifest, &data_a2);
+        let (key_b, id_b) = key_for(&b, ObjectKind::Blob, &data_b);
+        let data_root = format!("{nonce}-root").into_bytes();
+        let key_root = ObjectId::of(ObjectKind::Blob, &data_root).to_string();
+        for (key, data) in [
+            (&key_a1, &data_a1),
+            (&key_a2, &data_a2),
+            (&key_b, &data_b),
+            (&key_root, &data_root),
+        ] {
+            store_put(store.as_ref(), key, data).await;
+        }
+
+        let dir = TempDir::new();
+        let ledger = Ledger::open(dir.path().join("ledger.sqlite")).unwrap();
+        let Reserve::Reserved(owner_a1) = ledger
+            .reserve(&a, &id_a1, cost_bytes(data_a1.len() as u64), 1_000_000)
+            .unwrap()
+        else {
+            panic!("esperava reserva nova");
+        };
+        ledger.confirm(owner_a1).unwrap();
+        let _pending_a2 = ledger
+            .reserve(&a, &id_a2, cost_bytes(data_a2.len() as u64), 1_000_000)
+            .unwrap();
+        let Reserve::Reserved(owner_b) = ledger
+            .reserve(&b, &id_b, cost_bytes(data_b.len() as u64), 1_000_000)
+            .unwrap()
+        else {
+            panic!("esperava reserva nova");
+        };
+        ledger.confirm(owner_b).unwrap();
+
+        let report = purge_account(
+            &adapter,
+            &a,
+            |scanned| scanned == 2,
+            || ledger.purge_account(&a).map_err(|_| PurgeError::Ledger),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            report,
+            PurgeReport {
+                scanned: 2,
+                deleted: 2,
+                ledger_rows: 2,
+            }
+        );
+        assert!(!store_exists(store.as_ref(), &key_a1).await);
+        assert!(!store_exists(store.as_ref(), &key_a2).await);
+        assert!(store_exists(store.as_ref(), &key_b).await);
+        assert!(store_exists(store.as_ref(), &key_root).await);
+        assert_eq!(ledger.usage_for_test(&a).unwrap(), (0, 0));
+        assert_eq!(
+            ledger.usage_for_test(&b).unwrap(),
+            (cost_bytes(data_b.len() as u64) as i64, 1)
+        );
+        store_delete(store.as_ref(), &key_b).await;
+        store_delete(store.as_ref(), &key_root).await;
+    }
+
+    #[tokio::test]
+    async fn real_s3_purge_paginates_past_one_thousand_objects_and_confirms_empty() {
+        let Some(store) = integration_store() else {
+            return;
+        };
+        let adapter = ObjectStorePurge::new(Arc::clone(&store));
+        let a = label_a();
+        let b = label_b();
+        let nonce = unique_nonce();
+        let total = 1_100usize;
+        for index in 0..total {
+            let data = format!("{nonce}-{index}").into_bytes();
+            let (key, _) = key_for(&a, ObjectKind::Blob, &data);
+            store_put(store.as_ref(), &key, &data).await;
+        }
+        let data_b = format!("{nonce}-b").into_bytes();
+        let (key_b, _) = key_for(&b, ObjectKind::Blob, &data_b);
+        store_put(store.as_ref(), &key_b, &data_b).await;
+
+        let report = purge_account(&adapter, &a, |scanned| scanned == total as u64, || Ok(0))
+            .await
+            .unwrap();
+        assert_eq!(
+            report,
+            PurgeReport {
+                scanned: total as u64,
+                deleted: total as u64,
+                ledger_rows: 0,
+            }
+        );
+        let mut remaining = Vec::new();
+        let mut keys = adapter.list_keys(&a);
+        while let Some(item) = keys.next().await {
+            remaining.push(item.unwrap());
+        }
+        assert!(
+            remaining.is_empty(),
+            "sobraram {} chaves após apagar {}",
+            remaining.len(),
+            total
+        );
+        assert!(store_exists(store.as_ref(), &key_b).await);
+        store_delete(store.as_ref(), &key_b).await;
+    }
+
     fn valid_env() -> HashMap<String, String> {
         HashMap::from([
             (
