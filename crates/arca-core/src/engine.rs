@@ -1819,7 +1819,10 @@ impl<S: BlobStore> Engine<S> {
 
     /// Recupera um `apply` interrompido nas pastas ligadas de `roots` (P-27): desfaz a troca
     /// pela metade, ou termina a que já valeu. Nunca sobrescreve nem apaga o que não bate com
-    /// o diário. Sem diário, não faz nada. Idempotente. Se não conseguir apagar um original de
+    /// o diário. Sem diário, só varre as raízes ligadas e apaga os temporários órfãos do
+    /// `write_atomic` (`.tmp-<16 hex minúsculo>`, arquivo regular, em toda a árvore, sem seguir
+    /// link; P-44 5): se um não puder ser listado ou apagado, devolve `Io(kind)` (P-44 (3)).
+    /// Idempotente. Se não conseguir apagar um original de
     /// lado já substituído (`unlink` ou `stat` com erro que não seja "não existe"), devolve
     /// `CleanupBlocked` (ou `FolderBlocked`, se nem a pasta do destino abre, nas duas fases) e
     /// **mantém todos os diários** (P-44): enquanto a causa durar, o `apply` e o `snapshot`

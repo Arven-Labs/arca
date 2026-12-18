@@ -9,13 +9,14 @@
 //! espera.
 
 use crate::apply::{
-    absent_in, is_reserved_name, name_of, new_name, old_name, open_parent, remove_emptied_folders,
-    sha_in, Kind, Planned,
+    absent_in, is_reserved_name, is_temp_name, name_of, new_name, old_name, open_parent,
+    remove_emptied_folders, sha_in, Kind, Planned,
 };
-use crate::dirfd::{Folder, OpenError};
+use crate::dirfd::{Folder, ListedKind, OpenError};
 use crate::disk::write_atomic;
 use crate::engine::EngineError;
-use crate::manifest::{validate_path_shape, Hash32};
+use crate::manifest::{validate_path_shape, Hash32, MAX_PATH_BYTES};
+use crate::scan::open_in_chain;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -348,13 +349,77 @@ fn remove_aside(folder: &Folder, name: &str) -> Result<(), EngineError> {
     }
 }
 
+/// Apaga temporários órfãos do `write_atomic` (`.tmp-<16 hex minúsculo>`, arquivo regular) em
+/// toda a árvore de `root`, sem seguir link (P-44 5, P-25). O `recover` chama isto sob a trava
+/// das raízes, depois de recuperar os diários: um `.tmp-*` pode ter a versão antiga de um
+/// segredo (a classe `secret`), nunca entra no snapshot e não tem diário que o nomeie.
+///
+/// Percorre com os descritores em cadeia (`scan::open_in_chain`, no máximo `OPEN_CHAIN` pastas
+/// abertas) e uma pilha de caminhos relativos, como o `scan`: profundidade não estoura a pilha
+/// nem o `ulimit -n`. Só apaga arquivo regular com o nome exato; link, pasta, FIFO e nome que não
+/// é UTF-8 ficam. Pasta cujo caminho relativo passaria de `MAX_PATH_BYTES` (o teto do manifest,
+/// o mesmo do `scan`) não é descida: o `apply`/`restore` não cria temporário ali (só o diário
+/// mora na raiz, que é visitada). Raiz ausente é pulada. Erro de abrir, listar ou apagar sobe
+/// como `Io(kind)` (P-44 (3): o texto do Warden é genérico); `NotFound` de uma pasta ou arquivo
+/// que sumiu no meio da varredura é pulado.
+fn remove_orphan_temporaries(root: &Path) -> Result<(), EngineError> {
+    let base = match Folder::open_beneath(root, Path::new("")) {
+        Ok(base) => base,
+        Err(OpenError::NotAFolder) => return Err(EngineError::LocalChanges),
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(OpenError::Io(e)) => return Err(io_error(e)),
+    };
+    let mut stack = vec![String::new()];
+    let mut chain: Vec<(String, Folder)> = Vec::new();
+    while let Some(prefix) = stack.pop() {
+        let folder = match open_in_chain(root, &base, &prefix, &mut chain) {
+            Ok(folder) => folder,
+            Err(OpenError::NotAFolder) => continue,
+            Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(OpenError::Io(e)) => return Err(io_error(e)),
+        };
+        let listed = match folder.list() {
+            Ok(listed) => listed,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io_error(e)),
+        };
+        for entry in listed {
+            let name = entry.name;
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            match entry.kind {
+                ListedKind::Folder => {
+                    let rel = if prefix.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{prefix}/{name}")
+                    };
+                    if rel.len() + 2 <= MAX_PATH_BYTES {
+                        stack.push(rel);
+                    }
+                }
+                ListedKind::File { .. } if is_temp_name(name) => match folder.unlink(name) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_error(e)),
+                },
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Recupera as raízes de `roots` (P-33 item 2). Lê **todos** os diários antes de tocar em
 /// qualquer raiz (um ilegível em qualquer uma recusa tudo) e decide por `apply`, não por raiz:
 /// o marcador `committed` só é gravado depois de **todos** os arquivos de **todas** as raízes
 /// estarem trocados, então se alguma raiz do `apply` o tem, todas terminam; senão, todas voltam.
 /// Se faltam raízes do `apply` entre as de `roots` e nenhuma tem o marcador, a que falta pode
 /// tê-lo: `IncompleteApply`, sem tocar em nada. Os diários só saem depois de **todas** as raízes
-/// recuperadas, para uma falha no meio poder ser refeita com a mesma decisão.
+/// recuperadas, para uma falha no meio poder ser refeita com a mesma decisão. Depois de os
+/// diários saírem, limpa os temporários órfãos das raízes (P-44 5): mesmo sem diário, `recover`
+/// varre e apaga `.tmp-<16 hex>` regulares.
 pub(crate) fn recover_all(roots: &[PathBuf]) -> Result<RootRecovery, EngineError> {
     let mut loaded = Vec::new();
     for root in roots {
@@ -372,6 +437,14 @@ pub(crate) fn recover_all(roots: &[PathBuf]) -> Result<RootRecovery, EngineError
     }
     for (root, _) in &loaded {
         Journal::remove(root);
+    }
+    let mut swept: Vec<&PathBuf> = Vec::new();
+    for root in roots {
+        if swept.contains(&root) {
+            continue;
+        }
+        swept.push(root);
+        remove_orphan_temporaries(root)?;
     }
     Ok(total)
 }
@@ -417,11 +490,13 @@ fn decide_phases(loaded: &[(&PathBuf, Journal)]) -> Result<Vec<Phase>, EngineErr
 #[cfg(test)]
 pub(crate) fn recover_root(root: &Path) -> Result<Option<RootRecovery>, EngineError> {
     let Some(mut journal) = Journal::load(root)? else {
+        remove_orphan_temporaries(root)?;
         return Ok(None);
     };
     let phase = journal.phase;
     let recovery = recover_with(root, &mut journal, phase)?;
     Journal::remove(root);
+    remove_orphan_temporaries(root)?;
     Ok(Some(recovery))
 }
 
@@ -1153,11 +1228,13 @@ mod tests {
         assert!(!Journal::exists(&root));
     }
 
-    /// P-44 (2): o mesmo para uma pasta que não abre (sem permissão): nada de gravar o diário
-    /// pelo que um `Create` não tem a limpar.
+    /// P-44 (2) e (5): `Create` não tem original de lado a limpar, então a pasta sem permissão
+    /// não prende o diário. Com a varredura de temporários (P-44 5), o `recover` devolve
+    /// `Io(PermissionDenied)` por não conseguir abrir a pasta, mas o diário já saiu e o arquivo
+    /// fica onde estava; devolvida a permissão, a chamada seguinte passa.
     #[cfg(unix)]
     #[test]
-    fn a_committed_create_whose_folder_cannot_be_opened_does_not_block_recovery() {
+    fn a_committed_create_whose_folder_cannot_be_opened_does_not_keep_the_journal() {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new();
         let root = dir.path().join("raiz");
@@ -1172,10 +1249,13 @@ mod tests {
         let result = recover_root(&root);
         fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
 
-        let r = result.unwrap().unwrap();
-        assert_eq!((r.rolled_back, r.completed), (0, 1));
+        assert_eq!(
+            result,
+            Err(EngineError::Io(io::ErrorKind::PermissionDenied))
+        );
         assert_eq!(fs::read(root.join("sub/d.md")).unwrap(), b"D1");
         assert!(!Journal::exists(&root));
+        assert_eq!(recover_root(&root), Ok(None));
     }
 
     // ---------- temporários órfãos do `write_atomic` (P-44 5, P-25) ----------
@@ -1208,7 +1288,7 @@ mod tests {
 
         assert_eq!(
             recover_all(std::slice::from_ref(&root)),
-            Ok(Default::default())
+            Ok(RootRecovery::default())
         );
 
         for rel in removed {
@@ -1240,7 +1320,7 @@ mod tests {
 
         assert_eq!(
             recover_all(std::slice::from_ref(&root)),
-            Ok(Default::default())
+            Ok(RootRecovery::default())
         );
 
         assert!(!regular.exists());
@@ -1280,7 +1360,7 @@ mod tests {
         assert!(tmp.exists());
         assert_eq!(
             recover_all(std::slice::from_ref(&root)),
-            Ok(Default::default())
+            Ok(RootRecovery::default())
         );
         assert!(!tmp.exists());
     }
@@ -1307,7 +1387,7 @@ mod tests {
         assert!(tmp.exists());
         assert_eq!(
             recover_all(std::slice::from_ref(&root)),
-            Ok(Default::default())
+            Ok(RootRecovery::default())
         );
         assert!(!tmp.exists());
     }
@@ -1323,7 +1403,7 @@ mod tests {
 
         assert_eq!(
             recover_all(std::slice::from_ref(&root)),
-            Ok(Default::default())
+            Ok(RootRecovery::default())
         );
         assert!(!tmp.exists());
         assert!(deep.exists());
