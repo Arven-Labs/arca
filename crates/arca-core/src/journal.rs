@@ -470,8 +470,12 @@ fn recover_with(root: &Path, journal: &Journal, phase: Phase) -> Result<RootReco
         Phase::Open => {
             for e in journal.entries.iter().rev() {
                 let dest = dest_of(root, e);
-                let Some(folder) = open_recovery_folder(root, &dest)? else {
-                    continue;
+                let folder = match open_parent(root, &dest) {
+                    Ok(Some(folder)) => folder,
+                    Ok(None) => continue,
+                    Err(_) => {
+                        return Err(EngineError::FolderBlocked(io::ErrorKind::PermissionDenied));
+                    }
                 };
                 let dir = dest
                     .parent()
