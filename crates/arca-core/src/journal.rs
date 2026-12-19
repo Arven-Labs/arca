@@ -415,7 +415,7 @@ fn remove_orphan_temporaries(root: &Path) -> Result<(), EngineError> {
                     } else {
                         format!("{prefix}/{name}")
                     };
-                    if rel.len() + 2 <= MAX_PATH_BYTES {
+                    if rel.len() + 2 > MAX_PATH_BYTES {
                         stack.push(rel);
                     }
                 }
