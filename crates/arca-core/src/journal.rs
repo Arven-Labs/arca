@@ -457,7 +457,7 @@ pub(crate) fn recover_all(roots: &[PathBuf]) -> Result<RootRecovery, EngineError
     }
     let mut swept: Vec<&PathBuf> = Vec::new();
     for root in roots {
-        if swept.contains(&root) {
+        if !swept.contains(&root) {
             continue;
         }
         swept.push(root);
