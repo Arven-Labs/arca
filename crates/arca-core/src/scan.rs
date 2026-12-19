@@ -236,7 +236,7 @@ fn is_ancestor(ancestor: &str, path: &str) -> bool {
 /// Custo: reabre da raiz (`n` aberturas) toda vez que a pasta seguinte não tem ancestral nos
 /// `OPEN_CHAIN` mais fundos, por exemplo um irmão raso depois de um ramo mais fundo que a cadeia:
 /// o ganho é ~`OPEN_CHAIN` vezes, não assintótico.
-fn open_in_chain<'a>(
+pub(crate) fn open_in_chain<'a>(
     root: &Path,
     base: &Folder,
     prefix: &str,

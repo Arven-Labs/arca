@@ -1819,12 +1819,24 @@ impl<S: BlobStore> Engine<S> {
 
     /// Recupera um `apply` interrompido nas pastas ligadas de `roots` (P-27): desfaz a troca
     /// pela metade, ou termina a que já valeu. Nunca sobrescreve nem apaga o que não bate com
-    /// o diário. Sem diário, não faz nada. Idempotente. Se não conseguir apagar um original de
-    /// lado já substituído (`unlink` ou `stat` com erro que não seja "não existe"), devolve
-    /// `CleanupBlocked` (ou `FolderBlocked`, se nem a pasta do destino abre, nas duas fases) e
-    /// **mantém todos os diários** (P-44): enquanto a causa durar, o `apply` e o `snapshot`
-    /// seguem recusando com `Interrupted`; o que já tinha ido para `kept` nesta tentativa fica
-    /// anotado no diário e volta a ser reportado quando o `recover` conseguir terminar (P-44 1).
+    /// o diário, **fora** os temporários órfãos do `write_atomic` (`.tmp-<16 hex minúsculo>`,
+    /// arquivo regular). Depois de recuperar as raízes, ainda sob a mesma trava, varre a árvore
+    /// inteira de cada raiz ligada e apaga esses temporários, com ou sem diário (P-44 5, P-25):
+    /// sem seguir link, ignorando nome não-UTF-8 (e pasta com esse nome), link, pasta e outros
+    /// tipos, e sem descer pasta cujo caminho relativo passe do teto do manifest
+    /// (`MAX_PATH_BYTES`). Se a varredura falhar (erro ao abrir, listar ou apagar), devolve
+    /// `Io(kind)` (P-44 (3): o Warden mostra o texto genérico) e **mantém os diários**, então a
+    /// próxima tentativa reporta de novo `kept`/`completed`; os temporários vêm antes de os
+    /// diários saírem, e a varredura para no primeiro erro. O `FileCredentialStore` do Warden
+    /// grava login com o mesmo `.tmp-<16 hex>` na raiz `secret` sem a trava da arca: a varredura
+    /// pode apagar esse temporário vivo, então o Warden precisa parar de usar esse nome (ou
+    /// pegar a trava/retentar) antes de subir o `rev`. Idempotente. Se não conseguir apagar um
+    /// original de lado já substituído (`unlink` ou `stat` com erro que não seja "não existe"),
+    /// devolve `CleanupBlocked` (ou `FolderBlocked`, se nem a pasta do destino abre, nas duas
+    /// fases) e **mantém todos os diários** (P-44): enquanto a causa durar, o `apply` e o
+    /// `snapshot` seguem recusando com `Interrupted`; o que já tinha ido para `kept` nesta
+    /// tentativa fica anotado no diário e volta a ser reportado quando o `recover` conseguir
+    /// terminar (P-44 1).
     pub async fn recover(&self, roots: &Roots) -> Result<Recovered, EngineError> {
         // pastas iguais em duas classes são uma raiz só: o mesmo diário não entra duas vezes
         // (P-46 a). Mantém a ordem das classes; só tira a repetição exata.
@@ -7194,6 +7206,51 @@ mod tests {
             Ok(Recovered::default())
         );
         assert_eq!(tree(&h.target), before);
+    }
+
+    #[tokio::test]
+    async fn recover_removes_orphan_temporaries_only_in_enabled_roots() {
+        let h = hist().await;
+        let config = h.rig.tmp.path().join("config");
+        fs::create_dir_all(&config).unwrap();
+        let vault_tmp = h.target.join(".tmp-0123456789abcdef");
+        let config_tmp = config.join(".tmp-fedcba9876543210");
+        fs::write(&vault_tmp, b"sobra").unwrap();
+        fs::write(&config_tmp, b"sobra").unwrap();
+        let eng = h.rig.engine("pc");
+
+        assert_eq!(
+            eng.recover(&vault_only(&h.target)).await,
+            Ok(Recovered::default())
+        );
+        assert!(!vault_tmp.exists());
+        assert_eq!(fs::read(&config_tmp).unwrap(), b"sobra");
+
+        let roots = Roots {
+            vault: Some(h.target.clone()),
+            config: Some(config.clone()),
+            secret: None,
+        };
+        assert_eq!(eng.recover(&roots).await, Ok(Recovered::default()));
+        assert!(!config_tmp.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recover_removes_temporaries_only_while_holding_the_folder_lock() {
+        let h = hist().await;
+        let tmp = h.target.join(".tmp-0123456789abcdef");
+        fs::write(&tmp, b"sobra").unwrap();
+        let eng = h.rig.engine("pc");
+        let roots = vault_only(&h.target);
+
+        let held = lock_roots(std::slice::from_ref(&h.target)).unwrap();
+        assert_eq!(eng.recover(&roots).await, Err(EngineError::Busy));
+        assert!(tmp.exists());
+        drop(held);
+
+        assert_eq!(eng.recover(&roots).await, Ok(Recovered::default()));
+        assert!(!tmp.exists());
     }
 
     #[tokio::test]

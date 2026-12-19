@@ -472,11 +472,17 @@ pub fn is_reserved_name(name: &str) -> bool {
     {
         return !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
     }
-    if let Some(hex) = name.strip_prefix(".tmp-") {
-        // o `write_atomic` sufixa 8 bytes aleatórios em hex minúsculo
-        return hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    }
-    false
+    is_temp_name(name)
+}
+
+/// Nome de temporário do `write_atomic`: `.tmp-` seguido de 16 hex minúsculos (8 bytes
+/// aleatórios). Reservado para o snapshot e o `apply`; é o que `recover` varre para apagar
+/// sobras de uma gravação interrompida (P-44 5, P-25).
+pub(crate) fn is_temp_name(name: &str) -> bool {
+    let Some(hex) = name.strip_prefix(".tmp-") else {
+        return false;
+    };
+    hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Desfaz o diário ao contrário, sem parar em erro. Um original que não pôde voltar (o destino

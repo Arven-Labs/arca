@@ -6,16 +6,18 @@
 //! `committed`: todos os arquivos já foram trocados, a recuperação só termina (apaga os
 //! originais postos de lado). A recuperação nunca confia no texto do diário para escolher um
 //! caminho e nunca sobrescreve nem apaga um arquivo cujo conteúdo não seja o que o diário
-//! espera.
+//! espera — a exceção é a varredura de temporários órfãos `.tmp-<16 hex>` regulares do
+//! `write_atomic`, que não têm diário e são apagados em toda a árvore (P-44 5).
 
 use crate::apply::{
-    absent_in, is_reserved_name, name_of, new_name, old_name, open_parent, remove_emptied_folders,
-    sha_in, Kind, Planned,
+    absent_in, is_reserved_name, is_temp_name, name_of, new_name, old_name, open_parent,
+    remove_emptied_folders, sha_in, Kind, Planned,
 };
-use crate::dirfd::{Folder, OpenError};
+use crate::dirfd::{Folder, ListedKind, OpenError};
 use crate::disk::write_atomic;
 use crate::engine::EngineError;
-use crate::manifest::{validate_path_shape, Hash32};
+use crate::manifest::{validate_path_shape, Hash32, MAX_PATH_BYTES};
+use crate::scan::open_in_chain;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -348,13 +350,96 @@ fn remove_aside(folder: &Folder, name: &str) -> Result<(), EngineError> {
     }
 }
 
+/// Apaga temporários órfãos do `write_atomic` (`.tmp-<16 hex minúsculo>`, arquivo regular) em
+/// toda a árvore de `root`, sem seguir link (P-44 5, P-25). O `recover` chama isto sob a trava
+/// das raízes, antes de remover os diários: se a varredura falhar, os diários ficam e a próxima
+/// tentativa reporta de novo `kept`/`completed` (a recuperação é idempotente). Um `.tmp-*` pode
+/// ter a versão antiga de um segredo (a classe `secret`), nunca entra no snapshot e não tem
+/// diário que o nomeie.
+///
+/// Percorre com os descritores em cadeia (`scan::open_in_chain`, no máximo `OPEN_CHAIN` pastas
+/// abertas) e uma pilha de caminhos relativos, como o `scan`: profundidade não estoura a pilha
+/// nem o `ulimit -n`. Só apaga arquivo regular com o nome exato, sem conferir dono, tamanho nem
+/// hash (é nome reservado da arca); link, pasta, FIFO e nome que não é UTF-8 ficam, e uma pasta
+/// com nome não-UTF-8 também não é descida (os temporários dentro dela ficam). Pasta cujo
+/// caminho relativo tem `rel.len() + 2 > MAX_PATH_BYTES` (o menor arquivo filho possível não
+/// cabe no manifest, o mesmo critério do `scan`) não é descida: o `apply`/`restore` não cria
+/// temporário ali (só o diário mora na raiz, que é visitada). Raiz ausente é pulada. Erro de
+/// abrir, listar ou apagar sobe como `Io(kind)` (P-44 (3): o texto do Warden é genérico) e para a
+/// varredura (as raízes seguintes e o restante da pasta ficam para a próxima chamada), mas os
+/// diários ainda não saíram; `NotFound` de uma pasta ou arquivo que sumiu no meio da varredura é
+/// pulado (inclusive de `list`: uma entrada sumindo depois do `readdir` deixa os outros `.tmp`
+/// daquela pasta para a chamada seguinte).
+///
+/// Limites: a conferência contra troca de pasta (`Folder::is_still_at` em `open_in_chain`) só vê
+/// o último componente do caminho relativo, e a pasta corrente pode ser renomeada entre `list` e
+/// `unlink` (o `unlink` age no fd, como no `scan`); fora do Unix o `Folder` é por caminho (P-46
+/// 10). **Escritor concorrente sem a trava da arca:** o Warden grava login OAuth com o mesmo
+/// nome `.tmp-<16 hex>` na raiz `secret` (`FileCredentialStore`/`write_login_atomically`), sem
+/// pegar a trava da pasta; a varredura pode apagar esse temporário vivo e fazer o `save`
+/// falhar. O Warden precisa deixar de usar esse nome (ou pegar a mesma trava/retentar) **antes
+/// de subir o `rev`** para um que tenha esta varredura.
+fn remove_orphan_temporaries(root: &Path) -> Result<(), EngineError> {
+    let base = match Folder::open_beneath(root, Path::new("")) {
+        Ok(base) => base,
+        Err(OpenError::NotAFolder) => return Err(EngineError::LocalChanges),
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotADirectory => {
+            return Err(EngineError::LocalChanges)
+        }
+        Err(OpenError::Io(e)) => return Err(io_error(e)),
+    };
+    let mut stack = vec![String::new()];
+    let mut chain: Vec<(String, Folder)> = Vec::new();
+    while let Some(prefix) = stack.pop() {
+        let folder = match open_in_chain(root, &base, &prefix, &mut chain) {
+            Ok(folder) => folder,
+            Err(OpenError::NotAFolder) => continue,
+            Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(OpenError::Io(e)) => return Err(io_error(e)),
+        };
+        let listed = match folder.list() {
+            Ok(listed) => listed,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io_error(e)),
+        };
+        for entry in listed {
+            let name = entry.name;
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            match entry.kind {
+                ListedKind::Folder => {
+                    let rel = if prefix.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{prefix}/{name}")
+                    };
+                    if rel.len() + 2 <= MAX_PATH_BYTES {
+                        stack.push(rel);
+                    }
+                }
+                ListedKind::File { .. } if is_temp_name(name) => match folder.unlink(name) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_error(e)),
+                },
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Recupera as raízes de `roots` (P-33 item 2). Lê **todos** os diários antes de tocar em
 /// qualquer raiz (um ilegível em qualquer uma recusa tudo) e decide por `apply`, não por raiz:
 /// o marcador `committed` só é gravado depois de **todos** os arquivos de **todas** as raízes
 /// estarem trocados, então se alguma raiz do `apply` o tem, todas terminam; senão, todas voltam.
 /// Se faltam raízes do `apply` entre as de `roots` e nenhuma tem o marcador, a que falta pode
 /// tê-lo: `IncompleteApply`, sem tocar em nada. Os diários só saem depois de **todas** as raízes
-/// recuperadas, para uma falha no meio poder ser refeita com a mesma decisão.
+/// recuperadas e de a varredura de temporários órfãos passar (P-44 5): uma falha na varredura
+/// mantém os diários, então a próxima tentativa reporta de novo `kept`/`completed` (idempotente);
+/// mesmo sem diário, `recover` varre e apaga `.tmp-<16 hex>` regulares.
 pub(crate) fn recover_all(roots: &[PathBuf]) -> Result<RootRecovery, EngineError> {
     let mut loaded = Vec::new();
     for root in roots {
@@ -369,6 +454,14 @@ pub(crate) fn recover_all(roots: &[PathBuf]) -> Result<RootRecovery, EngineError
         total.rolled_back += done.rolled_back;
         total.completed += done.completed;
         total.kept.extend(done.kept);
+    }
+    let mut swept: Vec<&PathBuf> = Vec::new();
+    for root in roots {
+        if swept.contains(&root) {
+            continue;
+        }
+        swept.push(root);
+        remove_orphan_temporaries(root)?;
     }
     for (root, _) in &loaded {
         Journal::remove(root);
@@ -417,10 +510,12 @@ fn decide_phases(loaded: &[(&PathBuf, Journal)]) -> Result<Vec<Phase>, EngineErr
 #[cfg(test)]
 pub(crate) fn recover_root(root: &Path) -> Result<Option<RootRecovery>, EngineError> {
     let Some(mut journal) = Journal::load(root)? else {
+        remove_orphan_temporaries(root)?;
         return Ok(None);
     };
     let phase = journal.phase;
     let recovery = recover_with(root, &mut journal, phase)?;
+    remove_orphan_temporaries(root)?;
     Journal::remove(root);
     Ok(Some(recovery))
 }
@@ -1153,11 +1248,13 @@ mod tests {
         assert!(!Journal::exists(&root));
     }
 
-    /// P-44 (2): o mesmo para uma pasta que não abre (sem permissão): nada de gravar o diário
-    /// pelo que um `Create` não tem a limpar.
+    /// P-44 (2) e (5): `Create` não tem original de lado a limpar, então a recuperação em si
+    /// não prende o diário. Com a varredura de temporários (P-44 5) rodando antes de o diário
+    /// sair, a pasta sem permissão faz o `recover` devolver `Io(PermissionDenied)` e o diário
+    /// fica; devolvida a permissão, a chamada seguinte termina e apaga o diário.
     #[cfg(unix)]
     #[test]
-    fn a_committed_create_whose_folder_cannot_be_opened_does_not_block_recovery() {
+    fn a_committed_create_whose_folder_cannot_be_opened_keeps_the_journal_while_unreadable() {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new();
         let root = dir.path().join("raiz");
@@ -1172,10 +1269,201 @@ mod tests {
         let result = recover_root(&root);
         fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
 
-        let r = result.unwrap().unwrap();
-        assert_eq!((r.rolled_back, r.completed), (0, 1));
+        assert_eq!(
+            result,
+            Err(EngineError::Io(io::ErrorKind::PermissionDenied))
+        );
+        assert!(Journal::exists(&root), "o diário devia ter ficado");
         assert_eq!(fs::read(root.join("sub/d.md")).unwrap(), b"D1");
+        let r = recover_root(&root).unwrap().unwrap();
+        assert_eq!((r.rolled_back, r.completed), (0, 1));
         assert!(!Journal::exists(&root));
+    }
+
+    // ---------- temporários órfãos do `write_atomic` (P-44 5, P-25) ----------
+
+    #[test]
+    fn recover_removes_orphan_temporaries_in_the_whole_tree_without_touching_other_names() {
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        fs::create_dir_all(root.join("sub/deep")).unwrap();
+        let removed = [
+            ".tmp-0123456789abcdef",
+            "sub/.tmp-fedcba9876543210",
+            "sub/deep/.tmp-0000000000000000",
+        ];
+        for rel in removed {
+            fs::write(root.join(rel), b"sobra").unwrap();
+        }
+        let kept = [
+            ".tmp-notes",
+            ".tmp-0123456789ABCDEF",
+            ".tmp-0123456789abcde",
+            ".tmp-0123456789abcdef0",
+            ".TMP-0123456789abcdef",
+            "ok.md",
+            "sub/outro.txt",
+        ];
+        for rel in kept {
+            fs::write(root.join(rel), rel.as_bytes()).unwrap();
+        }
+
+        assert_eq!(
+            recover_all(std::slice::from_ref(&root)),
+            Ok(RootRecovery::default())
+        );
+
+        for rel in removed {
+            assert!(!root.join(rel).exists(), "devia ter apagado {rel}");
+        }
+        for rel in kept {
+            assert_eq!(fs::read(root.join(rel)).unwrap(), rel.as_bytes(), "{rel}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recover_removes_only_regular_temporary_files_and_never_follows_links() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        let outside = dir.path().join("fora");
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("alvo.txt"), b"alvo").unwrap();
+        fs::write(outside.join(".tmp-bbbbbbbbbbbbbbbb"), b"fora").unwrap();
+        let regular = root.join(".tmp-0123456789abcdef");
+        fs::write(&regular, b"nosso").unwrap();
+        symlink(outside.join("alvo.txt"), root.join(".tmp-aaaaaaaaaaaaaaaa")).unwrap();
+        symlink(&outside, root.join("ligada")).unwrap();
+        fs::create_dir(root.join(".tmp-cccccccccccccccc")).unwrap();
+        fs::write(root.join(".tmp-cccccccccccccccc/x"), b"dentro").unwrap();
+        fs::write(root.join("real/.tmp-dddddddddddddddd"), b"nosso").unwrap();
+
+        assert_eq!(
+            recover_all(std::slice::from_ref(&root)),
+            Ok(RootRecovery::default())
+        );
+
+        assert!(!regular.exists());
+        assert!(!root.join("real/.tmp-dddddddddddddddd").exists());
+        assert!(fs::symlink_metadata(root.join(".tmp-aaaaaaaaaaaaaaaa")).is_ok());
+        assert!(fs::symlink_metadata(root.join("ligada")).is_ok());
+        assert_eq!(fs::read(outside.join("alvo.txt")).unwrap(), b"alvo");
+        assert_eq!(
+            fs::read(outside.join(".tmp-bbbbbbbbbbbbbbbb")).unwrap(),
+            b"fora"
+        );
+        assert_eq!(
+            fs::read(root.join(".tmp-cccccccccccccccc/x")).unwrap(),
+            b"dentro"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_temporary_that_cannot_be_removed_fails_recover_with_io_permission_denied() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let tmp = root.join("sub/.tmp-0123456789abcdef");
+        fs::write(&tmp, b"sobra").unwrap();
+        fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::remove_file(&tmp).is_ok() {
+            // rodando como root: a permissão não barra o unlink, o teste não prova nada
+            fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let first = recover_all(std::slice::from_ref(&root));
+        fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(first, Err(EngineError::Io(io::ErrorKind::PermissionDenied)));
+        assert!(tmp.exists());
+        assert_eq!(
+            recover_all(std::slice::from_ref(&root)),
+            Ok(RootRecovery::default())
+        );
+        assert!(!tmp.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_folder_fails_recover_with_io_permission_denied_and_keeps_the_temporary() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let tmp = root.join("sub/.tmp-0123456789abcdef");
+        fs::write(&tmp, b"sobra").unwrap();
+        fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(root.join("sub")).is_ok() {
+            // rodando como root: a permissão não barra a leitura, o teste não prova nada
+            fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let first = recover_all(std::slice::from_ref(&root));
+        fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(first, Err(EngineError::Io(io::ErrorKind::PermissionDenied)));
+        assert!(tmp.exists());
+        assert_eq!(
+            recover_all(std::slice::from_ref(&root)),
+            Ok(RootRecovery::default())
+        );
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn recover_removes_a_temporary_deeper_than_the_open_chain() {
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        let deep = (0..70).fold(root.clone(), |p, _| p.join("d"));
+        fs::create_dir_all(&deep).unwrap();
+        let tmp = deep.join(".tmp-0123456789abcdef");
+        fs::write(&tmp, b"sobra").unwrap();
+
+        assert_eq!(
+            recover_all(std::slice::from_ref(&root)),
+            Ok(RootRecovery::default())
+        );
+        assert!(!tmp.exists());
+        assert!(deep.exists());
+    }
+
+    /// P-44 (1) e (5): a varredura roda antes de o diário sair; se falhar, o diário fica com
+    /// `kept` e a chamada seguinte reporta o original guardado de novo. Antes da ordem nova, o
+    /// erro descartava `kept` e o diário já tinha sido apagado.
+    #[cfg(unix)]
+    #[test]
+    fn kept_survives_a_failed_sweep_and_is_reported_on_retry() {
+        use std::os::unix::fs::PermissionsExt;
+        let c = prepared();
+        let mut log = Vec::new();
+        commit(&mut log, &c.planned).unwrap();
+        drop(log);
+        fs::write(c.root.join("a.md"), b"editado").unwrap();
+        let target = kept_at(&c.root, b"A0");
+        fs::create_dir(c.root.join("bloqueada")).unwrap();
+        fs::set_permissions(c.root.join("bloqueada"), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(c.root.join("bloqueada")).is_ok() {
+            // rodando como root: a permissão não barra a abertura, o teste não prova nada
+            fs::set_permissions(c.root.join("bloqueada"), fs::Permissions::from_mode(0o700))
+                .unwrap();
+            return;
+        }
+
+        let first = recover_all(std::slice::from_ref(&c.root));
+        assert_eq!(first, Err(EngineError::Io(io::ErrorKind::PermissionDenied)));
+        assert!(Journal::exists(&c.root), "o diário devia ter ficado");
+        assert_eq!(fs::read(&target).unwrap(), b"A0");
+
+        fs::set_permissions(c.root.join("bloqueada"), fs::Permissions::from_mode(0o700)).unwrap();
+        let r = recover_all(std::slice::from_ref(&c.root)).unwrap();
+        assert_eq!(r.kept, vec![target.clone()]);
+        assert_eq!(r.rolled_back, 4);
+        assert!(target.exists());
+        assert!(!Journal::exists(&c.root));
     }
 
     /// P-44 (2): pular o `Create` bloqueado não pode pular as entradas seguintes do diário.
