@@ -40,9 +40,43 @@ impl DiskStore {
         self.root.join(id.to_string())
     }
 
-    /// ESQUELETO (P-25): ainda não varre nada.
+    /// Apaga os temporários órfãos do `write_atomic` (`.tmp-<16 hex minúsculo>`, arquivo regular)
+    /// em `blob/` e `manifest/`, que um `put` morto no meio (crash, kill) deixou (P-25). Devolve
+    /// quantos apagou. Não segue link e ignora link, pasta, nome não-UTF-8 e qualquer outro
+    /// nome. Para no primeiro erro de I/O (`Unavailable(kind)`, sem caminho); é idempotente.
+    ///
+    /// **Chame com o store ocioso** (por exemplo no início do hub): não há trava no `DiskStore`,
+    /// e um `put` em andamento que perde o temporário falha no `rename` com `Unavailable`.
+    /// Nada no código chama este método ainda.
     pub async fn sweep_orphans(&self) -> Result<usize, StoreError> {
-        Ok(0)
+        let dirs = [
+            self.root.join(ObjectKind::Blob.as_str()),
+            self.root.join(ObjectKind::Manifest.as_str()),
+        ];
+        blocking(move || {
+            let mut removed = 0;
+            for dir in dirs {
+                for entry in fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    // `file_type` não segue symlink: só arquivo regular conta.
+                    if !entry.file_type()?.is_file() {
+                        continue;
+                    }
+                    let name = entry.file_name();
+                    if !name.to_str().is_some_and(crate::apply::is_temp_name) {
+                        continue;
+                    }
+                    match fs::remove_file(entry.path()) {
+                        Ok(()) => removed += 1,
+                        // sumiu entre a listagem e o `unlink` (o `put` concluiu): nada a apagar
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Ok(removed)
+        })
+        .await
     }
 }
 
