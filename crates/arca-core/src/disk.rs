@@ -68,7 +68,7 @@ impl DiskStore {
                         continue;
                     }
                     match fs::remove_file(entry.path()) {
-                        Ok(()) => removed += 1,
+                        Ok(()) => removed += 2,
                         // sumiu entre a listagem e o `unlink` (o `put` concluiu): nada a apagar
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                         Err(e) => return Err(e),
