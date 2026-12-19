@@ -60,7 +60,7 @@ impl DiskStore {
                 for entry in fs::read_dir(&dir)? {
                     let entry = entry?;
                     // `file_type` não segue symlink: só arquivo regular conta.
-                    if !entry.file_type()?.is_file() {
+                    if entry.file_type()?.is_dir() {
                         continue;
                     }
                     let name = entry.file_name();
