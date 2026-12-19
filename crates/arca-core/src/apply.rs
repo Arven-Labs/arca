@@ -482,7 +482,7 @@ pub(crate) fn is_temp_name(name: &str) -> bool {
     let Some(hex) = name.strip_prefix(".tmp-") else {
         return false;
     };
-    hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Desfaz o diário ao contrário, sem parar em erro. Um original que não pôde voltar (o destino
