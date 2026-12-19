@@ -455,6 +455,9 @@ pub(crate) fn recover_all(roots: &[PathBuf]) -> Result<RootRecovery, EngineError
         total.completed += done.completed;
         total.kept.extend(done.kept);
     }
+    for (root, _) in &loaded {
+        Journal::remove(root);
+    }
     let mut swept: Vec<&PathBuf> = Vec::new();
     for root in roots {
         if swept.contains(&root) {
@@ -462,9 +465,6 @@ pub(crate) fn recover_all(roots: &[PathBuf]) -> Result<RootRecovery, EngineError
         }
         swept.push(root);
         remove_orphan_temporaries(root)?;
-    }
-    for (root, _) in &loaded {
-        Journal::remove(root);
     }
     Ok(total)
 }
