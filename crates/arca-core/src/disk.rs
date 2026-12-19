@@ -39,6 +39,11 @@ impl DiskStore {
     fn path_of(&self, id: &ObjectId) -> PathBuf {
         self.root.join(id.to_string())
     }
+
+    /// ESQUELETO (P-25): ainda não varre nada.
+    pub async fn sweep_orphans(&self) -> Result<usize, StoreError> {
+        Ok(0)
+    }
 }
 
 impl BlobStore for DiskStore {
@@ -719,6 +724,136 @@ mod tests {
         assert!(n
             .iter()
             .all(|name| name.len() == 64 && !name.starts_with('.')));
+    }
+
+    // ---------- varredura de temporários órfãos (P-25) ----------
+
+    const ORPHAN: &str = ".tmp-0123456789abcdef";
+
+    #[tokio::test]
+    async fn sweep_removes_orphan_temporaries_of_both_kinds_and_keeps_objects() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let (id, bytes) = obj(ObjectKind::Blob, b"real");
+        s.put(&id, &bytes).await.unwrap();
+        let blob = s.root().join("blob");
+        let manifest = s.root().join("manifest");
+        std::fs::write(blob.join(ORPHAN), b"x").unwrap();
+        std::fs::write(manifest.join(".tmp-ffffffffffffffff"), b"x").unwrap();
+        // premissa: os órfãos existem antes da varredura
+        assert!(blob.join(ORPHAN).exists());
+        assert!(manifest.join(".tmp-ffffffffffffffff").exists());
+
+        assert_eq!(s.sweep_orphans().await, Ok(2));
+
+        assert_eq!(names(&blob), [hex_of(ObjectKind::Blob, b"real")]);
+        assert!(names(&manifest).is_empty());
+        assert_eq!(s.get(&id).await, Ok(Some(bytes)));
+    }
+
+    #[tokio::test]
+    async fn sweep_is_idempotent() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        std::fs::write(s.root().join("blob").join(ORPHAN), b"x").unwrap();
+        assert_eq!(s.sweep_orphans().await, Ok(1));
+        assert_eq!(s.sweep_orphans().await, Ok(0));
+    }
+
+    #[tokio::test]
+    async fn sweep_leaves_names_that_are_not_exactly_a_temporary() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        let keep = [
+            ".tmp-notes",
+            ".tmp-0123456789abcde",
+            ".tmp-0123456789abcdef0",
+            ".tmp-0123456789ABCDEF",
+            ".arca-new-x",
+            "tmp-0123456789abcdef",
+        ];
+        for name in keep {
+            std::fs::write(blob.join(name), b"x").unwrap();
+        }
+        // um órfão de verdade ao lado: a varredura rodou
+        std::fs::write(blob.join(ORPHAN), b"x").unwrap();
+        assert_eq!(s.sweep_orphans().await, Ok(1));
+        let mut expected: Vec<String> = keep.iter().map(|n| (*n).to_string()).collect();
+        expected.sort();
+        assert_eq!(names(&blob), expected);
+    }
+
+    #[tokio::test]
+    async fn sweep_leaves_a_folder_with_the_name_of_a_temporary() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        std::fs::create_dir(blob.join(ORPHAN)).unwrap();
+        std::fs::write(blob.join(ORPHAN).join("dentro"), b"x").unwrap();
+        std::fs::write(blob.join(".tmp-ffffffffffffffff"), b"x").unwrap();
+        assert_eq!(s.sweep_orphans().await, Ok(1));
+        assert_eq!(names(&blob), [ORPHAN]);
+        assert!(blob.join(ORPHAN).join("dentro").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sweep_leaves_a_symlink_with_the_name_of_a_temporary() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        let outside = tmp.path().join("fora");
+        std::fs::write(&outside, b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, blob.join(ORPHAN)).unwrap();
+        std::fs::write(blob.join(".tmp-ffffffffffffffff"), b"x").unwrap();
+        assert_eq!(s.sweep_orphans().await, Ok(1));
+        assert!(std::fs::symlink_metadata(blob.join(ORPHAN))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(outside.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sweep_of_an_unreadable_folder_fails_without_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let manifest = s.root().join("manifest");
+        std::fs::write(s.root().join("blob").join(ORPHAN), b"x").unwrap();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&manifest).is_ok() {
+            // rodando como root: permissão não barra a leitura, o teste não prova nada
+            std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let result = s.sweep_orphans().await;
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            result,
+            Err(StoreError::Unavailable(ErrorKind::PermissionDenied))
+        );
+        let text = format!("{result:?}");
+        assert!(
+            !text.contains("arca-test") && !text.contains("store"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_of_a_missing_folder_fails_without_the_path() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        std::fs::remove_dir_all(s.root().join("blob")).unwrap();
+        let err = s.sweep_orphans().await.unwrap_err();
+        let text = format!("{err} {err:?}");
+        assert!(matches!(err, StoreError::Unavailable(_)), "{text}");
+        assert!(
+            !text.contains("arca-test") && !text.contains("store"),
+            "{text}"
+        );
     }
 
     #[tokio::test]
