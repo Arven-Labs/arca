@@ -1819,15 +1819,24 @@ impl<S: BlobStore> Engine<S> {
 
     /// Recupera um `apply` interrompido nas pastas ligadas de `roots` (P-27): desfaz a troca
     /// pela metade, ou termina a que já valeu. Nunca sobrescreve nem apaga o que não bate com
-    /// o diário. Sem diário, só varre as raízes ligadas e apaga os temporários órfãos do
-    /// `write_atomic` (`.tmp-<16 hex minúsculo>`, arquivo regular, em toda a árvore, sem seguir
-    /// link; P-44 5): se um não puder ser listado ou apagado, devolve `Io(kind)` (P-44 (3)).
-    /// Idempotente. Se não conseguir apagar um original de
-    /// lado já substituído (`unlink` ou `stat` com erro que não seja "não existe"), devolve
-    /// `CleanupBlocked` (ou `FolderBlocked`, se nem a pasta do destino abre, nas duas fases) e
-    /// **mantém todos os diários** (P-44): enquanto a causa durar, o `apply` e o `snapshot`
-    /// seguem recusando com `Interrupted`; o que já tinha ido para `kept` nesta tentativa fica
-    /// anotado no diário e volta a ser reportado quando o `recover` conseguir terminar (P-44 1).
+    /// o diário, **fora** os temporários órfãos do `write_atomic` (`.tmp-<16 hex minúsculo>`,
+    /// arquivo regular). Depois de recuperar as raízes, ainda sob a mesma trava, varre a árvore
+    /// inteira de cada raiz ligada e apaga esses temporários, com ou sem diário (P-44 5, P-25):
+    /// sem seguir link, ignorando nome não-UTF-8 (e pasta com esse nome), link, pasta e outros
+    /// tipos, e sem descer pasta cujo caminho relativo passe do teto do manifest
+    /// (`MAX_PATH_BYTES`). Se a varredura falhar (erro ao abrir, listar ou apagar), devolve
+    /// `Io(kind)` (P-44 (3): o Warden mostra o texto genérico) e **mantém os diários**, então a
+    /// próxima tentativa reporta de novo `kept`/`completed`; os temporários vêm antes de os
+    /// diários saírem, e a varredura para no primeiro erro. O `FileCredentialStore` do Warden
+    /// grava login com o mesmo `.tmp-<16 hex>` na raiz `secret` sem a trava da arca: a varredura
+    /// pode apagar esse temporário vivo, então o Warden precisa parar de usar esse nome (ou
+    /// pegar a trava/retentar) antes de subir o `rev`. Idempotente. Se não conseguir apagar um
+    /// original de lado já substituído (`unlink` ou `stat` com erro que não seja "não existe"),
+    /// devolve `CleanupBlocked` (ou `FolderBlocked`, se nem a pasta do destino abre, nas duas
+    /// fases) e **mantém todos os diários** (P-44): enquanto a causa durar, o `apply` e o
+    /// `snapshot` seguem recusando com `Interrupted`; o que já tinha ido para `kept` nesta
+    /// tentativa fica anotado no diário e volta a ser reportado quando o `recover` conseguir
+    /// terminar (P-44 1).
     pub async fn recover(&self, roots: &Roots) -> Result<Recovered, EngineError> {
         // pastas iguais em duas classes são uma raiz só: o mesmo diário não entra duas vezes
         // (P-46 a). Mantém a ordem das classes; só tira a repetição exata.

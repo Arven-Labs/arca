@@ -6,7 +6,8 @@
 //! `committed`: todos os arquivos já foram trocados, a recuperação só termina (apaga os
 //! originais postos de lado). A recuperação nunca confia no texto do diário para escolher um
 //! caminho e nunca sobrescreve nem apaga um arquivo cujo conteúdo não seja o que o diário
-//! espera.
+//! espera — a exceção é a varredura de temporários órfãos `.tmp-<16 hex>` regulares do
+//! `write_atomic`, que não têm diário e são apagados em toda a árvore (P-44 5).
 
 use crate::apply::{
     absent_in, is_reserved_name, is_temp_name, name_of, new_name, old_name, open_parent,
@@ -351,22 +352,41 @@ fn remove_aside(folder: &Folder, name: &str) -> Result<(), EngineError> {
 
 /// Apaga temporários órfãos do `write_atomic` (`.tmp-<16 hex minúsculo>`, arquivo regular) em
 /// toda a árvore de `root`, sem seguir link (P-44 5, P-25). O `recover` chama isto sob a trava
-/// das raízes, depois de recuperar os diários: um `.tmp-*` pode ter a versão antiga de um
-/// segredo (a classe `secret`), nunca entra no snapshot e não tem diário que o nomeie.
+/// das raízes, antes de remover os diários: se a varredura falhar, os diários ficam e a próxima
+/// tentativa reporta de novo `kept`/`completed` (a recuperação é idempotente). Um `.tmp-*` pode
+/// ter a versão antiga de um segredo (a classe `secret`), nunca entra no snapshot e não tem
+/// diário que o nomeie.
 ///
 /// Percorre com os descritores em cadeia (`scan::open_in_chain`, no máximo `OPEN_CHAIN` pastas
 /// abertas) e uma pilha de caminhos relativos, como o `scan`: profundidade não estoura a pilha
-/// nem o `ulimit -n`. Só apaga arquivo regular com o nome exato; link, pasta, FIFO e nome que não
-/// é UTF-8 ficam. Pasta cujo caminho relativo passaria de `MAX_PATH_BYTES` (o teto do manifest,
-/// o mesmo do `scan`) não é descida: o `apply`/`restore` não cria temporário ali (só o diário
-/// mora na raiz, que é visitada). Raiz ausente é pulada. Erro de abrir, listar ou apagar sobe
-/// como `Io(kind)` (P-44 (3): o texto do Warden é genérico); `NotFound` de uma pasta ou arquivo
-/// que sumiu no meio da varredura é pulado.
+/// nem o `ulimit -n`. Só apaga arquivo regular com o nome exato, sem conferir dono, tamanho nem
+/// hash (é nome reservado da arca); link, pasta, FIFO e nome que não é UTF-8 ficam, e uma pasta
+/// com nome não-UTF-8 também não é descida (os temporários dentro dela ficam). Pasta cujo
+/// caminho relativo tem `rel.len() + 2 > MAX_PATH_BYTES` (o menor arquivo filho possível não
+/// cabe no manifest, o mesmo critério do `scan`) não é descida: o `apply`/`restore` não cria
+/// temporário ali (só o diário mora na raiz, que é visitada). Raiz ausente é pulada. Erro de
+/// abrir, listar ou apagar sobe como `Io(kind)` (P-44 (3): o texto do Warden é genérico) e para a
+/// varredura (as raízes seguintes e o restante da pasta ficam para a próxima chamada), mas os
+/// diários ainda não saíram; `NotFound` de uma pasta ou arquivo que sumiu no meio da varredura é
+/// pulado (inclusive de `list`: uma entrada sumindo depois do `readdir` deixa os outros `.tmp`
+/// daquela pasta para a chamada seguinte).
+///
+/// Limites: a conferência contra troca de pasta (`Folder::is_still_at` em `open_in_chain`) só vê
+/// o último componente do caminho relativo, e a pasta corrente pode ser renomeada entre `list` e
+/// `unlink` (o `unlink` age no fd, como no `scan`); fora do Unix o `Folder` é por caminho (P-46
+/// 10). **Escritor concorrente sem a trava da arca:** o Warden grava login OAuth com o mesmo
+/// nome `.tmp-<16 hex>` na raiz `secret` (`FileCredentialStore`/`write_login_atomically`), sem
+/// pegar a trava da pasta; a varredura pode apagar esse temporário vivo e fazer o `save`
+/// falhar. O Warden precisa deixar de usar esse nome (ou pegar a mesma trava/retentar) **antes
+/// de subir o `rev`** para um que tenha esta varredura.
 fn remove_orphan_temporaries(root: &Path) -> Result<(), EngineError> {
     let base = match Folder::open_beneath(root, Path::new("")) {
         Ok(base) => base,
         Err(OpenError::NotAFolder) => return Err(EngineError::LocalChanges),
         Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotADirectory => {
+            return Err(EngineError::LocalChanges)
+        }
         Err(OpenError::Io(e)) => return Err(io_error(e)),
     };
     let mut stack = vec![String::new()];
@@ -417,9 +437,9 @@ fn remove_orphan_temporaries(root: &Path) -> Result<(), EngineError> {
 /// estarem trocados, então se alguma raiz do `apply` o tem, todas terminam; senão, todas voltam.
 /// Se faltam raízes do `apply` entre as de `roots` e nenhuma tem o marcador, a que falta pode
 /// tê-lo: `IncompleteApply`, sem tocar em nada. Os diários só saem depois de **todas** as raízes
-/// recuperadas, para uma falha no meio poder ser refeita com a mesma decisão. Depois de os
-/// diários saírem, limpa os temporários órfãos das raízes (P-44 5): mesmo sem diário, `recover`
-/// varre e apaga `.tmp-<16 hex>` regulares.
+/// recuperadas e de a varredura de temporários órfãos passar (P-44 5): uma falha na varredura
+/// mantém os diários, então a próxima tentativa reporta de novo `kept`/`completed` (idempotente);
+/// mesmo sem diário, `recover` varre e apaga `.tmp-<16 hex>` regulares.
 pub(crate) fn recover_all(roots: &[PathBuf]) -> Result<RootRecovery, EngineError> {
     let mut loaded = Vec::new();
     for root in roots {
@@ -435,9 +455,6 @@ pub(crate) fn recover_all(roots: &[PathBuf]) -> Result<RootRecovery, EngineError
         total.completed += done.completed;
         total.kept.extend(done.kept);
     }
-    for (root, _) in &loaded {
-        Journal::remove(root);
-    }
     let mut swept: Vec<&PathBuf> = Vec::new();
     for root in roots {
         if swept.contains(&root) {
@@ -445,6 +462,9 @@ pub(crate) fn recover_all(roots: &[PathBuf]) -> Result<RootRecovery, EngineError
         }
         swept.push(root);
         remove_orphan_temporaries(root)?;
+    }
+    for (root, _) in &loaded {
+        Journal::remove(root);
     }
     Ok(total)
 }
@@ -495,8 +515,8 @@ pub(crate) fn recover_root(root: &Path) -> Result<Option<RootRecovery>, EngineEr
     };
     let phase = journal.phase;
     let recovery = recover_with(root, &mut journal, phase)?;
-    Journal::remove(root);
     remove_orphan_temporaries(root)?;
+    Journal::remove(root);
     Ok(Some(recovery))
 }
 
@@ -1228,13 +1248,13 @@ mod tests {
         assert!(!Journal::exists(&root));
     }
 
-    /// P-44 (2) e (5): `Create` não tem original de lado a limpar, então a pasta sem permissão
-    /// não prende o diário. Com a varredura de temporários (P-44 5), o `recover` devolve
-    /// `Io(PermissionDenied)` por não conseguir abrir a pasta, mas o diário já saiu e o arquivo
-    /// fica onde estava; devolvida a permissão, a chamada seguinte passa.
+    /// P-44 (2) e (5): `Create` não tem original de lado a limpar, então a recuperação em si
+    /// não prende o diário. Com a varredura de temporários (P-44 5) rodando antes de o diário
+    /// sair, a pasta sem permissão faz o `recover` devolver `Io(PermissionDenied)` e o diário
+    /// fica; devolvida a permissão, a chamada seguinte termina e apaga o diário.
     #[cfg(unix)]
     #[test]
-    fn a_committed_create_whose_folder_cannot_be_opened_does_not_keep_the_journal() {
+    fn a_committed_create_whose_folder_cannot_be_opened_keeps_the_journal_while_unreadable() {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new();
         let root = dir.path().join("raiz");
@@ -1253,9 +1273,11 @@ mod tests {
             result,
             Err(EngineError::Io(io::ErrorKind::PermissionDenied))
         );
+        assert!(Journal::exists(&root), "o diário devia ter ficado");
         assert_eq!(fs::read(root.join("sub/d.md")).unwrap(), b"D1");
+        let r = recover_root(&root).unwrap().unwrap();
+        assert_eq!((r.rolled_back, r.completed), (0, 1));
         assert!(!Journal::exists(&root));
-        assert_eq!(recover_root(&root), Ok(None));
     }
 
     // ---------- temporários órfãos do `write_atomic` (P-44 5, P-25) ----------
@@ -1407,6 +1429,41 @@ mod tests {
         );
         assert!(!tmp.exists());
         assert!(deep.exists());
+    }
+
+    /// P-44 (1) e (5): a varredura roda antes de o diário sair; se falhar, o diário fica com
+    /// `kept` e a chamada seguinte reporta o original guardado de novo. Antes da ordem nova, o
+    /// erro descartava `kept` e o diário já tinha sido apagado.
+    #[cfg(unix)]
+    #[test]
+    fn kept_survives_a_failed_sweep_and_is_reported_on_retry() {
+        use std::os::unix::fs::PermissionsExt;
+        let c = prepared();
+        let mut log = Vec::new();
+        commit(&mut log, &c.planned).unwrap();
+        drop(log);
+        fs::write(c.root.join("a.md"), b"editado").unwrap();
+        let target = kept_at(&c.root, b"A0");
+        fs::create_dir(c.root.join("bloqueada")).unwrap();
+        fs::set_permissions(c.root.join("bloqueada"), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(c.root.join("bloqueada")).is_ok() {
+            // rodando como root: a permissão não barra a abertura, o teste não prova nada
+            fs::set_permissions(c.root.join("bloqueada"), fs::Permissions::from_mode(0o700))
+                .unwrap();
+            return;
+        }
+
+        let first = recover_root(&c.root);
+        assert_eq!(first, Err(EngineError::Io(io::ErrorKind::PermissionDenied)));
+        assert!(Journal::exists(&c.root), "o diário devia ter ficado");
+        assert_eq!(fs::read(&target).unwrap(), b"A0");
+
+        fs::set_permissions(c.root.join("bloqueada"), fs::Permissions::from_mode(0o700)).unwrap();
+        let r = recover_root(&c.root).unwrap().unwrap();
+        assert_eq!(r.kept, vec![target.clone()]);
+        assert_eq!(r.rolled_back, 4);
+        assert!(target.exists());
+        assert!(!Journal::exists(&c.root));
     }
 
     /// P-44 (2): pular o `Create` bloqueado não pode pular as entradas seguintes do diário.
