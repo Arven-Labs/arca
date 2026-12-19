@@ -42,8 +42,9 @@ impl DiskStore {
 
     /// Apaga os temporários órfãos do `write_atomic` (`.tmp-<16 hex minúsculo>`, arquivo regular)
     /// em `blob/` e `manifest/`, que um `put` morto no meio (crash, kill) deixou (P-25). Devolve
-    /// quantos apagou. Não segue link e ignora link, pasta, nome não-UTF-8 e qualquer outro
-    /// nome. Para no primeiro erro de I/O (`Unavailable(kind)`, sem caminho); é idempotente.
+    /// quantos apagou. Não segue link nas entradas (ignora link, pasta, nome não-UTF-8 e qualquer
+    /// outro nome), mas `blob/` e `manifest/` que sejam link são seguidos, como no `put` e no
+    /// `get`. Para no primeiro erro de I/O (`Unavailable(kind)`, sem caminho); é idempotente.
     ///
     /// **Chame com o store ocioso** (por exemplo no início do hub): não há trava no `DiskStore`,
     /// e um `put` em andamento que perde o temporário falha no `rename` com `Unavailable`.
@@ -805,6 +806,10 @@ mod tests {
             ".tmp-0123456789abcdef0",
             ".tmp-0123456789ABCDEF",
             ".arca-new-x",
+            ".arca-new-1",
+            ".arca-old-1",
+            ".arca-kept-0123456789abcdef",
+            ".tmp-0123456789abcdeg",
             "tmp-0123456789abcdef",
         ];
         for name in keep {
@@ -883,7 +888,7 @@ mod tests {
         std::fs::remove_dir_all(s.root().join("blob")).unwrap();
         let err = s.sweep_orphans().await.unwrap_err();
         let text = format!("{err} {err:?}");
-        assert!(matches!(err, StoreError::Unavailable(_)), "{text}");
+        assert_eq!(err, StoreError::Unavailable(ErrorKind::NotFound), "{text}");
         assert!(
             !text.contains("arca-test") && !text.contains("store"),
             "{text}"
