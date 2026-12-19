@@ -64,7 +64,7 @@ impl DiskStore {
                         continue;
                     }
                     let name = entry.file_name();
-                    if !name.to_str().is_some_and(crate::apply::is_temp_name) {
+                    if !name.to_str().is_some_and(|n| n.starts_with(".tmp-")) {
                         continue;
                     }
                     match fs::remove_file(entry.path()) {
