@@ -2,6 +2,14 @@
 
 Mais recente no topo.
 
+### 2026-12-19 — Sessão 217 (individual, P-44: ramo `keep()` "outro conteúdo" fechado como limite aceito + docstring de `Interrupted`; só comentário e registro)
+
+- **Decisão do dono (2026-12-19, chat):** "segue a recomendação" na abertura. Escolhi o ramo `keep()` com `.arca-kept-<sha16>` de outro conteúdo (P-44); recomendei a opção A (`recover` recusa). Ao ler o Warden antes de planejar, **a premissa da A caiu**: o ramo não é silencioso (o caminho do `.arca-old-<n>` volta em `Recovered.kept`, `journal.rs:~819-823`, e o Warden o conta em `recovered_kept`, `arca_sync.rs:811-817`). Em pergunta de opção, o dono escolheu **"Só registrar + docstring (Recomendado)"**. Descartadas: A (troca o bloqueio latente por parada imediata do sync, erro só com `kind`) e B (nome alternativo, mexe em `is_reserved_name`, `Journal::load`, `kept::list`, quebra o binário antigo).
+- **Feito:** docstring de `EngineError::Interrupted` (`engine.rs`) cita `CleanupBlocked`, `FolderBlocked` e `Io` da varredura; `PENDING.md` P-44 riscou a descrição "lacuna silenciosa" (errado, medido nesta sessão), registrou o limite e a decisão. Nenhuma linha de código mudou; sem testes novos, sem rodada vermelha nem mutações (não há comportamento novo).
+- **Não verificado:** nada compilado na VM além do `cargo fmt --check`; "`list_kept`/`clear_kept` só olham `.arca-kept-*`" vem da docstring de `Engine::list_kept` (`engine.rs:~2026`), não de leitura de `kept.rs`; o texto do Warden para o `apply` de mesmo `n` (`Io(AlreadyExists)` genérico) não foi medido.
+- **Próximo (fonte lida: PENDING P-44):** P-44 segue aberto no Warden (bump do `rev` com `FolderBlocked`/`CleanupBlocked`/`Io` e o `.tmp-<hex>` vivo do `FileCredentialStore`); P-25 em `DiskStore`, diretório de conflitos e retry de `restore`.
+- **Produto da vez (anchor):** nada; manutenção do arca.
+
 ### 2026-12-19 — Sessão 216 (individual, P-44 (5): `recover` varre e apaga `.tmp-<16 hex>` órfãos sob as raízes ligadas; arca#685)
 
 - **Decisão do dono (2026-12-18/19, chat):** "segue a recomendação" na abertura (sessão individual); escolhi a fatia única P-44 (5) `.tmp-<hex>` (P-25), por leitura de `journal.rs`/`scan.rs`/`engine.rs`. Em perguntas de opção: **"Árvore completa (Recomendado)"** para a varredura e **"Devolver Io(kind) (Recomendado)"** para erro de abrir/listar/apagar. Depois do `security-auditor`, sobre o `.tmp-<16 hex>` vivo que o Warden grava na raiz `secret` sem a trava da arca: **"Registrar limite e exigir ajuste no Warden (Recomendado)"**. Descartadas: só raiz + pastas do diário, árvore só com diário, melhor esforço, `CleanupBlocked` (o texto do Warden fala em `.arca-old`), idade mínima de 1 h e ajustar o Warden agora.
