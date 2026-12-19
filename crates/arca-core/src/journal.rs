@@ -1453,13 +1453,13 @@ mod tests {
             return;
         }
 
-        let first = recover_root(&c.root);
+        let first = recover_all(std::slice::from_ref(&c.root));
         assert_eq!(first, Err(EngineError::Io(io::ErrorKind::PermissionDenied)));
         assert!(Journal::exists(&c.root), "o diário devia ter ficado");
         assert_eq!(fs::read(&target).unwrap(), b"A0");
 
         fs::set_permissions(c.root.join("bloqueada"), fs::Permissions::from_mode(0o700)).unwrap();
-        let r = recover_root(&c.root).unwrap().unwrap();
+        let r = recover_all(std::slice::from_ref(&c.root)).unwrap();
         assert_eq!(r.kept, vec![target.clone()]);
         assert_eq!(r.rolled_back, 4);
         assert!(target.exists());
