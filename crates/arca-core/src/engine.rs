@@ -232,7 +232,9 @@ pub enum EngineError {
     /// Há um diário de `apply` numa pasta de classe: um `apply` anterior foi interrompido no
     /// meio da troca de arquivos, ou terminou a troca mas não conseguiu apagar um original de
     /// lado (`.arca-old-<n>`, P-44) e deixou o diário `committed` para o `recover` terminar
-    /// (se o `recover` também não conseguir apagá-lo, devolve `CleanupBlocked`).
+    /// (se o `recover` também não conseguir apagá-lo, devolve `CleanupBlocked`; se nem a pasta de
+    /// um destino abre, `FolderBlocked`; se a varredura de `.tmp-<16 hex>` falha, `Io`: nos três
+    /// casos o diário fica e o `apply` seguinte volta a dar `Interrupted`).
     /// Nada foi lido nem escrito; chame `Engine::recover` antes.
     #[error("an interrupted apply left a journal; run recover first")]
     Interrupted,
