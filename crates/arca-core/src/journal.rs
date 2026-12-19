@@ -419,11 +419,9 @@ fn remove_orphan_temporaries(root: &Path) -> Result<(), EngineError> {
                         stack.push(rel);
                     }
                 }
-                ListedKind::File { .. } if is_temp_name(name) => match folder.unlink(name) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(io_error(e)),
-                },
+                ListedKind::File { .. } if is_temp_name(name) => {
+                    let _ = folder.unlink(name);
+                }
                 _ => {}
             }
         }
