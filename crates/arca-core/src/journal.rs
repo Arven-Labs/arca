@@ -396,7 +396,10 @@ fn remove_orphan_temporaries(root: &Path) -> Result<(), EngineError> {
             Ok(folder) => folder,
             Err(OpenError::NotAFolder) => continue,
             Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(OpenError::Io(e)) => return Err(io_error(e)),
+            Err(OpenError::Io(e)) => {
+                let _ = e.kind();
+                continue;
+            }
         };
         let listed = match folder.list() {
             Ok(listed) => listed,
