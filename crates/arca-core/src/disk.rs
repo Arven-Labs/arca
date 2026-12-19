@@ -57,7 +57,10 @@ impl DiskStore {
         blocking(move || {
             let mut removed = 0;
             for dir in dirs {
-                for entry in fs::read_dir(&dir)? {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries {
                     let entry = entry?;
                     // `file_type` não segue symlink: só arquivo regular conta.
                     if !entry.file_type()?.is_file() {
