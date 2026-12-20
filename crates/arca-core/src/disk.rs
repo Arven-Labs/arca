@@ -47,18 +47,22 @@ impl DiskStore {
     /// outro nome), mas `blob/` e `manifest/` que sejam link são seguidos, como no `put` e no
     /// `get`. Para no primeiro erro de I/O (`Unavailable(kind)`, sem caminho); é idempotente.
     ///
-    /// **Chame com o store ocioso** (por exemplo no início do hub): não há trava no `DiskStore`,
-    /// e um `put` em andamento que perde o temporário falha no `rename` com `Unavailable`.
-    /// Nada no código chama este método ainda.
+    /// Só apaga o temporário com idade (agora menos o mtime) **igual ou maior** que `min_age`:
+    /// um `put` em andamento grava o temporário de uma vez e o move em seguida, então ele vive
+    /// de milissegundos a segundos, e uma `min_age` de minutos deixa o método seguro com o store
+    /// em uso, sem trava (o Warden abre o `DiskStore` por pedido). `min_age` zero apaga todos
+    /// (só com o store parado). Temporário com mtime no futuro (o relógio andou para trás) não
+    /// é apagado; erro ao ler o mtime vira `Unavailable(kind)`. Nada no código chama este método
+    /// ainda.
     pub async fn sweep_orphans(&self, min_age: Duration) -> Result<usize, StoreError> {
         self.sweep_orphans_at(SystemTime::now(), min_age).await
     }
 
-    /// ESQUELETO (P-25): ainda ignora `now` e `min_age`.
+    /// O corpo de `sweep_orphans` com o relógio como parâmetro, para os testes fixarem o instante.
     async fn sweep_orphans_at(
         &self,
-        _now: SystemTime,
-        _min_age: Duration,
+        now: SystemTime,
+        min_age: Duration,
     ) -> Result<usize, StoreError> {
         let dirs = [
             self.root.join(ObjectKind::Blob.as_str()),
@@ -75,6 +79,17 @@ impl DiskStore {
                     }
                     let name = entry.file_name();
                     if !name.to_str().is_some_and(crate::apply::is_temp_name) {
+                        continue;
+                    }
+                    // `DirEntry::metadata` também não segue link.
+                    let modified = match entry.metadata().and_then(|m| m.modified()) {
+                        Ok(modified) => modified,
+                        // sumiu entre a listagem e a leitura (o `put` concluiu): nada a apagar
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    };
+                    // mtime no futuro (`Err`): o relógio andou para trás; fica
+                    if !now.duration_since(modified).is_ok_and(|age| age >= min_age) {
                         continue;
                     }
                     match fs::remove_file(entry.path()) {
