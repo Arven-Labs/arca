@@ -70,7 +70,8 @@ impl DiskStore {
     /// concluiu entre a listagem e a leitura: nada a apagar). Nada no código chama este método
     /// ainda.
     pub async fn sweep_orphans(&self, min_age: Duration) -> Result<usize, StoreError> {
-        self.sweep_orphans_at(SystemTime::now(), min_age).await
+        self.sweep_orphans_at(SystemTime::now(), min_age.min(Duration::ZERO))
+            .await
     }
 
     /// O corpo de `sweep_orphans` com o relógio como parâmetro, para os testes fixarem o instante.
