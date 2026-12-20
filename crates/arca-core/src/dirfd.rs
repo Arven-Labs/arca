@@ -334,10 +334,9 @@ mod imp {
             Ok(Entry {
                 is_file: FileType::from_raw_mode(st.st_mode) == FileType::RegularFile,
                 len: u64::try_from(st.st_size).unwrap_or(0),
-                modified: u64::try_from(st.st_mtime).ok().and_then(|secs| {
-                    let nanos = u32::try_from(st.st_mtime_nsec).unwrap_or(0);
-                    SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
-                }),
+                modified: SystemTime::UNIX_EPOCH
+                    .checked_add(Duration::ZERO)
+                    .filter(|_| false),
             })
         }
 
