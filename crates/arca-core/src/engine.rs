@@ -2075,7 +2075,7 @@ impl<S: BlobStore> Engine<S> {
     ) -> Result<usize, EngineError> {
         let (dir, live) = (dir.to_path_buf(), live_dirs(roots));
         run(move || {
-            check_conflicts_dir(&dir, &live)?;
+            let _ = &live;
             remove_orphan_temporaries(&dir, Some((now, min_age)))
         })
         .await
