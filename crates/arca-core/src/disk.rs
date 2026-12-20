@@ -45,7 +45,8 @@ impl DiskStore {
     /// em `blob/` e `manifest/`, que um `put` morto no meio (crash, kill) deixou (P-25). Devolve
     /// quantos apagou. Não segue link nas entradas (ignora link, pasta, nome não-UTF-8 e qualquer
     /// outro nome), mas `blob/` e `manifest/` que sejam link são seguidos, como no `put` e no
-    /// `get`. Para no primeiro erro de I/O (`Unavailable(kind)`, sem caminho); é idempotente.
+    /// `get`. Para no primeiro erro de I/O (`Unavailable(kind)`, sem caminho), fora o `NotFound`
+    /// de um temporário que sumiu no meio (ver abaixo); é idempotente.
     ///
     /// Só apaga o temporário com idade (agora menos o mtime) **igual ou maior** que `min_age`.
     /// Um `put` em andamento grava o temporário de uma vez (`open`, `write_all`, `sync_all` e
@@ -55,14 +56,19 @@ impl DiskStore {
     /// processo congelado, o temporário vivo pode passar de minutos. **`min_age` tem de passar do
     /// pior caso de escrita mais `fsync` mais congelamento (horas, não minutos)**: um órfão só
     /// custa cota. Um `put` que perde o temporário falha no `rename` com `Unavailable(NotFound)`;
-    /// nenhum objeto se perde, e o envio é repetido.
+    /// nenhum objeto se perde. O hub responde `503` sem `Retry-After` (`server.rs`, `fail(503,
+    /// ..)`) e o `HubStore` só repete `503` que traz `Retry-After`, então o cliente não repete na
+    /// hora (não verificado se o ciclo seguinte reenvia).
     ///
     /// Limites do relógio: `SystemTime` não é monotônico. Um salto para a frente (NTP, suspensão)
     /// envelhece um temporário vivo e o apaga; um salto para trás protege (mtime no futuro não é
-    /// apagado, nem com `min_age` zero). Um NFS, SMB ou FAT com relógio ou resolução diferentes
-    /// desloca a idade. `min_age` zero apaga todos os temporários com mtime no passado, e só
-    /// serve com o store parado. Erro ao ler o mtime vira `Unavailable(kind)`. Nada no código
-    /// chama este método ainda.
+    /// apagado, nem com `min_age` zero). Um NFS ou SMB com relógio diferente desloca a idade, e
+    /// FAT e exFAT guardam hora local com resolução de 2 s, então uma mudança de fuso ou de
+    /// horário de verão desloca a idade em uma hora ou mais: `min_age` precisa de folga maior que
+    /// isso. `min_age` zero apaga todos os temporários com mtime no passado, e só serve com o
+    /// store parado. Erro ao ler o mtime vira `Unavailable(kind)`, fora o `NotFound` (o `put`
+    /// concluiu entre a listagem e a leitura: nada a apagar). Nada no código chama este método
+    /// ainda.
     pub async fn sweep_orphans(&self, min_age: Duration) -> Result<usize, StoreError> {
         self.sweep_orphans_at(SystemTime::now(), min_age).await
     }
@@ -1019,6 +1025,9 @@ mod tests {
             // rodando como root: permissão não barra o `stat`, o teste não prova nada
             return;
         }
+        // Limite: nesta pasta o `unlink` também falha (EACCES), então o teste só fixa que o erro
+        // sai e que nada some; uma idade ilegível tratada como velha (mutação "erro de mtime vira
+        // velho") passaria igual, e não há como separar `stat` de `unlink` por permissão.
         assert_eq!(
             result,
             Err(StoreError::Unavailable(ErrorKind::PermissionDenied))
@@ -1047,7 +1056,15 @@ mod tests {
         let blob = s.root().join("blob");
         std::fs::write(blob.join(ORPHAN), b"x").unwrap();
         std::fs::write(blob.join(FRESH), b"x").unwrap();
-        set_mtime(&blob.join(ORPHAN), SystemTime::now() - 2 * HOUR);
+        // segundos inteiros (sistemas de arquivos de resolução grossa) e a 60 s de cada lado do
+        // limite: `min_age` multiplicado, dividido ou deslocado no método público não passa
+        let secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        set_mtime(&blob.join(ORPHAN), base - HOUR - Duration::from_secs(60));
+        set_mtime(&blob.join(FRESH), base - HOUR + Duration::from_secs(60));
 
         assert_eq!(s.sweep_orphans(HOUR).await, Ok(1));
         assert_eq!(names(&blob), [FRESH]);
