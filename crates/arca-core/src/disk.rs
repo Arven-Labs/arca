@@ -47,13 +47,22 @@ impl DiskStore {
     /// outro nome), mas `blob/` e `manifest/` que sejam link são seguidos, como no `put` e no
     /// `get`. Para no primeiro erro de I/O (`Unavailable(kind)`, sem caminho); é idempotente.
     ///
-    /// Só apaga o temporário com idade (agora menos o mtime) **igual ou maior** que `min_age`:
-    /// um `put` em andamento grava o temporário de uma vez e o move em seguida, então ele vive
-    /// de milissegundos a segundos, e uma `min_age` de minutos deixa o método seguro com o store
-    /// em uso, sem trava (o Warden abre o `DiskStore` por pedido). `min_age` zero apaga todos
-    /// (só com o store parado). Temporário com mtime no futuro (o relógio andou para trás) não
-    /// é apagado; erro ao ler o mtime vira `Unavailable(kind)`. Nada no código chama este método
-    /// ainda.
+    /// Só apaga o temporário com idade (agora menos o mtime) **igual ou maior** que `min_age`.
+    /// Um `put` em andamento grava o temporário de uma vez (`open`, `write_all`, `sync_all` e
+    /// `rename` num só bloco, sem `await`), então, no caso comum, ele vive de milissegundos a
+    /// segundos. Mas o objeto pode ter até `MAX_BLOB_OBJECT_BYTES` (256 MiB) e o hub aceita
+    /// vários `put` ao mesmo tempo: em disco lento (cartão SD, USB, NFS), sob carga ou com o
+    /// processo congelado, o temporário vivo pode passar de minutos. **`min_age` tem de passar do
+    /// pior caso de escrita mais `fsync` mais congelamento (horas, não minutos)**: um órfão só
+    /// custa cota. Um `put` que perde o temporário falha no `rename` com `Unavailable(NotFound)`;
+    /// nenhum objeto se perde, e o envio é repetido.
+    ///
+    /// Limites do relógio: `SystemTime` não é monotônico. Um salto para a frente (NTP, suspensão)
+    /// envelhece um temporário vivo e o apaga; um salto para trás protege (mtime no futuro não é
+    /// apagado, nem com `min_age` zero). Um NFS, SMB ou FAT com relógio ou resolução diferentes
+    /// desloca a idade. `min_age` zero apaga todos os temporários com mtime no passado, e só
+    /// serve com o store parado. Erro ao ler o mtime vira `Unavailable(kind)`. Nada no código
+    /// chama este método ainda.
     pub async fn sweep_orphans(&self, min_age: Duration) -> Result<usize, StoreError> {
         self.sweep_orphans_at(SystemTime::now(), min_age).await
     }
@@ -975,6 +984,45 @@ mod tests {
         set_mtime(&blob.join(ORPHAN), t0() + HOUR);
 
         assert_eq!(s.sweep_orphans_at(t0(), HOUR).await, Ok(0));
+        assert_eq!(names(&blob), [ORPHAN]);
+    }
+
+    #[tokio::test]
+    async fn sweep_keeps_a_temporary_dated_in_the_future_even_with_zero_min_age() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        std::fs::write(blob.join(ORPHAN), b"x").unwrap();
+        std::fs::write(blob.join(FRESH), b"x").unwrap();
+        set_mtime(&blob.join(ORPHAN), t0() + Duration::from_secs(1));
+        set_mtime(&blob.join(FRESH), t0() - Duration::from_secs(1));
+
+        // o do passado some (a varredura rodou), o do futuro fica
+        assert_eq!(s.sweep_orphans_at(t0(), Duration::ZERO).await, Ok(1));
+        assert_eq!(names(&blob), [ORPHAN]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sweep_fails_closed_when_the_age_of_a_temporary_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        std::fs::write(blob.join(ORPHAN), b"x").unwrap();
+        // leitura sem execução: lista e vê o tipo, mas o `stat` do arquivo é negado
+        std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let can_stat = std::fs::metadata(blob.join(ORPHAN)).is_ok();
+        let result = s.sweep_orphans_at(t0(), Duration::ZERO).await;
+        std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if can_stat {
+            // rodando como root: permissão não barra o `stat`, o teste não prova nada
+            return;
+        }
+        assert_eq!(
+            result,
+            Err(StoreError::Unavailable(ErrorKind::PermissionDenied))
+        );
         assert_eq!(names(&blob), [ORPHAN]);
     }
 
