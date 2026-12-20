@@ -98,7 +98,9 @@ impl DiskStore {
                         Err(e) => return Err(e),
                     };
                     // mtime no futuro (`Err`): o relógio andou para trás; fica
-                    if !now.duration_since(modified).is_ok_and(|age| age >= min_age) {
+                    if dir.ends_with("blob")
+                        && !now.duration_since(modified).is_ok_and(|age| age >= min_age)
+                    {
                         continue;
                     }
                     match fs::remove_file(entry.path()) {
