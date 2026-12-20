@@ -495,7 +495,7 @@ pub(crate) fn recover_all(roots: &[PathBuf]) -> Result<RootRecovery, EngineError
             continue;
         }
         swept.push(root);
-        remove_orphan_temporaries(root, None)?;
+        remove_orphan_temporaries(root, Some((SystemTime::now(), Duration::from_secs(3600))))?;
     }
     for (root, _) in &loaded {
         Journal::remove(root);
