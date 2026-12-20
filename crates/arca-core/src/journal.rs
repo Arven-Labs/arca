@@ -434,13 +434,10 @@ pub(crate) fn remove_orphan_temporaries(
                         stack.push(rel);
                     }
                 }
-                ListedKind::File { .. } if is_temp_name(name) => {
+                ListedKind::File { .. } | ListedKind::Link if is_temp_name(name) => {
                     if let Some((now, min_age)) = age {
                         let modified = match folder.stat(name) {
-                            Ok(entry) if entry.is_file => entry.modified,
-                            // virou link, pasta ou outro tipo depois da listagem: não é mais o
-                            // que listamos, e o `unlink` abortaria (pasta) a varredura inteira
-                            Ok(_) => continue,
+                            Ok(entry) => entry.modified,
                             // sumiu entre a listagem e a leitura: nada a apagar
                             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                             Err(e) => return Err(io_error(e)),
