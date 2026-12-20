@@ -2026,7 +2026,8 @@ impl<S: BlobStore> Engine<S> {
     }
 
     /// Apaga os temporários órfãos (`.tmp-<16 hex minúsculo>`, arquivo regular) da pasta de
-    /// conflitos `dir`, em qualquer profundidade (P-25). Dois lugares os deixam se o processo
+    /// conflitos `dir`, em toda a árvore até o limite de caminho do manifest (`MAX_PATH_BYTES`,
+    /// ver `remove_orphan_temporaries`) (P-25). Dois lugares os deixam se o processo
     /// morre no meio: `save_conflict_losers` (grava o temporário e depois o move) e
     /// `clear_conflict_losers` (renomeia a cópia para `.tmp-<hex>` e depois a apaga). O `.tmp-`
     /// pode ter o texto claro de um perdedor (`config` ou `secret`) ou, no caso do `clear`, a
@@ -2038,8 +2039,9 @@ impl<S: BlobStore> Engine<S> {
     /// pasta de conflitos não tem trava de escrita. Só apaga o que tem idade (agora menos o
     /// mtime) **igual ou maior** que `min_age`, e a idade protege só o temporário do `save`, que
     /// nasce com o mtime de agora. O do `clear` é um `rename` e herda o mtime da cópia (o do
-    /// `save` ou o da edição da pessoa), então já nasce "velho": uma varredura concorrente o
-    /// apaga antes de o `clear` devolver ou apagar a cópia.
+    /// `save` ou o da edição da pessoa), então pode já nascer "velho" (o comum, se a cópia tem
+    /// mais de `min_age`): uma varredura concorrente o apaga antes de o `clear` devolver ou
+    /// apagar a cópia.
     ///
     /// **Também apaga os arquivos que o `clear` deixou de propósito** (`ClearReport.kept`: o
     /// `clear` não conseguiu devolver a edição da pessoa e a deixou em `.tmp-<hex>`). Quem chama
@@ -2048,12 +2050,16 @@ impl<S: BlobStore> Engine<S> {
     /// `min_age` tem de ser de horas, pelos mesmos limites do `DiskStore::sweep_orphans`
     /// (`SystemTime` não é monotônico; NFS, SMB e FAT deslocam a idade; processo congelado).
     /// Temporário com mtime no futuro, ou que o sistema não dá (`None`), não é apagado, nem com
-    /// `min_age` zero. Ignora link, pasta e qualquer nome fora do padrão, e não desce por link;
-    /// o próprio `dir` é seguido se for um link, como em `save`/`list`/`clear`. `dir` passa pelas
-    /// mesmas recusas da gravação (`UnsafeConflictsDir`); uma pasta que não existe devolve
-    /// `Ok(0)`. Um erro de E/S ao ler a pasta, ao ler o mtime ou ao apagar sobe como `Err` e
-    /// para a varredura; só o `NotFound` (o temporário ou a pasta sumiu no meio) é pulado.
-    /// Nada no código chama este método ainda.
+    /// `min_age` zero. Ignora link, pasta e qualquer nome fora do padrão (vistos na listagem ou
+    /// no `stat`), e não desce por link; o próprio `dir` é seguido se for um link, como em
+    /// `save`/`list`/`clear`. `dir` passa pelas mesmas recusas da gravação
+    /// (`UnsafeConflictsDir`); uma pasta que não existe devolve `Ok(0)`. Um erro de E/S ao ler a
+    /// pasta, ao ler o mtime ou ao apagar sobe como `Err` e para a varredura, com duas classes de
+    /// exceção que são puladas sem erro: o `NotFound` (um temporário, ou uma entrada da
+    /// listagem, que sumiu no meio: o que sobra daquela pasta também é pulado, e a contagem sai
+    /// menor) e uma subpasta que virou link ou arquivo no meio. Uma entrada trocada por pasta
+    /// entre o `stat` e o `unlink` ainda dá `EISDIR` e para a varredura. Nada no código chama
+    /// este método ainda.
     pub async fn sweep_conflict_orphans(
         &self,
         dir: &Path,

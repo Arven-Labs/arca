@@ -389,7 +389,8 @@ fn remove_aside(folder: &Folder, name: &str) -> Result<(), EngineError> {
 /// que o sistema não dá (`None`: anterior a 1970 no Unix). Um erro de E/S ao ler o mtime (que
 /// não seja `NotFound`) sobe como `Err`. A idade só protege quem nasce com o mtime de agora: o
 /// temporário do `clear_conflict_losers` é um `rename` e herda o mtime da cópia (ver a docstring
-/// de `Engine::sweep_conflict_orphans`). Devolve quantos apagou.
+/// de `Engine::sweep_conflict_orphans`). Não desce em pasta cujo caminho relativo passa de
+/// `MAX_PATH_BYTES`. Devolve quantos apagou.
 pub(crate) fn remove_orphan_temporaries(
     root: &Path,
     age: Option<(SystemTime, Duration)>,
@@ -439,7 +440,9 @@ pub(crate) fn remove_orphan_temporaries(
                         let modified = match folder.stat(name) {
                             Ok(entry) if entry.is_file => entry.modified,
                             // virou link, pasta ou outro tipo depois da listagem: não é mais o
-                            // que listamos, e o `unlink` abortaria (pasta) a varredura inteira
+                            // que listamos. Reduz a janela do `unlink` em pasta (que aborta a
+                            // varredura), mas não a fecha: uma troca entre o `stat` e o `unlink`
+                            // ainda dá `EISDIR`
                             Ok(_) => continue,
                             // sumiu entre a listagem e a leitura: nada a apagar
                             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
