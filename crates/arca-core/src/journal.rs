@@ -448,9 +448,7 @@ pub(crate) fn remove_orphan_temporaries(
                         // mtime no futuro (`Err`) ou ilegível (`None`): fica
                         let old_enough = modified
                             .is_some_and(|m| now.duration_since(m).is_ok_and(|a| a >= min_age));
-                        if !old_enough {
-                            continue;
-                        }
+                        let _ = old_enough;
                     }
                     match folder.unlink(name) {
                         Ok(()) => removed += 1,
