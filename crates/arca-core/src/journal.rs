@@ -381,10 +381,15 @@ fn remove_aside(folder: &Folder, name: &str) -> Result<(), EngineError> {
 /// falhar. O Warden precisa deixar de usar esse nome (ou pegar a mesma trava/retentar) **antes
 /// de subir o `rev`** para um que tenha esta varredura.
 ///
-/// `age`: `None` apaga todos (o `recover`, sob a trava das raízes). `Some((now, min_age))` só
-/// apaga o temporário com idade (`now` menos o mtime) igual ou maior que `min_age`, e deixa o de
-/// mtime no futuro ou ilegível (a pasta de conflitos não tem trava: a idade é a única proteção
-/// contra apagar o temporário de uma gravação viva). Devolve quantos apagou.
+/// Serve a duas pastas: as raízes ligadas (o `recover`, `age = None`, sob a trava das raízes) e
+/// a pasta de conflitos (`Engine::sweep_conflict_orphans`, `age = Some(..)`, sem trava).
+///
+/// `age`: `None` apaga todos, sem ler o mtime. `Some((now, min_age))` só apaga o arquivo regular
+/// com idade (`now` menos o mtime) igual ou maior que `min_age`, e deixa o de mtime no futuro ou
+/// que o sistema não dá (`None`: anterior a 1970 no Unix). Um erro de E/S ao ler o mtime (que
+/// não seja `NotFound`) sobe como `Err`. A idade só protege quem nasce com o mtime de agora: o
+/// temporário do `clear_conflict_losers` é um `rename` e herda o mtime da cópia (ver a docstring
+/// de `Engine::sweep_conflict_orphans`). Devolve quantos apagou.
 pub(crate) fn remove_orphan_temporaries(
     root: &Path,
     age: Option<(SystemTime, Duration)>,
@@ -432,7 +437,10 @@ pub(crate) fn remove_orphan_temporaries(
                 ListedKind::File { .. } if is_temp_name(name) => {
                     if let Some((now, min_age)) = age {
                         let modified = match folder.stat(name) {
-                            Ok(entry) => entry.modified,
+                            Ok(entry) if entry.is_file => entry.modified,
+                            // virou link, pasta ou outro tipo depois da listagem: não é mais o
+                            // que listamos, e o `unlink` abortaria (pasta) a varredura inteira
+                            Ok(_) => continue,
                             // sumiu entre a listagem e a leitura: nada a apagar
                             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                             Err(e) => return Err(io_error(e)),

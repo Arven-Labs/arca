@@ -2026,22 +2026,34 @@ impl<S: BlobStore> Engine<S> {
     }
 
     /// Apaga os temporários órfãos (`.tmp-<16 hex minúsculo>`, arquivo regular) da pasta de
-    /// conflitos `dir`, em qualquer profundidade (P-25). Um processo que morre entre gravar o
-    /// temporário de `save_conflict_losers` e movê-lo, ou entre mover a cópia que `clear_conflict_losers`
-    /// vai apagar e apagá-la, deixa um `.tmp-` com o texto claro de um perdedor (`config` ou
-    /// `secret`) que `list_conflict_losers` não enxerga e que o `recover` não varre (a pasta de
-    /// conflitos fica fora das pastas de classe). Devolve quantos apagou.
+    /// conflitos `dir`, em qualquer profundidade (P-25). Dois lugares os deixam se o processo
+    /// morre no meio: `save_conflict_losers` (grava o temporário e depois o move) e
+    /// `clear_conflict_losers` (renomeia a cópia para `.tmp-<hex>` e depois a apaga). O `.tmp-`
+    /// pode ter o texto claro de um perdedor (`config` ou `secret`) ou, no caso do `clear`, a
+    /// versão que a pessoa editou. `list_conflict_losers` não o enxerga e o `recover` não varre
+    /// esta pasta (ela fica fora das pastas de classe). Devolve quantos apagou.
     ///
-    /// Só apaga o que tem idade (agora menos o mtime) **igual ou maior** que `min_age`: a pasta de
-    /// conflitos não tem trava de escrita, então a idade é a única proteção contra apagar o
-    /// temporário de uma gravação viva. `min_age` tem de ser de horas, pelos mesmos limites do
-    /// `DiskStore::sweep_orphans` (`SystemTime` não é monotônico; NFS, SMB e FAT deslocam a idade;
-    /// processo congelado). Temporário com mtime no futuro ou ilegível não é apagado, nem com
-    /// `min_age` zero. Não segue link (abre por `open_beneath`, como o `recover`) e ignora pasta,
-    /// link e qualquer nome fora do padrão. `dir` passa pelas mesmas recusas da gravação
-    /// (`UnsafeConflictsDir`); uma pasta que não existe devolve `Ok(0)`. Para no primeiro erro de
-    /// E/S, fora o `NotFound` de um temporário que sumiu no meio. Nada no código chama este
-    /// método ainda.
+    /// **Tem de rodar serializada com `save_conflict_losers`, `clear_conflict_losers` e
+    /// `list_conflict_losers`** (no Warden, sob o `sync_lock`); a arca não impõe isso, pois a
+    /// pasta de conflitos não tem trava de escrita. Só apaga o que tem idade (agora menos o
+    /// mtime) **igual ou maior** que `min_age`, e a idade protege só o temporário do `save`, que
+    /// nasce com o mtime de agora. O do `clear` é um `rename` e herda o mtime da cópia (o do
+    /// `save` ou o da edição da pessoa), então já nasce "velho": uma varredura concorrente o
+    /// apaga antes de o `clear` devolver ou apagar a cópia.
+    ///
+    /// **Também apaga os arquivos que o `clear` deixou de propósito** (`ClearReport.kept`: o
+    /// `clear` não conseguiu devolver a edição da pessoa e a deixou em `.tmp-<hex>`). Quem chama
+    /// precisa ter avisado a pessoa antes (limite aceito, P-25).
+    ///
+    /// `min_age` tem de ser de horas, pelos mesmos limites do `DiskStore::sweep_orphans`
+    /// (`SystemTime` não é monotônico; NFS, SMB e FAT deslocam a idade; processo congelado).
+    /// Temporário com mtime no futuro, ou que o sistema não dá (`None`), não é apagado, nem com
+    /// `min_age` zero. Ignora link, pasta e qualquer nome fora do padrão, e não desce por link;
+    /// o próprio `dir` é seguido se for um link, como em `save`/`list`/`clear`. `dir` passa pelas
+    /// mesmas recusas da gravação (`UnsafeConflictsDir`); uma pasta que não existe devolve
+    /// `Ok(0)`. Um erro de E/S ao ler a pasta, ao ler o mtime ou ao apagar sobe como `Err` e
+    /// para a varredura; só o `NotFound` (o temporário ou a pasta sumiu no meio) é pulado.
+    /// Nada no código chama este método ainda.
     pub async fn sweep_conflict_orphans(
         &self,
         dir: &Path,
@@ -6851,8 +6863,6 @@ mod tests {
         for path in &keep {
             write_aged(path, old);
         }
-        write_aged(&v.dir.join("config/.tmp-bbbbbbbbbbbbbbbb/dentro"), old);
-        let dir_named_like_a_tmp = v.dir.join("config/.tmp-bbbbbbbbbbbbbbbb");
 
         assert_eq!(
             eng.sweep_conflict_orphans_at(t0(), &v.dir, &v.roots, HOUR)
@@ -6863,7 +6873,6 @@ mod tests {
         assert!(doomed.iter().all(|p| !p.exists()), "{doomed:?}");
         assert!(fresh.exists());
         assert!(keep.iter().all(|p| p.exists()), "{keep:?}");
-        assert!(dir_named_like_a_tmp.join("dentro").exists());
         // as cópias de verdade seguem listadas e intactas
         let listed = eng.list_conflict_losers(&v.dir, &v.roots).await.unwrap();
         assert_eq!(listed.len(), 2);
@@ -6930,29 +6939,64 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn sweep_conflict_orphans_never_follows_a_link() {
+    async fn sweep_conflict_orphans_only_removes_regular_files_even_when_everything_is_old_enough()
+    {
         let v = saved_vault3().await;
         let eng = v.rig.engine("pc");
+        // 24 h à frente do relógio de verdade: o link e a pasta, criados agora, ficam "velhos"
+        // demais, então só o TIPO os protege (com `t0()` o mtime de agora cairia no futuro e a
+        // idade os pouparia, sem provar nada sobre o tipo)
+        let now = SystemTime::now() + 24 * HOUR;
         let old = t0() - 2 * HOUR;
         let outside = v.rig.tmp.path().join("fora");
         let outside_tmp = outside.join(".tmp-0123456789abcdef");
         write_aged(&outside_tmp, old);
         let outside_file = v.rig.tmp.path().join("fora-arquivo");
         write_aged(&outside_file, old);
-        // link de arquivo com nome de temporário e link de pasta para fora
-        std::os::unix::fs::symlink(&outside_file, v.dir.join("config/.tmp-ffffffffffffffff"))
-            .unwrap();
+        // link de arquivo com nome de temporário, link de pasta para fora e pasta com nome de
+        // temporário (com algo dentro)
+        let file_link = v.dir.join("config/.tmp-ffffffffffffffff");
+        std::os::unix::fs::symlink(&outside_file, &file_link).unwrap();
         std::os::unix::fs::symlink(&outside, v.dir.join("config/escapa")).unwrap();
+        let folder = v.dir.join("config/.tmp-bbbbbbbbbbbbbbbb");
+        write_aged(&folder.join("dentro"), old);
         // um órfão de verdade ao lado: a varredura rodou
-        write_aged(&v.dir.join("config/.tmp-1111111111111111"), old);
+        let orphan = v.dir.join("config/.tmp-1111111111111111");
+        write_aged(&orphan, old);
+        // premissa: o link e a pasta existem e são do tipo que o teste diz
+        assert!(fs::symlink_metadata(&file_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(fs::symlink_metadata(&folder).unwrap().file_type().is_dir());
 
         assert_eq!(
-            eng.sweep_conflict_orphans_at(t0(), &v.dir, &v.roots, HOUR)
+            eng.sweep_conflict_orphans_at(now, &v.dir, &v.roots, HOUR)
                 .await,
             Ok(1)
         );
+        assert!(!orphan.exists());
         assert!(outside_tmp.exists() && outside_file.exists());
-        assert!(fs::symlink_metadata(v.dir.join("config/.tmp-ffffffffffffffff")).is_ok());
+        assert!(fs::symlink_metadata(&file_link).is_ok());
+        assert!(folder.join("dentro").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sweep_conflict_orphans_keeps_a_temporary_whose_mtime_the_system_cannot_give() {
+        let v = saved_vault3().await;
+        let eng = v.rig.engine("pc");
+        // mtime anterior a 1970: no Unix vira `None` ("não sei"), e não se apaga
+        let before_1970 = SystemTime::UNIX_EPOCH - HOUR;
+        let unknown = v.dir.join("config/.tmp-0123456789abcdef");
+        write_aged(&unknown, before_1970);
+
+        assert_eq!(
+            eng.sweep_conflict_orphans_at(t0(), &v.dir, &v.roots, Duration::ZERO)
+                .await,
+            Ok(0)
+        );
+        assert!(unknown.exists());
     }
 
     #[tokio::test]

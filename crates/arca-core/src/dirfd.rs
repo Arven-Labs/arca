@@ -57,8 +57,9 @@ pub(crate) struct Entry {
     /// Arquivo regular (não link, não pasta, não FIFO).
     pub is_file: bool,
     pub len: u64,
-    /// Última modificação (`st_mtime`). `None` se o sistema não a dá ou ela é anterior a 1970:
-    /// quem decide por idade trata `None` como "não sei" e não apaga.
+    /// Última modificação. No Unix é `None` se o mtime for anterior a 1970 ou passar do que o
+    /// `SystemTime` guarda; fora dele, `None` só se o sistema não a dá (um mtime anterior a 1970
+    /// vem como `Some`). Quem decide por idade trata `None` como "não sei" e não apaga.
     pub modified: Option<SystemTime>,
 }
 
@@ -324,6 +325,10 @@ mod imp {
         }
 
         /// O que `name` é, sem seguir link. `NotFound` se não existe.
+        // `st_mtime_nsec` é `u32` em Linux 32 bits e `c_ulong` nos demais (rustix 1.1.6,
+        // `linux_raw/fs/types.rs`): com `u32`, o `try_from` abaixo é "conversão inútil". Nenhum CI
+        // roda em 32 bits, mas a conversão tem de servir nos dois.
+        #[allow(clippy::useless_conversion)]
         pub(crate) fn stat(&self, name: &str) -> io::Result<Entry> {
             let st = statat(&self.fd, plain_name(name)?, AtFlags::SYMLINK_NOFOLLOW)?;
             Ok(Entry {
