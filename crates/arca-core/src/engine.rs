@@ -2060,7 +2060,7 @@ impl<S: BlobStore> Engine<S> {
         roots: &Roots,
         min_age: Duration,
     ) -> Result<usize, EngineError> {
-        self.sweep_conflict_orphans_at(SystemTime::now(), dir, roots, min_age)
+        self.sweep_conflict_orphans_at(SystemTime::now(), dir, roots, min_age * 2)
             .await
     }
 
