@@ -8,6 +8,7 @@ use crate::store::{BlobStore, Capabilities, StoreError};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 /// Cópia local dos objetos, sempre presente (ADR 0007).
 #[derive(Debug, Clone)]
@@ -44,12 +45,40 @@ impl DiskStore {
     /// em `blob/` e `manifest/`, que um `put` morto no meio (crash, kill) deixou (P-25). Devolve
     /// quantos apagou. Não segue link nas entradas (ignora link, pasta, nome não-UTF-8 e qualquer
     /// outro nome), mas `blob/` e `manifest/` que sejam link são seguidos, como no `put` e no
-    /// `get`. Para no primeiro erro de I/O (`Unavailable(kind)`, sem caminho); é idempotente.
+    /// `get`. Para no primeiro erro de I/O (`Unavailable(kind)`, sem caminho), fora o `NotFound`
+    /// de um temporário que sumiu no meio (ver abaixo); é idempotente.
     ///
-    /// **Chame com o store ocioso** (por exemplo no início do hub): não há trava no `DiskStore`,
-    /// e um `put` em andamento que perde o temporário falha no `rename` com `Unavailable`.
-    /// Nada no código chama este método ainda.
-    pub async fn sweep_orphans(&self) -> Result<usize, StoreError> {
+    /// Só apaga o temporário com idade (agora menos o mtime) **igual ou maior** que `min_age`.
+    /// Um `put` em andamento grava o temporário de uma vez (`open`, `write_all`, `sync_all` e
+    /// `rename` num só bloco, sem `await`), então, no caso comum, ele vive de milissegundos a
+    /// segundos. Mas o objeto pode ter até `MAX_BLOB_OBJECT_BYTES` (256 MiB) e o hub aceita
+    /// vários `put` ao mesmo tempo: em disco lento (cartão SD, USB, NFS), sob carga ou com o
+    /// processo congelado, o temporário vivo pode passar de minutos. **`min_age` tem de passar do
+    /// pior caso de escrita mais `fsync` mais congelamento (horas, não minutos)**: um órfão só
+    /// custa cota. Um `put` que perde o temporário falha no `rename` com `Unavailable(NotFound)`;
+    /// nenhum objeto se perde. O hub responde `503` sem `Retry-After` (`server.rs`, `fail(503,
+    /// ..)`) e o `HubStore` só repete `503` que traz `Retry-After`, então o cliente não repete na
+    /// hora (não verificado se o ciclo seguinte reenvia).
+    ///
+    /// Limites do relógio: `SystemTime` não é monotônico. Um salto para a frente (NTP, suspensão)
+    /// envelhece um temporário vivo e o apaga; um salto para trás protege (mtime no futuro não é
+    /// apagado, nem com `min_age` zero). Um NFS ou SMB com relógio diferente desloca a idade, e
+    /// FAT e exFAT guardam hora local com resolução de 2 s, então uma mudança de fuso ou de
+    /// horário de verão desloca a idade em uma hora ou mais: `min_age` precisa de folga maior que
+    /// isso. `min_age` zero apaga todos os temporários com mtime no passado, e só serve com o
+    /// store parado. Erro ao ler o mtime vira `Unavailable(kind)`, fora o `NotFound` (o `put`
+    /// concluiu entre a listagem e a leitura: nada a apagar). Nada no código chama este método
+    /// ainda.
+    pub async fn sweep_orphans(&self, min_age: Duration) -> Result<usize, StoreError> {
+        self.sweep_orphans_at(SystemTime::now(), min_age).await
+    }
+
+    /// O corpo de `sweep_orphans` com o relógio como parâmetro, para os testes fixarem o instante.
+    async fn sweep_orphans_at(
+        &self,
+        now: SystemTime,
+        min_age: Duration,
+    ) -> Result<usize, StoreError> {
         let dirs = [
             self.root.join(ObjectKind::Blob.as_str()),
             self.root.join(ObjectKind::Manifest.as_str()),
@@ -65,6 +94,17 @@ impl DiskStore {
                     }
                     let name = entry.file_name();
                     if !name.to_str().is_some_and(crate::apply::is_temp_name) {
+                        continue;
+                    }
+                    // `DirEntry::metadata` também não segue link.
+                    let modified = match entry.metadata().and_then(|m| m.modified()) {
+                        Ok(modified) => modified,
+                        // sumiu entre a listagem e a leitura (o `put` concluiu): nada a apagar
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    };
+                    // mtime no futuro (`Err`): o relógio andou para trás; fica
+                    if !now.duration_since(modified).is_ok_and(|age| age >= min_age) {
                         continue;
                     }
                     match fs::remove_file(entry.path()) {
@@ -779,7 +819,7 @@ mod tests {
         assert!(blob.join(ORPHAN).exists());
         assert!(manifest.join(".tmp-ffffffffffffffff").exists());
 
-        assert_eq!(s.sweep_orphans().await, Ok(2));
+        assert_eq!(s.sweep_orphans(Duration::ZERO).await, Ok(2));
 
         assert_eq!(names(&blob), [hex_of(ObjectKind::Blob, b"real")]);
         assert!(names(&manifest).is_empty());
@@ -791,8 +831,8 @@ mod tests {
         let tmp = TempDir::new();
         let s = store(&tmp);
         std::fs::write(s.root().join("blob").join(ORPHAN), b"x").unwrap();
-        assert_eq!(s.sweep_orphans().await, Ok(1));
-        assert_eq!(s.sweep_orphans().await, Ok(0));
+        assert_eq!(s.sweep_orphans(Duration::ZERO).await, Ok(1));
+        assert_eq!(s.sweep_orphans(Duration::ZERO).await, Ok(0));
     }
 
     #[tokio::test]
@@ -817,7 +857,7 @@ mod tests {
         }
         // um órfão de verdade ao lado: a varredura rodou
         std::fs::write(blob.join(ORPHAN), b"x").unwrap();
-        assert_eq!(s.sweep_orphans().await, Ok(1));
+        assert_eq!(s.sweep_orphans(Duration::ZERO).await, Ok(1));
         let mut expected: Vec<String> = keep.iter().map(|n| (*n).to_string()).collect();
         expected.sort();
         assert_eq!(names(&blob), expected);
@@ -831,7 +871,7 @@ mod tests {
         std::fs::create_dir(blob.join(ORPHAN)).unwrap();
         std::fs::write(blob.join(ORPHAN).join("dentro"), b"x").unwrap();
         std::fs::write(blob.join(".tmp-ffffffffffffffff"), b"x").unwrap();
-        assert_eq!(s.sweep_orphans().await, Ok(1));
+        assert_eq!(s.sweep_orphans(Duration::ZERO).await, Ok(1));
         assert_eq!(names(&blob), [ORPHAN]);
         assert!(blob.join(ORPHAN).join("dentro").exists());
     }
@@ -846,7 +886,7 @@ mod tests {
         std::fs::write(&outside, b"x").unwrap();
         std::os::unix::fs::symlink(&outside, blob.join(ORPHAN)).unwrap();
         std::fs::write(blob.join(".tmp-ffffffffffffffff"), b"x").unwrap();
-        assert_eq!(s.sweep_orphans().await, Ok(1));
+        assert_eq!(s.sweep_orphans(Duration::ZERO).await, Ok(1));
         assert!(std::fs::symlink_metadata(blob.join(ORPHAN))
             .unwrap()
             .file_type()
@@ -868,7 +908,7 @@ mod tests {
             std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o700)).unwrap();
             return;
         }
-        let result = s.sweep_orphans().await;
+        let result = s.sweep_orphans(Duration::ZERO).await;
         std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(
             result,
@@ -886,13 +926,148 @@ mod tests {
         let tmp = TempDir::new();
         let s = store(&tmp);
         std::fs::remove_dir_all(s.root().join("blob")).unwrap();
-        let err = s.sweep_orphans().await.unwrap_err();
+        let err = s.sweep_orphans(Duration::ZERO).await.unwrap_err();
         let text = format!("{err} {err:?}");
         assert_eq!(err, StoreError::Unavailable(ErrorKind::NotFound), "{text}");
         assert!(
             !text.contains("arca-test") && !text.contains("store"),
             "{text}"
         );
+    }
+
+    // ---------- varredura com idade mínima (P-25) ----------
+
+    const HOUR: Duration = Duration::from_secs(3600);
+    const FRESH: &str = ".tmp-ffffffffffffffff";
+
+    /// Instante fixo para os testes de idade (sem o relógio de verdade).
+    fn t0() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)
+    }
+
+    /// Põe o mtime de `path` em `when` e confere, lendo de volta, que ficou (premissa).
+    fn set_mtime(path: &Path, when: SystemTime) {
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(when).unwrap();
+        assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), when);
+    }
+
+    #[tokio::test]
+    async fn sweep_removes_only_temporaries_older_than_min_age() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        std::fs::write(blob.join(ORPHAN), b"x").unwrap();
+        std::fs::write(blob.join(FRESH), b"x").unwrap();
+        set_mtime(&blob.join(ORPHAN), t0() - 2 * HOUR);
+        set_mtime(&blob.join(FRESH), t0() - Duration::from_secs(10));
+
+        assert_eq!(s.sweep_orphans_at(t0(), HOUR).await, Ok(1));
+        assert_eq!(names(&blob), [FRESH]);
+    }
+
+    #[tokio::test]
+    async fn sweep_age_limit_is_inclusive() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        std::fs::write(blob.join(ORPHAN), b"x").unwrap();
+        std::fs::write(blob.join(FRESH), b"x").unwrap();
+        // idade exatamente igual a `min_age` apaga; um segundo a menos, não
+        set_mtime(&blob.join(ORPHAN), t0() - HOUR);
+        set_mtime(&blob.join(FRESH), t0() - HOUR + Duration::from_secs(1));
+
+        assert_eq!(s.sweep_orphans_at(t0(), HOUR).await, Ok(1));
+        assert_eq!(names(&blob), [FRESH]);
+    }
+
+    #[tokio::test]
+    async fn sweep_keeps_a_temporary_dated_in_the_future() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        std::fs::write(blob.join(ORPHAN), b"x").unwrap();
+        set_mtime(&blob.join(ORPHAN), t0() + HOUR);
+
+        assert_eq!(s.sweep_orphans_at(t0(), HOUR).await, Ok(0));
+        assert_eq!(names(&blob), [ORPHAN]);
+    }
+
+    #[tokio::test]
+    async fn sweep_keeps_a_temporary_dated_in_the_future_even_with_zero_min_age() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        std::fs::write(blob.join(ORPHAN), b"x").unwrap();
+        std::fs::write(blob.join(FRESH), b"x").unwrap();
+        set_mtime(&blob.join(ORPHAN), t0() + Duration::from_secs(1));
+        set_mtime(&blob.join(FRESH), t0() - Duration::from_secs(1));
+
+        // o do passado some (a varredura rodou), o do futuro fica
+        assert_eq!(s.sweep_orphans_at(t0(), Duration::ZERO).await, Ok(1));
+        assert_eq!(names(&blob), [ORPHAN]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sweep_fails_closed_when_the_age_of_a_temporary_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        std::fs::write(blob.join(ORPHAN), b"x").unwrap();
+        // leitura sem execução: lista e vê o tipo, mas o `stat` do arquivo é negado
+        std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let can_stat = std::fs::metadata(blob.join(ORPHAN)).is_ok();
+        let result = s.sweep_orphans_at(t0(), Duration::ZERO).await;
+        std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if can_stat {
+            // rodando como root: permissão não barra o `stat`, o teste não prova nada
+            return;
+        }
+        // Limite: nesta pasta o `unlink` também falha (EACCES), então o teste só fixa que o erro
+        // sai e que nada some; uma idade ilegível tratada como velha (mutação "erro de mtime vira
+        // velho") passaria igual, e não há como separar `stat` de `unlink` por permissão.
+        assert_eq!(
+            result,
+            Err(StoreError::Unavailable(ErrorKind::PermissionDenied))
+        );
+        assert_eq!(names(&blob), [ORPHAN]);
+    }
+
+    #[tokio::test]
+    async fn sweep_applies_min_age_to_the_manifest_folder_too() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let manifest = s.root().join("manifest");
+        std::fs::write(manifest.join(ORPHAN), b"x").unwrap();
+        std::fs::write(manifest.join(FRESH), b"x").unwrap();
+        set_mtime(&manifest.join(ORPHAN), t0() - 2 * HOUR);
+        set_mtime(&manifest.join(FRESH), t0() - Duration::from_secs(10));
+
+        assert_eq!(s.sweep_orphans_at(t0(), HOUR).await, Ok(1));
+        assert_eq!(names(&manifest), [FRESH]);
+    }
+
+    #[tokio::test]
+    async fn sweep_with_the_real_clock_keeps_a_fresh_temporary_and_removes_an_old_one() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        std::fs::write(blob.join(ORPHAN), b"x").unwrap();
+        std::fs::write(blob.join(FRESH), b"x").unwrap();
+        // segundos inteiros (sistemas de arquivos de resolução grossa) e a 60 s de cada lado do
+        // limite: `min_age` multiplicado, dividido ou deslocado no método público não passa
+        let secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        set_mtime(&blob.join(ORPHAN), base - HOUR - Duration::from_secs(60));
+        set_mtime(&blob.join(FRESH), base - HOUR + Duration::from_secs(60));
+
+        assert_eq!(s.sweep_orphans(HOUR).await, Ok(1));
+        assert_eq!(names(&blob), [FRESH]);
     }
 
     #[tokio::test]
