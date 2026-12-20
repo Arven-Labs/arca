@@ -11,6 +11,7 @@ use crate::manifest::Hash32;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::io::{self, Read};
+use std::time::SystemTime;
 
 pub(crate) use imp::{Folder, FolderLock};
 
@@ -56,6 +57,10 @@ pub(crate) struct Entry {
     /// Arquivo regular (não link, não pasta, não FIFO).
     pub is_file: bool,
     pub len: u64,
+    /// Última modificação. No Unix é `None` se o mtime for anterior a 1970 ou passar do que o
+    /// `SystemTime` guarda; fora dele, `None` só se o sistema não a dá (um mtime anterior a 1970
+    /// vem como `Some`). Quem decide por idade trata `None` como "não sei" e não apaga.
+    pub modified: Option<SystemTime>,
 }
 
 /// O que uma entrada listada por `Folder::list` é, sem seguir link.
@@ -126,6 +131,7 @@ mod imp {
     use std::os::fd::OwnedFd;
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Component, Path, PathBuf};
+    use std::time::{Duration, SystemTime};
 
     /// Uma pasta aberta. Todas as operações agem nela, não em um caminho refeito do zero.
     pub(crate) struct Folder {
@@ -319,11 +325,19 @@ mod imp {
         }
 
         /// O que `name` é, sem seguir link. `NotFound` se não existe.
+        // `st_mtime_nsec` é `u32` em Linux 32 bits e `c_ulong` nos demais (rustix 1.1.6,
+        // `linux_raw/fs/types.rs`): com `u32`, o `try_from` abaixo é "conversão inútil". Nenhum CI
+        // roda em 32 bits, mas a conversão tem de servir nos dois.
+        #[allow(clippy::useless_conversion)]
         pub(crate) fn stat(&self, name: &str) -> io::Result<Entry> {
             let st = statat(&self.fd, plain_name(name)?, AtFlags::SYMLINK_NOFOLLOW)?;
             Ok(Entry {
                 is_file: FileType::from_raw_mode(st.st_mode) == FileType::RegularFile,
                 len: u64::try_from(st.st_size).unwrap_or(0),
+                modified: u64::try_from(st.st_mtime).ok().and_then(|secs| {
+                    let nanos = u32::try_from(st.st_mtime_nsec).unwrap_or(0);
+                    SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
+                }),
             })
         }
 
@@ -558,6 +572,7 @@ mod imp {
             Ok(Entry {
                 is_file: meta.file_type().is_file(),
                 len: meta.len(),
+                modified: meta.modified().ok(),
             })
         }
 

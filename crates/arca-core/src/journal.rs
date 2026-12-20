@@ -23,6 +23,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 /// Nome do diário dentro da raiz. Reservado: não entra no snapshot nem pode ser destino.
 pub(crate) const JOURNAL_NAME: &str = ".arca-apply-journal";
@@ -379,16 +380,31 @@ fn remove_aside(folder: &Folder, name: &str) -> Result<(), EngineError> {
 /// pegar a trava da pasta; a varredura pode apagar esse temporário vivo e fazer o `save`
 /// falhar. O Warden precisa deixar de usar esse nome (ou pegar a mesma trava/retentar) **antes
 /// de subir o `rev`** para um que tenha esta varredura.
-fn remove_orphan_temporaries(root: &Path) -> Result<(), EngineError> {
+///
+/// Serve a duas pastas: as raízes ligadas (o `recover`, `age = None`, sob a trava das raízes) e
+/// a pasta de conflitos (`Engine::sweep_conflict_orphans`, `age = Some(..)`, sem trava).
+///
+/// `age`: `None` apaga todos, sem ler o mtime. `Some((now, min_age))` só apaga o arquivo regular
+/// com idade (`now` menos o mtime) igual ou maior que `min_age`, e deixa o de mtime no futuro ou
+/// que o sistema não dá (`None`: anterior a 1970 no Unix). Um erro de E/S ao ler o mtime (que
+/// não seja `NotFound`) sobe como `Err`. A idade só protege quem nasce com o mtime de agora: o
+/// temporário do `clear_conflict_losers` é um `rename` e herda o mtime da cópia (ver a docstring
+/// de `Engine::sweep_conflict_orphans`). Não desce em pasta cujo caminho relativo passa de
+/// `MAX_PATH_BYTES`. Devolve quantos apagou.
+pub(crate) fn remove_orphan_temporaries(
+    root: &Path,
+    age: Option<(SystemTime, Duration)>,
+) -> Result<usize, EngineError> {
     let base = match Folder::open_beneath(root, Path::new("")) {
         Ok(base) => base,
         Err(OpenError::NotAFolder) => return Err(EngineError::LocalChanges),
-        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotADirectory => {
             return Err(EngineError::LocalChanges)
         }
         Err(OpenError::Io(e)) => return Err(io_error(e)),
     };
+    let mut removed = 0;
     let mut stack = vec![String::new()];
     let mut chain: Vec<(String, Folder)> = Vec::new();
     while let Some(prefix) = stack.pop() {
@@ -419,16 +435,37 @@ fn remove_orphan_temporaries(root: &Path) -> Result<(), EngineError> {
                         stack.push(rel);
                     }
                 }
-                ListedKind::File { .. } if is_temp_name(name) => match folder.unlink(name) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(io_error(e)),
-                },
+                ListedKind::File { .. } if is_temp_name(name) => {
+                    if let Some((now, min_age)) = age {
+                        let modified = match folder.stat(name) {
+                            Ok(entry) if entry.is_file => entry.modified,
+                            // virou link, pasta ou outro tipo depois da listagem: não é mais o
+                            // que listamos. Reduz a janela do `unlink` em pasta (que aborta a
+                            // varredura), mas não a fecha: uma troca entre o `stat` e o `unlink`
+                            // ainda dá `EISDIR`
+                            Ok(_) => continue,
+                            // sumiu entre a listagem e a leitura: nada a apagar
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                            Err(e) => return Err(io_error(e)),
+                        };
+                        // mtime no futuro (`Err`) ou ilegível (`None`): fica
+                        let old_enough = modified
+                            .is_some_and(|m| now.duration_since(m).is_ok_and(|a| a >= min_age));
+                        if !old_enough {
+                            continue;
+                        }
+                    }
+                    match folder.unlink(name) {
+                        Ok(()) => removed += 1,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(io_error(e)),
+                    }
+                }
                 _ => {}
             }
         }
     }
-    Ok(())
+    Ok(removed)
 }
 
 /// Recupera as raízes de `roots` (P-33 item 2). Lê **todos** os diários antes de tocar em
@@ -461,7 +498,7 @@ pub(crate) fn recover_all(roots: &[PathBuf]) -> Result<RootRecovery, EngineError
             continue;
         }
         swept.push(root);
-        remove_orphan_temporaries(root)?;
+        remove_orphan_temporaries(root, None)?;
     }
     for (root, _) in &loaded {
         Journal::remove(root);
@@ -510,12 +547,12 @@ fn decide_phases(loaded: &[(&PathBuf, Journal)]) -> Result<Vec<Phase>, EngineErr
 #[cfg(test)]
 pub(crate) fn recover_root(root: &Path) -> Result<Option<RootRecovery>, EngineError> {
     let Some(mut journal) = Journal::load(root)? else {
-        remove_orphan_temporaries(root)?;
+        remove_orphan_temporaries(root, None)?;
         return Ok(None);
     };
     let phase = journal.phase;
     let recovery = recover_with(root, &mut journal, phase)?;
-    remove_orphan_temporaries(root)?;
+    remove_orphan_temporaries(root, None)?;
     Journal::remove(root);
     Ok(Some(recovery))
 }
