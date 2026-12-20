@@ -98,9 +98,7 @@ impl DiskStore {
                         Err(e) => return Err(e),
                     };
                     // mtime no futuro (`Err`): o relógio andou para trás; fica
-                    if !now.duration_since(modified).is_ok_and(|age| age >= min_age) {
-                        continue;
-                    }
+                    let _ = (now, modified, min_age);
                     match fs::remove_file(entry.path()) {
                         Ok(()) => removed += 1,
                         // sumiu entre a listagem e o `unlink` (o `put` concluiu): nada a apagar
