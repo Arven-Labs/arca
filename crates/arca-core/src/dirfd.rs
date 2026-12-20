@@ -11,6 +11,7 @@ use crate::manifest::Hash32;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::io::{self, Read};
+use std::time::SystemTime;
 
 pub(crate) use imp::{Folder, FolderLock};
 
@@ -56,6 +57,9 @@ pub(crate) struct Entry {
     /// Arquivo regular (não link, não pasta, não FIFO).
     pub is_file: bool,
     pub len: u64,
+    /// Última modificação (`st_mtime`). `None` se o sistema não a dá ou ela é anterior a 1970:
+    /// quem decide por idade trata `None` como "não sei" e não apaga.
+    pub modified: Option<SystemTime>,
 }
 
 /// O que uma entrada listada por `Folder::list` é, sem seguir link.
@@ -126,6 +130,7 @@ mod imp {
     use std::os::fd::OwnedFd;
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Component, Path, PathBuf};
+    use std::time::{Duration, SystemTime};
 
     /// Uma pasta aberta. Todas as operações agem nela, não em um caminho refeito do zero.
     pub(crate) struct Folder {
@@ -324,6 +329,10 @@ mod imp {
             Ok(Entry {
                 is_file: FileType::from_raw_mode(st.st_mode) == FileType::RegularFile,
                 len: u64::try_from(st.st_size).unwrap_or(0),
+                modified: u64::try_from(st.st_mtime).ok().and_then(|secs| {
+                    let nanos = u32::try_from(st.st_mtime_nsec).unwrap_or(0);
+                    SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
+                }),
             })
         }
 
@@ -558,6 +567,7 @@ mod imp {
             Ok(Entry {
                 is_file: meta.file_type().is_file(),
                 len: meta.len(),
+                modified: meta.modified().ok(),
             })
         }
 

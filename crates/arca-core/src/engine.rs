@@ -16,7 +16,7 @@ use crate::envelope::Header;
 use crate::error::Error;
 use crate::foreign::ForeignAcks;
 use crate::heads::{equivalent_merges, tips, Head};
-use crate::journal::{recover_all, ApplyGroup, Journal, Phase};
+use crate::journal::{recover_all, remove_orphan_temporaries, ApplyGroup, Journal, Phase};
 use crate::kept::{self, KeptOriginal};
 use crate::losers::{self, ClearReport, LoserCopy};
 use crate::manifest::{
@@ -2025,7 +2025,23 @@ impl<S: BlobStore> Engine<S> {
         .await
     }
 
-    /// ESQUELETO (P-25): ainda não varre nada.
+    /// Apaga os temporários órfãos (`.tmp-<16 hex minúsculo>`, arquivo regular) da pasta de
+    /// conflitos `dir`, em qualquer profundidade (P-25). Um processo que morre entre gravar o
+    /// temporário de `save_conflict_losers` e movê-lo, ou entre mover a cópia que `clear_conflict_losers`
+    /// vai apagar e apagá-la, deixa um `.tmp-` com o texto claro de um perdedor (`config` ou
+    /// `secret`) que `list_conflict_losers` não enxerga e que o `recover` não varre (a pasta de
+    /// conflitos fica fora das pastas de classe). Devolve quantos apagou.
+    ///
+    /// Só apaga o que tem idade (agora menos o mtime) **igual ou maior** que `min_age`: a pasta de
+    /// conflitos não tem trava de escrita, então a idade é a única proteção contra apagar o
+    /// temporário de uma gravação viva. `min_age` tem de ser de horas, pelos mesmos limites do
+    /// `DiskStore::sweep_orphans` (`SystemTime` não é monotônico; NFS, SMB e FAT deslocam a idade;
+    /// processo congelado). Temporário com mtime no futuro ou ilegível não é apagado, nem com
+    /// `min_age` zero. Não segue link (abre por `open_beneath`, como o `recover`) e ignora pasta,
+    /// link e qualquer nome fora do padrão. `dir` passa pelas mesmas recusas da gravação
+    /// (`UnsafeConflictsDir`); uma pasta que não existe devolve `Ok(0)`. Para no primeiro erro de
+    /// E/S, fora o `NotFound` de um temporário que sumiu no meio. Nada no código chama este
+    /// método ainda.
     pub async fn sweep_conflict_orphans(
         &self,
         dir: &Path,
@@ -2036,15 +2052,21 @@ impl<S: BlobStore> Engine<S> {
             .await
     }
 
-    /// ESQUELETO (P-25): ainda ignora tudo.
+    /// O corpo de `sweep_conflict_orphans` com o relógio como parâmetro, para os testes fixarem o
+    /// instante.
     async fn sweep_conflict_orphans_at(
         &self,
-        _now: SystemTime,
-        _dir: &Path,
-        _roots: &Roots,
-        _min_age: Duration,
+        now: SystemTime,
+        dir: &Path,
+        roots: &Roots,
+        min_age: Duration,
     ) -> Result<usize, EngineError> {
-        Ok(0)
+        let (dir, live) = (dir.to_path_buf(), live_dirs(roots));
+        run(move || {
+            check_conflicts_dir(&dir, &live)?;
+            remove_orphan_temporaries(&dir, Some((now, min_age)))
+        })
+        .await
     }
 
     /// Os originais que a recuperação de um `apply` interrompido não pôde devolver
