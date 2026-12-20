@@ -95,7 +95,7 @@ impl DiskStore {
                         Ok(modified) => modified,
                         // sumiu entre a listagem e a leitura (o `put` concluiu): nada a apagar
                         Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                        Err(e) => return Err(e),
+                        Err(_) => continue,
                     };
                     // mtime no futuro (`Err`): o relógio andou para trás; fica
                     if !now.duration_since(modified).is_ok_and(|age| age >= min_age) {
