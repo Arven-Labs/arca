@@ -2,6 +2,14 @@
 
 Mais recente no topo.
 
+### 2026-12-21 — Sessão 224 (individual, `AMEACAS.md` §4 conferido e decisão sobre "fonte única"; sem código)
+
+- **Decisão do dono (2026-12-21, chat, "segue a recomendação", opção A):** **fonte única só sob condições**: (1) T15 fechada no primeiro pareamento; (2) pareamento testado em aparelhos reais; (3) T14 aceita por escrito (**ainda não aceita**). Descartadas: declarar fonte única já; só corrigir os fatos.
+- **Conferido por leitura (arca `a134271`, Warden `1f62e942`):** T3, T10, T12, T13, T15, T25, T26 e T27; o §4 dizia "sem código" para o ADR 0018 e "só o CLI" para o pareamento. Nada executado, sem `security-auditor`; as demais linhas da tabela não foram reconferidas.
+- **Achado:** a âncora por código digitado existe na troca de chave e não no primeiro pareamento (P-31 (1)). Não havia item no PENDING do Warden em `1f62e942`; o P215 foi proposto em warden#667.
+- **Próximo (fonte: `AMEACAS.md` §4):** a condição 1, no Warden, com confirmação antes (pareamento e criptografia, §4 do `AGENTS.md`).
+- **Produto da vez (anchor):** nada.
+
 ### 2026-12-21 — Sessão 223 (individual, correção do registro do P-25 e do P-44; sem código)
 
 - **Pedido do dono (2026-12-21, chat):** "sim, corrige o registro do arca", depois de eu abrir `/projeto warden` e achar que o que o arca (#727, Sessão 222) chamava de "Resta no Warden" já estava feito. Erro meu: a Sessão 222 resumiu o PENDING sem ler o Warden e o #727 foi mesclado assim (eu tinha escrito "não conferi", mas mesclei).
