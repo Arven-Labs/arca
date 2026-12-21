@@ -2,6 +2,13 @@
 
 Mais recente no topo.
 
+### 2026-12-20 — Sessão 221 (individual, P-51: decisão "só documentar"; sem código)
+
+- **Decisão do dono (2026-12-20, chat):** abriu `/projeto arca`, escolheu "2" (decidir o P-51) e, entre A (só documentar), B (diário de restauração) e C (limpeza por hash), escolheu **A**. B e C ficam para quando um consumidor real chamar `restore`, com `security-auditor` antes do 1º teste (§4).
+- **Lido:** `restore`, `restore_files`, `write_entries`, `check_target` (`engine.rs:2701`) e `undo_restore` (`engine.rs:2735`). No Warden (`origin/main`, `git grep`, controle `Roots` achou `arca_api.rs:16`) não há chamada de `Engine::restore` nem `TargetNotEmpty`. Não procurei anchor nem kin.
+- **Feito:** só o P-51 em `PENDING.md` (decisão, o que foi lido, saída atual, gatilho de reabertura, linha do `check_target` corrigida). Sem código e sem CI de código.
+- **Próximo:** não li nada além do P-25 e do P-51 para recomendar; o P-25 espera o PR do Warden (`/projeto warden`).
+
 ### 2026-12-20 — Sessão 220 (individual, P-25: `Engine::sweep_conflict_orphans` no `arca-conflicts/`; arca#714)
 
 - **Decisões do dono (2026-12-20, chat):** abriu "P-25: ainda tem o diretório de conflitos e o destino de restore com retry". Em pergunta de opção escolheu **"Só o diretório de conflitos (Recomendado)"**; descartadas: conflitos e depois pensar o restore, só registrar. Plano aprovado ("MANDA BALA"), inclusive a mudança no `dirfd.rs` e `min_age` obrigatório sem constante no arca. O destino de `restore` ficou fora: não é problema de `.tmp-` (`check_target`, `engine.rs:2638`, recusa qualquer arquivo parcial), virou o P-51.
