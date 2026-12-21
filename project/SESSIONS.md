@@ -6,7 +6,7 @@ Mais recente no topo.
 
 - **Decisão do dono (2026-12-21, chat, "segue a recomendação", opção A):** **fonte única só sob condições**: (1) T15 fechada no primeiro pareamento; (2) pareamento testado em aparelhos reais; (3) T14 aceita por escrito (**ainda não aceita**). Descartadas: declarar fonte única já; só corrigir os fatos.
 - **Conferido por leitura (arca `a134271`, Warden `1f62e942`):** T3, T10, T12, T13, T15, T25, T26 e T27; o §4 dizia "sem código" para o ADR 0018 e "só o CLI" para o pareamento. Nada executado, sem `security-auditor`; as demais linhas da tabela não foram reconferidas.
-- **Achado:** a âncora por código digitado existe na troca de chave e não no primeiro pareamento (P-31 (1)). Não havia item no PENDING do Warden.
+- **Achado:** a âncora por código digitado existe na troca de chave e não no primeiro pareamento (P-31 (1)). Não havia item no PENDING do Warden; aberto o P215 lá (warden#667).
 - **Próximo (fonte: `AMEACAS.md` §4):** a condição 1, no Warden, com confirmação antes (pareamento e criptografia, §4 do `AGENTS.md`).
 - **Produto da vez (anchor):** nada.
 
