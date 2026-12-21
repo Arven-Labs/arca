@@ -2,6 +2,14 @@
 
 Mais recente no topo.
 
+### 2026-12-21 — Sessão 223 (individual, correção do registro do P-25 e do P-44; sem código)
+
+- **Pedido do dono (2026-12-21, chat):** "sim, corrige o registro do arca", depois de eu abrir `/projeto warden` e achar que o que o arca (#727, Sessão 222) chamava de "Resta no Warden" já estava feito. Erro meu: a Sessão 222 resumiu o PENDING sem ler o Warden e o #727 foi mesclado assim (eu tinha escrito "não conferi", mas mesclei).
+- **Conferido (`git grep` em `origin/main` do Warden, `0701920f`):** `rev f00dbee`; `sweep_orphans` em `arca_api.rs:493` e `arca_sync.rs:949`; `sweep_conflict_orphans` em `arca_sync.rs:960` (warden#616, mesclado em 2026-12-20); braços `FolderBlocked`/`CleanupBlocked` em `arca_sync.rs:1476` e `:1479`; `write_login_atomically` com retentativa (`mcp_oauth.rs:319`).
+- **Feito:** o P-25 (duas frases "nada o chama ainda", agora riscadas) e o P-44 ("Resta no Warden", riscado e refeito). **Limite que continua:** a retentativa do `write_login_atomically` não fecha a corrida (o comentário do próprio código diz); e **não li** se o `Io` genérico do `recover` tem texto próprio no Warden.
+- **Não conferi:** os itens P207 (2) a (5), P208, P209, P211 e P212 do PENDING do Warden (outra sessão trabalha no P208, warden#647).
+- **Próximo:** não há tarefa do arca com premissa conferida; o resto é do Warden.
+
 ### 2026-12-21 — Sessão 222 (individual, registro do P-44 etapa 3; sem código)
 
 - **Pedido do dono (2026-12-21, chat):** depois de eu escrever "o P-44 etapa 3 depende de decisão sua", ele pediu a explicação e escolheu a opção 2: PR de registro no arca. Eu estava impreciso: li a linha inteira do P-44 (`PENDING.md:28`) e no arca todos os itens estão feitos (#670, #659, #678, #682, #685, #523, #664) ou com limite aceito pelo dono (2026-12-19).
