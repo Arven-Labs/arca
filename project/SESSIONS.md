@@ -2,6 +2,13 @@
 
 Mais recente no topo.
 
+### 2026-12-21 — Sessão 222 (individual, registro do P-44 etapa 3; sem código)
+
+- **Pedido do dono (2026-12-21, chat):** depois de eu escrever "o P-44 etapa 3 depende de decisão sua", ele pediu a explicação e escolheu a opção 2: PR de registro no arca. Eu estava impreciso: li a linha inteira do P-44 (`PENDING.md:28`) e no arca todos os itens estão feitos (#670, #659, #678, #682, #685, #523, #664) ou com limite aceito pelo dono (2026-12-19).
+- **Feito:** o título "Etapa 3, restante (aberta, decisão sua)" foi corrigido e o P-44 ganhou "Resta no Warden" (rev, `.tmp-<16 hex>`, textos do `engine_failure`, `sweep`). É resumo do próprio PENDING; **não conferi o `origin/main` do Warden**, que pode já ter mudado.
+- **Fora desta sessão:** a abertura da Sessão 221 gerou também o workspace#578 (recomendação única na abertura de `/projeto`), mesclado.
+- **Próximo:** `/projeto warden` e `grep` dos 4 itens em `origin/main` antes de planejar (não li o Warden).
+
 ### 2026-12-20 — Sessão 221 (individual, P-51: decisão "só documentar"; sem código)
 
 - **Decisão do dono (2026-12-20, chat):** abriu `/projeto arca`, escolheu "2" (decidir o P-51) e, entre A (só documentar), B (diário de restauração) e C (limpeza por hash), escolheu **A**. B e C ficam para quando um consumidor real chamar `restore`, com `security-auditor` antes do 1º teste (§4).
