@@ -2123,31 +2123,60 @@ mod tests {
         assert!(blocked.headers.contains_key("retry-after"));
     }
 
-    /// O `HubStore` real contra o gateway com 2 pedidos por janela de 1 s.
-    async fn limited_hub_client(setup: &Setup) -> arca_core::hub::HubStore {
+    /// O `HubStore` real contra o gateway com 2 pedidos por janela de 3 s. O gateway roda em outra
+    /// thread, com runtime próprio: na mesma thread do cliente a resposta a um envio recusado nunca
+    /// se perde, e o teste não diria nada sobre o que acontece entre dois processos.
+    fn limited_hub_client(setup: &Setup) -> (arca_core::hub::HubStore, SocketAddr) {
         let limits = Limits {
             account_requests: AccountRule {
                 max_requests: 2,
-                window: Duration::from_secs(1),
+                window: Duration::from_secs(3),
             },
             ..test_limits()
         };
-        let addr = serve(setup.gateway(limits, vec![])).await;
-        arca_core::hub::HubStore::new(&format!("http://{addr}"), &rw_token(SUB_A, 100_000_000))
-            .unwrap()
+        let gateway = setup.gateway(limits, vec![]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let _ = gateway
+                    .serve(TcpListener::from_std(listener).unwrap())
+                    .await;
+            });
+        }));
+        let store =
+            arca_core::hub::HubStore::new(&format!("http://{addr}"), &rw_token(SUB_A, 100_000_000))
+                .unwrap();
+        (store, addr)
+    }
+
+    /// Premissa: a janela da conta está mesmo esgotada (pedido acima do limite não a consome).
+    async fn assert_account_is_limited(addr: SocketAddr) {
+        let (id, _) = obj(ObjectKind::Blob, b"premissa");
+        let rw = rw_token(SUB_A, 100_000_000);
+        let refused = send_ok(addr, &request("GET", &url(&id), Some(&rw), &[])).await;
+        assert_eq!(refused.status, 429);
     }
 
     #[tokio::test]
     async fn hub_client_waits_out_the_account_limit_and_finishes() {
         use arca_core::store::BlobStore;
         let setup = Setup::new();
-        let store = limited_hub_client(&setup).await;
+        let (store, addr) = limited_hub_client(&setup);
         let objects = [
             obj(ObjectKind::Blob, b"um"),
             obj(ObjectKind::Blob, b"dois"),
             obj(ObjectKind::Blob, b"tres"),
         ];
-        for (id, bytes) in &objects {
+        for (index, (id, bytes)) in objects.iter().enumerate() {
+            if index == 2 {
+                assert_account_is_limited(addr).await;
+            }
             assert_eq!(store.put(id, bytes).await, Ok(()));
         }
         for (id, bytes) in &objects {
@@ -2161,12 +2190,13 @@ mod tests {
     async fn hub_client_waits_out_the_account_limit_on_a_large_upload() {
         use arca_core::store::BlobStore;
         let setup = Setup::new();
-        let store = limited_hub_client(&setup).await;
+        let (store, addr) = limited_hub_client(&setup);
         let (first, first_bytes) = obj(ObjectKind::Blob, b"um");
         let (second, second_bytes) = obj(ObjectKind::Blob, b"dois");
         let (large, large_bytes) = obj(ObjectKind::Blob, &vec![7u8; 4 * 1024 * 1024]);
         assert_eq!(store.put(&first, &first_bytes).await, Ok(()));
         assert_eq!(store.put(&second, &second_bytes).await, Ok(()));
+        assert_account_is_limited(addr).await;
         assert_eq!(store.put(&large, &large_bytes).await, Ok(()));
     }
 
