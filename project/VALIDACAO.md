@@ -32,17 +32,18 @@ cd desktop && npm ci && npm run tauri dev
 
 1. Em **Workspace → Hubs → Add hub**, informe `https://<máquina>.<tailnet>.ts.net:7420` e a chave do passo acima, e entre no hub.
 2. Na tela **Sync**, "Start sync on this device" (cria a chave do cofre).
-3. "Turn on arca mode" e confirme. O app faz um Pull antes e não liga o modo se ele falhar (o comportamento com um cofre que nunca publicou no Arweave não foi conferido).
+3. "Turn on arca mode" e confirme. Num cofre já pareado no sync antigo o app faz um Pull antes e não liga o modo se ele falhar; um cofre novo, como o deste roteiro, liga sem Pull.
 4. Em "Hub for automatic sync", escolha o hub. Clique em "Sync now".
 
 ### Parear o aparelho B
 
 1. Em B, salve o mesmo hub. Em "Pair a device with arca", clique em "Start": ele mostra um código.
-2. Em A, "Start" na mesma seção, escolha B e **digite** o código.
-3. A mostra uma impressão da chave. **Digite-a** em B.
-4. Em B, ligue o modo arca, escolha o hub e "Sync now".
+2. Em A, "Start" na mesma seção, escolha B e digite um código **errado** de propósito: ele deve ser recusado. Anote o texto do erro.
+3. Em A, tente de novo e **digite** o código certo (se preciso, recomece nos dois lados; não conferido). Faça o teste do passo 2 antes, porque depois de pareado B tem a chave e só sabe entregá-la, não mostra mais código.
+4. A mostra uma impressão da chave. **Digite-a** em B.
+5. Em B, ligue o modo arca, escolha o hub e "Sync now".
 
-**Registre:** B recebeu os arquivos de A? Repita o passo 2 com um código errado num segundo pareamento: ele deve ser recusado.
+**Registre:** o código errado foi recusado? B recebeu os arquivos de A?
 
 > O P215 do Warden vai mudar o pareamento (o segundo código passa a levar também o do último manifest). Se os PRs 2 e 3 dele já entraram, as telas pedem mais do que está aqui.
 
@@ -89,7 +90,7 @@ Com A, B e o hub no ar: crie, edite e apague uma nota em A; depois o mesmo em B.
 
 A arca não envia nada a um backup externo pelo Warden hoje, então o custo é o de copiar o volume do hub para fora.
 
-1. Meça o tamanho do cofre e o de `<data-dir>/arca` depois de alguns dias de uso (`du -sb`). A diferença é o peso do histórico, que não é apagado (ADR 0011).
+1. Meça o tamanho do cofre e o de `<data-dir>/arca` depois de alguns dias de uso (`du -sb`). A diferença é, na maior parte, o histórico, que não é apagado (ADR 0011); ela inclui também o acréscimo da cifra e, se ligados, os logins MCP.
 2. Pesquise o preço **no dia** para 1 GB, 10 GB e 100 GB.
 
 - **Compare com:** teto de US$ 1/mês (ADR 0007) e gatilho de reavaliação em US$ 0,50/mês (ADR 0017).
