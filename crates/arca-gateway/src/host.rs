@@ -2123,6 +2123,53 @@ mod tests {
         assert!(blocked.headers.contains_key("retry-after"));
     }
 
+    /// O `HubStore` real contra o gateway com 2 pedidos por janela de 1 s.
+    async fn limited_hub_client(setup: &Setup) -> arca_core::hub::HubStore {
+        let limits = Limits {
+            account_requests: AccountRule {
+                max_requests: 2,
+                window: Duration::from_secs(1),
+            },
+            ..test_limits()
+        };
+        let addr = serve(setup.gateway(limits, vec![])).await;
+        arca_core::hub::HubStore::new(&format!("http://{addr}"), &rw_token(SUB_A, 100_000_000))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn hub_client_waits_out_the_account_limit_and_finishes() {
+        use arca_core::store::BlobStore;
+        let setup = Setup::new();
+        let store = limited_hub_client(&setup).await;
+        let objects = [
+            obj(ObjectKind::Blob, b"um"),
+            obj(ObjectKind::Blob, b"dois"),
+            obj(ObjectKind::Blob, b"tres"),
+        ];
+        for (id, bytes) in &objects {
+            assert_eq!(store.put(id, bytes).await, Ok(()));
+        }
+        for (id, bytes) in &objects {
+            assert_eq!(store.get(id).await, Ok(Some(bytes.clone())));
+        }
+    }
+
+    /// O gateway recusa sem ler o corpo: o cliente ainda precisa enxergar o `429` de um envio
+    /// grande, e não só uma conexão cortada.
+    #[tokio::test]
+    async fn hub_client_waits_out_the_account_limit_on_a_large_upload() {
+        use arca_core::store::BlobStore;
+        let setup = Setup::new();
+        let store = limited_hub_client(&setup).await;
+        let (first, first_bytes) = obj(ObjectKind::Blob, b"um");
+        let (second, second_bytes) = obj(ObjectKind::Blob, b"dois");
+        let (large, large_bytes) = obj(ObjectKind::Blob, &vec![7u8; 4 * 1024 * 1024]);
+        assert_eq!(store.put(&first, &first_bytes).await, Ok(()));
+        assert_eq!(store.put(&second, &second_bytes).await, Ok(()));
+        assert_eq!(store.put(&large, &large_bytes).await, Ok(()));
+    }
+
     #[tokio::test]
     async fn account_limit_refuses_requests_after_max_with_429() {
         let setup = Setup::new();

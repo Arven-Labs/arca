@@ -1118,6 +1118,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_429_with_retry_after_zero_repeats_once_as_unavailable() {
+        let (hub, store) = setup().await;
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.force_status = Some(429);
+            state.force_retry_after = Some("0".to_string());
+        }
+        let id = obj(ObjectKind::Blob, b"x").0;
+        assert_eq!(
+            store.get(&id).await,
+            Err(StoreError::Unavailable(io::ErrorKind::Other))
+        );
+        assert_eq!(hub.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_429_without_a_usable_retry_after_does_not_repeat() {
+        for value in [None, Some("61"), Some("abc")] {
+            let (hub, store) = setup().await;
+            {
+                let mut state = hub.state.lock().unwrap();
+                state.force_status = Some(429);
+                state.force_retry_after = value.map(str::to_string);
+            }
+            let id = obj(ObjectKind::Blob, b"x").0;
+            assert_eq!(
+                store.get(&id).await,
+                Err(StoreError::Unavailable(io::ErrorKind::Other)),
+                "{value:?}"
+            );
+            assert_eq!(hub.seen().len(), 1, "{value:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn retry_after_one_second_waits_before_repeating() {
         let (hub, store) = setup().await;
         {
