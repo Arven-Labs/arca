@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-22 — Sessão 225 (individual, roteiro dos experimentos do MVP; sem código)
+
+- **Pedido do dono (2026-12-22, chat, "segue a recomendação"):** escrever `project/VALIDACAO.md`, a etapa 4 do plano da Fase 4 (Sessão 103).
+- **Feito:** `VALIDACAO.md` (preparo do ambiente e experimentos 1 a 6 do `SPEC.md` §10), linha no `INDEX.md` e o P-52.
+- **Achado:** não há caminho no app para restaurar o cofre só com as 24 palavras (P-52). O 3c do roteiro fica como falha registrada, não como passo.
+- **Como foi conferido:** leitura do Warden `72144d3c` e da arca `f00dbee`. Nada foi executado, nenhum comando do roteiro foi rodado, sem `security-auditor`. A release `v0.1.2` do Warden não tem arquivo da arca (`git ls-tree` da tag).
+- **Próximo (fonte: `VALIDACAO.md`):** o dono executar os experimentos 1 a 4; decidir o P-52.
+- **Produto da vez (anchor):** nada.
+
 ### 2026-12-21 — Sessão 224 (individual, `AMEACAS.md` §4 conferido e decisão sobre "fonte única"; sem código)
 
 - **Decisão do dono (2026-12-21, chat, "segue a recomendação", opção A):** **fonte única só sob condições**: (1) T15 fechada no primeiro pareamento; (2) pareamento testado em aparelhos reais; (3) T14 aceita por escrito (**ainda não aceita**). Descartadas: declarar fonte única já; só corrigir os fatos.
