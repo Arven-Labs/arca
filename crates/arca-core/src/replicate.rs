@@ -12,6 +12,7 @@ use crate::object::{ObjectId, ObjectKind};
 use crate::seen::Seen;
 use crate::store::{verified_fetch, verified_get, BlobStore, Fetched, StoreError};
 use std::collections::HashSet;
+use std::io;
 use std::sync::Mutex;
 
 /// O que uma chamada de `replicate` fez.
@@ -34,7 +35,8 @@ pub struct ReplicateReport {
     /// acusado em toda rodada.
     pub missing: Vec<ObjectId>,
     /// Objetos que a origem listou e falharam no `get` (erro de E/S): pulados. Um blob assim
-    /// retém os manifests; um manifest assim não.
+    /// retém os manifests; um manifest assim não. **Exceção:** recusa sistêmica da origem
+    /// (`refusal_aborts`) não vira `unreadable`; a rodada inteira devolve `Err`.
     pub unreadable: Vec<ObjectId>,
     /// Objetos que não começam com um envelope válido do tipo do id (lixo, truncado, tipo
     /// trocado): nunca gravados, e não retêm os manifests (nenhum manifest legítimo cita lixo).
@@ -116,6 +118,31 @@ impl ReplicaStatus {
     }
 }
 
+/// De onde vem a origem: o `PermissionDenied` de um `get` da origem significa coisas diferentes
+/// nos dois lados.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// Origem local (`Engine::push`): um arquivo sem permissão é só `unreadable` daquele objeto
+    /// (o resto do lote segue e os manifests ficam retidos), como diz `ReplicateReport::unreadable`.
+    Local,
+    /// Origem remota (`Engine::pull`): `PermissionDenied` é a recusa de autenticação do hub
+    /// (`401` depois do refresh, `403`, `410`) e recusa a rodada inteira.
+    Remote,
+}
+
+/// Se o erro de leitura de UM objeto da origem encerra a rodada em vez de marcar o objeto como
+/// `unreadable`. `WouldBlock` é o `429` depois da repetição única de `send_authed`
+/// (`hub.rs::check_status`; limite de taxa do gateway/hub) em qualquer origem; `PermissionDenied`
+/// é recusa de autenticação só quando a origem é remota (P-53 (d)). Os demais `Unavailable` são
+/// falha daquele objeto e seguem por objeto (P-32: um objeto ilegível não trava o lote).
+fn refusal_aborts(error: &StoreError, origin: Origin) -> bool {
+    match error {
+        StoreError::Unavailable(io::ErrorKind::WouldBlock) => true,
+        StoreError::Unavailable(io::ErrorKind::PermissionDenied) => origin == Origin::Remote,
+        _ => false,
+    }
+}
+
 /// Copia para `to` os blobs e depois os manifests que `from` tem e `to` não tem.
 /// Idempotente e retomável.
 pub(crate) async fn replicate<A: BlobStore, B: BlobStore>(
@@ -132,7 +159,15 @@ pub(crate) async fn replicate<A: BlobStore, B: BlobStore>(
         judged: &judged,
         start: StartAt::Zero,
     };
-    replicate_budgeted(from, to, |_| false, |_| Verdict::Accept, &budget).await
+    replicate_budgeted(
+        from,
+        to,
+        |_| false,
+        |_| Verdict::Accept,
+        &budget,
+        Origin::Local,
+    )
+    .await
 }
 
 /// O teto de bytes de uma rodada de `replicate_budgeted` e a memória do que a leitura para
@@ -211,12 +246,17 @@ pub(crate) enum Verdict {
 /// o que já foi julgado não é lido de novo (`Budget::judged`). O objeto que não coube já foi
 /// lido da origem: a próxima rodada o lê de novo. Os outros limites conhecidos estão em
 /// `ReplicateReport::byte_limit_reached`.
+///
+/// Recusa sistêmica da origem (`refusal_aborts`: `Unavailable(WouldBlock)` em qualquer origem e
+/// `Unavailable(PermissionDenied)` com `Origin::Remote`) aborta a rodada com `Err`, em vez de
+/// virar `unreadable` de UM objeto. `list` e o destino já abortavam por `?`.
 pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
     from: &A,
     to: &B,
     known: impl Fn(&ObjectId) -> bool,
     classify: impl Fn(&[u8]) -> Verdict,
     budget: &Budget<'_>,
+    origin: Origin,
 ) -> Result<ReplicateReport, StoreError> {
     let max_bytes = budget.max_bytes;
     let mut spent_bytes: u64 = 0;
@@ -239,7 +279,17 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
         if kind == ObjectKind::Manifest && blob_gap {
             report.manifests_withheld = true;
             // nada é gravado, mas uma rotação não pode ficar escondida atrás de um blob ruim
-            classify_foreign(from, ids, &have, &known, &classify, budget, &mut report).await;
+            classify_foreign(
+                from,
+                ids,
+                &have,
+                &known,
+                &classify,
+                budget,
+                &mut report,
+                origin,
+            )
+            .await?;
             break;
         }
         let mut seen = HashSet::new();
@@ -306,6 +356,10 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
                 // `Corrupt` de `get`, e `verified_fetch` não o devolve). Um backend de
                 // terceiros que o devolva cai aqui como na `main`: acusado, sem gasto
                 Err(StoreError::Corrupt) => report.corrupt.push(id),
+                // recusa sistêmica da origem não é daquele objeto: para a rodada (P-53 (d))
+                Err(e @ StoreError::Unavailable(_)) if refusal_aborts(&e, origin) => {
+                    return Err(e);
+                }
                 // falha ao ler UM objeto da origem não trava o lote; erro do destino aborta
                 Err(StoreError::Unavailable(_)) => report.unreadable.push(id),
                 Err(e) => return Err(e),
@@ -369,7 +423,9 @@ fn stop_at_byte_limit(report: &mut ReplicateReport, kind: ObjectKind) {
 /// O `known` do `Engine::pull` só recebe uma época estrangeira se `epoch <= mine`, ou se já foi
 /// reconhecida, ou se coube nas 256 pendências; fora disso ela é lida de novo, e gasta orçamento,
 /// a cada rodada. Malformado e próprio (aceito ou forjado) vão para `budget.judged`. Objeto que
-/// falha na leitura ou no hash não entra em nenhum e não gasta orçamento.
+/// falha na leitura ou no hash não entra em nenhum e não gasta orçamento. Recusa sistêmica da
+/// origem (`refusal_aborts`) devolve `Err` e encerra a rodada; os demais erros de leitura seguem
+/// pulando o manifest.
 async fn classify_foreign<A: BlobStore>(
     from: &A,
     ids: Vec<ObjectId>,
@@ -378,7 +434,8 @@ async fn classify_foreign<A: BlobStore>(
     classify: &impl Fn(&[u8]) -> Verdict,
     budget: &Budget<'_>,
     report: &mut ReplicateReport,
-) {
+    origin: Origin,
+) -> Result<(), StoreError> {
     let mut seen = HashSet::new();
     let pending: Vec<ObjectId> = ids
         .into_iter()
@@ -396,18 +453,23 @@ async fn classify_foreign<A: BlobStore>(
             report.byte_limit_reached = true;
             break;
         }
-        let Ok(Some(bytes)) = verified_get(from, &id).await else {
-            continue;
-        };
-        read_bytes = read_bytes.saturating_add(bytes.len() as u64);
-        if is_envelope_of(ObjectKind::Manifest, &bytes) {
-            if let Verdict::Foreign(epoch) = classify(&bytes) {
-                report.foreign_epochs.push(ForeignEpoch { epoch, id });
-                continue;
+        match verified_get(from, &id).await {
+            Ok(Some(bytes)) => {
+                read_bytes = read_bytes.saturating_add(bytes.len() as u64);
+                if is_envelope_of(ObjectKind::Manifest, &bytes) {
+                    if let Verdict::Foreign(epoch) = classify(&bytes) {
+                        report.foreign_epochs.push(ForeignEpoch { epoch, id });
+                        continue;
+                    }
+                }
+                budget.judged.lock().unwrap().insert(id);
             }
+            Ok(None) => {}
+            Err(e) if refusal_aborts(&e, origin) => return Err(e),
+            Err(_) => {}
         }
-        budget.judged.lock().unwrap().insert(id);
     }
+    Ok(())
 }
 
 /// O índice, em `0..len`, por onde a leitura de `classify_foreign` começa. Falha da fonte de
@@ -602,10 +664,8 @@ mod tests {
         }
         async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
             self.gets.lock().unwrap().push(*id);
-            if let Some((failed, error)) = &self.fail {
-                if failed == id {
-                    return Err(error.clone());
-                }
+            if let Some(fail) = self.fail.as_ref().filter(|(failed, _)| failed == id) {
+                return Err(fail.1.clone());
             }
             self.inner.get(id).await
         }
@@ -1076,9 +1136,16 @@ mod tests {
             judged: &judged,
             start: StartAt::Zero,
         };
-        replicate_budgeted(from, to, |_| false, |_| Verdict::Accept, &budget)
-            .await
-            .unwrap()
+        replicate_budgeted(
+            from,
+            to,
+            |_| false,
+            |_| Verdict::Accept,
+            &budget,
+            Origin::Remote,
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]

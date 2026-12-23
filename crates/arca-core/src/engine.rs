@@ -26,7 +26,8 @@ use crate::manifest::{
 use crate::merge::{common_ancestor, fit_copy_name, merge_files, reachable, Conflict, Side};
 use crate::object::{ObjectId, ObjectKind};
 use crate::replicate::{
-    replicate, replicate_budgeted, Budget, ReplicateReport, StartAt, Verdict, MAX_PULL_BYTES,
+    replicate, replicate_budgeted, Budget, Origin, ReplicateReport, StartAt, Verdict,
+    MAX_PULL_BYTES,
 };
 use crate::scan::{scan_class_with, Candidate, ScanFilter, Skipped, MAX_FILE_BYTES};
 use crate::seen::{Seen, MAX_SEEN};
@@ -874,6 +875,11 @@ impl<S: BlobStore> Engine<S> {
     /// `k` manifests cabendo no orçamento (`k >= 1`) e `n` na lista, a chance por rodada de um
     /// `Engine` novo é cerca de `k / n`, e um backend hostil que controla a ordem e o tamanho da
     /// lista pode torná-la arbitrariamente pequena.
+    ///
+    /// **Recusa sistêmica da origem aborta a rodada com `Err` (P-53 (d)):** `Unavailable(WouldBlock)`
+    /// (o `429` depois da repetição única do `HubStore`) e, sendo origem remota como aqui,
+    /// `Unavailable(PermissionDenied)` (`401` depois do refresh, `403`, `410`). O erro de leitura
+    /// de UM objeto segue indo para `report.unreadable`, como antes.
     pub async fn pull<R: BlobStore>(&self, remote: &R) -> Result<ReplicateReport, EngineError> {
         // a trava do estado cobre a leitura, a rodada e a gravação da pendência (ADR 0018)
         let _state_lock = self.lock_state().await?;
@@ -898,6 +904,7 @@ impl<S: BlobStore> Engine<S> {
                 judged: &self.judged_seen,
                 start: self.pull_start,
             },
+            Origin::Remote,
         )
         .await?;
         self.note_foreign(mine, &report.foreign_epochs).await?;
@@ -931,7 +938,9 @@ impl<S: BlobStore> Engine<S> {
 
     /// Empurra o armazenamento deste dispositivo (confiável) para `remote`: copia os blobs e
     /// depois os manifests que o remoto não tem, sem apagar nada. Não filtra, porque a origem é
-    /// local. `Ok` com `manifests_withheld` não é sucesso (um blob local não pôde ser lido), e
+    /// local. `Ok` com `manifests_withheld` não é sucesso (um blob local não pôde ser lido,
+    /// inclusive `Unavailable(PermissionDenied)` de um arquivo sem permissão: a origem é local,
+    /// `Origin::Local`, e segue como `unreadable`), e
     /// um manifest local listado e não entregue só aparece em `ReplicateReport::missing`, sem
     /// ligar a flag. O caminho inverso é `pull`.
     pub async fn push<R: BlobStore>(&self, remote: &R) -> Result<ReplicateReport, StoreError> {
