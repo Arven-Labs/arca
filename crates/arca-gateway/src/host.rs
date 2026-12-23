@@ -733,7 +733,7 @@ impl<F: StoreFactory> Gateway<F> {
     ) {
         if matches!(
             error,
-            StoreError::QuotaExceeded | StoreError::Unavailable(_) | StoreError::AccountGone
+            StoreError::QuotaExceeded | StoreError::Unavailable(_) | StoreError::Corrupt
         ) {
             debug_assert!(
                 served._permits.is_some(),
