@@ -27,9 +27,10 @@ pub const CLOCK_LEEWAY_SECS: u64 = 60;
 /// Teto do `kid` na configuração (o token já tem teto próprio).
 pub const MAX_KID_BYTES: usize = 128;
 
-/// As oito chaves públicas Ed25519 de ordem pequena (subgrupo de torção, ordem 8): com qualquer
-/// uma delas uma assinatura forjada sem chave privada verifica (R = identidade, S = 0, cota até
-/// `k` múltiplo da ordem; medido no PR #766). Valores gerados por
+/// As oito chaves públicas Ed25519 de ordem pequena (subgrupo de torção, ordens 1, 2, 4 e 8):
+/// com qualquer uma delas uma assinatura forjada sem chave privada verifica (R = identidade,
+/// S = 0 e `cota` variada até `k ≡ 0 (mod ordem(A))`; medido no PR #766 para zero, identidade
+/// e ordem 2; para as outras, a mesma condição segue da ordem). Valores gerados por
 /// `project/vetores/chaves_fracas_ed25519.py`, na ordem lexicográfica do hex.
 const SMALL_ORDER_PUBLIC_KEYS: [[u8; 32]; 8] = [
     [

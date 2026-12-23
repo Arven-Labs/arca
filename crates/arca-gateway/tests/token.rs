@@ -764,9 +764,9 @@ fn verifier_config_rejects_small_order_public_keys() {
 #[test]
 fn verifier_accepts_keys_that_only_resemble_small_order_keys() {
     // O verificador compara os 32 bytes da lista; não decodifica o ponto. Os bytes mutados
-    // podem não ser pontos Ed25519 válidos, e isso não muda o que este teste prova. O XOR de
-    // 0x02 nunca leva uma das oito chaves da lista a outra (elas diferem em 0x01 no byte 0 ou
-    // 0x80 no byte 31).
+    // podem não ser pontos Ed25519 válidos, e isso não muda o que este teste prova. Os únicos
+    // pares da lista que diferem em um só byte diferem em 0x01 no byte 0 ou 0x80 no byte 31;
+    // nenhum par difere por 0x02, então o XOR de 0x02 nunca vira outra chave da lista.
     let mut refused = Vec::new();
     for hex in SMALL_ORDER_KEYS {
         for position in 0..32 {
@@ -791,18 +791,15 @@ fn gateway_config_rejects_small_order_public_key() {
         ENV_S3_ACCESS_KEY_ID, ENV_S3_BUCKET, ENV_S3_ENDPOINT, ENV_S3_REGION,
         ENV_S3_SECRET_ACCESS_KEY, ENV_TOKEN_AUD, ENV_TOKEN_ISS, ENV_TOKEN_KEYS,
     };
-    let mut accepted = Vec::new();
-    for hex in SMALL_ORDER_KEYS {
-        let entry = format!(
-            "{{\"kid\":\"k1\",\"key\":\"{}\"}}",
-            URL_SAFE_NO_PAD.encode(unhex(hex))
-        );
+    // Par válido de `config.rs` (aceito pela config, fora da denylist de PUB1/PUB2).
+    const VALID_PUB_HEX: &str = "3f8664789b21e5d54cab1433dbaa008fa6e92489023ae27db3b3b878a124c239";
+    let parse = |entries: String| -> Result<GatewayConfig, GatewayConfigError> {
         let map: HashMap<&'static str, String> = [
             (ENV_LISTEN, "127.0.0.1:8443".to_string()),
             (ENV_LEDGER_PATH, "/tmp/arca-ledger.sqlite".to_string()),
             (ENV_TOKEN_ISS, ISS.to_string()),
             (ENV_TOKEN_AUD, AUD.to_string()),
-            (ENV_TOKEN_KEYS, format!("[{entry}]")),
+            (ENV_TOKEN_KEYS, entries),
             (ENV_S3_ENDPOINT, "https://s3.example".to_string()),
             (ENV_S3_REGION, "us-west-004".to_string()),
             (ENV_S3_BUCKET, "arca-backup".to_string()),
@@ -811,13 +808,37 @@ fn gateway_config_rejects_small_order_public_key() {
         ]
         .into_iter()
         .collect();
-        match GatewayConfig::from_lookup(|name| map.get(name).cloned()) {
+        GatewayConfig::from_lookup(|name| map.get(name).cloned())
+    };
+    let entry = |kid: &str, hex: &str| {
+        format!(
+            "{{\"kid\":\"{kid}\",\"key\":\"{}\"}}",
+            URL_SAFE_NO_PAD.encode(unhex(hex))
+        )
+    };
+    let mut wrong = Vec::new();
+    // Controle positivo: o mesmo caminho aceita uma chave válida, então a recusa abaixo não é
+    // "qualquer entrada vira InvalidTokenConfig".
+    if let Err(err) = parse(format!("[{}]", entry("k1", VALID_PUB_HEX))) {
+        wrong.push(format!("controle válido: {err:?}"));
+    }
+    for hex in SMALL_ORDER_KEYS {
+        match parse(format!("[{}]", entry("k1", hex))) {
             Err(GatewayConfigError::InvalidTokenConfig) => {}
-            other => accepted.push(format!("{hex}: {other:?}")),
+            other => wrong.push(format!("{hex}: {other:?}")),
+        }
+        for entries in [
+            format!("[{},{}]", entry("k1", VALID_PUB_HEX), entry("k2", hex)),
+            format!("[{},{}]", entry("k1", hex), entry("k2", VALID_PUB_HEX)),
+        ] {
+            match parse(entries) {
+                Err(GatewayConfigError::InvalidTokenConfig) => {}
+                other => wrong.push(format!("par {hex}: {other:?}")),
+            }
         }
     }
     assert!(
-        accepted.is_empty(),
-        "configuração aceitou chave pública de ordem pequena: {accepted:#?}"
+        wrong.is_empty(),
+        "configuração errou com chave pública de ordem pequena: {wrong:#?}"
     );
 }
