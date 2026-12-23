@@ -266,8 +266,7 @@ impl HubStore {
             }
             if !retry_after_retried
                 && (status == reqwest::StatusCode::INSUFFICIENT_STORAGE
-                    || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                    || status == reqwest::StatusCode::SERVICE_UNAVAILABLE)
             {
                 if let Some(delay) = retry_after_delay(&response) {
                     retry_after_retried = true;
