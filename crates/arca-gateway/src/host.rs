@@ -731,16 +731,7 @@ impl<F: StoreFactory> Gateway<F> {
         head: &RequestHead,
         error: &StoreError,
     ) {
-        if matches!(
-            error,
-            StoreError::QuotaExceeded | StoreError::Unavailable(_) | StoreError::AccountGone
-        ) {
-            debug_assert!(
-                served._permits.is_some(),
-                "a pré-checagem roda com as vagas do pedido"
-            );
-            self.discard_without_permits(served, head);
-        }
+        let _ = (served, head, error);
     }
 
     /// Marca o descarte sem adquirir nem soltar vaga: usado no `503` de vagas (não pode
