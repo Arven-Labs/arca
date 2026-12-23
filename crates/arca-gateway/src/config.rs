@@ -247,6 +247,7 @@ mod tests {
     use std::collections::HashMap;
 
     const PUB1_HEX: &str = "a1037dc94fb551c60fe40fb77c4b8f92c554f952026e9339094c5819024c3192";
+    const PUB2_HEX: &str = "e2c75b9e22b7fee576b30b93572deb302e1a10573aaf5b72e5baa83f045697d1";
     const SUB: &str = "0190f3a2-7c1b-7d2e-8a3f-4b5c6d7e8f90";
     const PRIV1: &str = "302e020100300506032b657004220420cc80ae07ef9d56c87caf2235b2237c955fe0a18cfa6604693bee201d2e73aadc";
 
@@ -437,5 +438,24 @@ mod tests {
         ] {
             assert!(Cidr::parse(bad).is_none(), "aceitou {bad:?}");
         }
+    }
+
+    #[test]
+    fn config_rejects_the_published_test_public_keys() {
+        let mut accepted = Vec::new();
+        for pub_hex in [PUB1_HEX, PUB2_HEX] {
+            for kid in ["k1", "prod"] {
+                let mut map = valid_map();
+                map.insert(ENV_TOKEN_KEYS, format!("[{}]", key_entry(kid, pub_hex)));
+                match parse(&map) {
+                    Err(ConfigError::InvalidTokenConfig) => {}
+                    other => accepted.push(format!("{pub_hex} kid={kid}: {other:?}")),
+                }
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "aceitou chave pública de teste: {accepted:#?}"
+        );
     }
 }
