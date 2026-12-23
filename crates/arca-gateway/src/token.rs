@@ -339,7 +339,7 @@ impl Verifier {
         if claims.cota > i64::MAX as u64 {
             return Err(Recusa::BadClaim("cota"));
         }
-        if agora >= claims.exp {
+        if agora > claims.exp {
             return Err(Recusa::Expired);
         }
         if claims.exp > agora.saturating_add(MAX_LIFETIME_SECS) {
