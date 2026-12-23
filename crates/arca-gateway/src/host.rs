@@ -690,7 +690,7 @@ impl<F: StoreFactory> Gateway<F> {
     ) {
         let limit = server::body_limit(&head.method, &head.target);
         if head.headers_named("transfer-encoding").next().is_some()
-            || head.headers_named("content-length").count() > 1
+            || head.headers_named("content-length").count() > 2
         {
             return;
         }
