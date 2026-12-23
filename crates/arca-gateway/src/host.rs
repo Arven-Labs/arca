@@ -743,8 +743,8 @@ impl<F: StoreFactory> Gateway<F> {
         }
     }
 
-    /// Marca o descarte sem tentar vaga: para a recusa que já falhou por falta de vaga (`503`),
-    /// que não pode readquirir uma vaga recém-liberada e segurá-la durante o descarte.
+    /// Marca o descarte sem adquirir nem soltar vaga: usado no `503` de vagas (não pode
+    /// readquirir uma vaga recém-liberada) e na pré-checagem, que já segura as vagas do pedido.
     fn discard_without_permits(&self, served: &mut Served, head: &RequestHead) {
         if let Some(length) = discardable_upload_length(head) {
             served.discard = length;
@@ -2781,7 +2781,7 @@ mod tests {
             .is_err());
         assert_eq!(gateway.global.available_permits(), 16);
 
-        let rw = rw_token(SUB_A, 1_000_000_000);
+        let rw = rw_token(SUB_A, i64::MAX as u64);
         let oversized = arca_core::server::MAX_BLOB_OBJECT_BYTES + 1;
         let (mut stream, response) = put_head(addr, &rw, &id, oversized).await;
         assert_eq!(response.status, 413);
