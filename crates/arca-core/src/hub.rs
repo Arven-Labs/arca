@@ -239,8 +239,9 @@ impl HubStore {
     }
 
     /// Envia a requisição com o token atual. Em `401` renova e repete uma vez com os mesmos
-    /// bytes/url; em `507`/`503` com `Retry-After` válido (≤ 60 s) espera e repete uma vez. Cada
-    /// classe tem no máximo um retry (até 3 tentativas no total).
+    /// bytes/url; em `507`/`503`/`429` com `Retry-After` válido (≤ 60 s) espera e repete uma vez.
+    /// Cada classe tem no máximo um retry (até 3 tentativas no total); os três status dividem a
+    /// mesma classe.
     async fn send_authed<F>(
         &self,
         upload_bytes: u64,
@@ -265,7 +266,8 @@ impl HubStore {
             }
             if !retry_after_retried
                 && (status == reqwest::StatusCode::INSUFFICIENT_STORAGE
-                    || status == reqwest::StatusCode::SERVICE_UNAVAILABLE)
+                    || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
             {
                 if let Some(delay) = retry_after_delay(&response) {
                     retry_after_retried = true;
