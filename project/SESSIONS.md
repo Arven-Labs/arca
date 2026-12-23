@@ -2,6 +2,18 @@
 
 Mais recente no topo.
 
+### 2026-12-22 — Sessão 227 (individual, o gateway aceita o token do portal do arven; só teste)
+
+- **Pedido do dono:** começar o portal do arven pela emissão do token (arven#71); este PR é a prova de compatibilidade do plano aprovado.
+- **Feito:** em `crates/arca-gateway/tests/token.rs`, os dois vetores do emissor do arven (`backup:rw` e `backup:ro` com cota 0) são aceitos pelo `Verifier` do gateway de `now-60` a `exp-1` e recusados em `now-61` e em `exp`. O token vale 3540 s (errata do ADR 0009 do arven; nota no ADR 0019).
+- **CI:** verde no `d2a3e71` (run 51215288248). É teste de compatibilidade de código que já existia: não teve rodada vermelha.
+- **Revisão (`adversarial-reviewer`, sobre `72fcbd9`):** sem crítico; 4 importantes de registro e processo (o P-54 citava só uma das duas chaves, o ADR 0019 dizia 1 h, um comentário prometia que os dois lados mudam juntos, faltava a tabela de mutações), aplicados em `49ab2f5`, com os limites `now-60`/`now-61` literais (CI verde, run 51227109179).
+- **Mutações (#751 a #754, base `49ab2f5`):** as 4 derrubaram o teste novo. Vida máxima 3540 s, folga de 30 s e outro `typ`: só ele caiu; `exp` não estrito: ele e `exp_is_strict_and_lifetime_is_capped`.
+- **Auditoria (`security-auditor`, sobre `cb36207`):** 0 críticos e 0 altos; 1 médio que já está no P-54 (o gateway aceita as públicas de teste) e 3 baixos, 2 deles no P-54 (chave pública fraca, não executado; onde cada chave está).
+- **Não verificado:** nada liga as duas cópias dos literais automaticamente; só o `Verifier` é chamado (não passa pela `GatewayConfig` nem pelo host HTTP); diferença de relógio entre hosts reais não medida.
+- **Aberto:** P-54, as duas chaves de teste são públicas e um gateway real não pode tê-las.
+- **Produto da vez (anchor):** o formato do token que o portal emite é aceito pelo `Verifier` do gateway (com chave, `aud` e `iss` de teste).
+
 ### 2026-12-22 — Sessão 226 (individual, o `HubStore` e o gateway tratam o `429` do limite por conta)
 
 - **Pedido do dono (2026-12-22, chat):** "sim" à tarefa do `429` (do teste que reproduz até o PR; área §4, limite de taxa do gateway) e, depois de medido que o envio grande recusado perdia o `429`, a opção "Gateway descarta o corpo (Recomendada)".

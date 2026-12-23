@@ -1,7 +1,7 @@
 //! Contrato da verificação do token de entitlement (ADR 0019 item 4, ADR 0009 do arven).
 //!
-//! As chaves Ed25519 deste arquivo são de teste, geradas com `openssl`, e não valem para
-//! nada fora dele.
+//! As chaves Ed25519 deste arquivo são públicas e só de teste, geradas com `openssl`: ver
+//! o P-54 em `project/PENDING.md`.
 
 use arca_gateway::account::AccountId;
 use arca_gateway::token::{
@@ -659,4 +659,49 @@ fn verify_claiming_returns_signed_account_only_after_the_signature() {
 
     // `verify` mantém o contrato anterior.
     assert_eq!(v.verify(&ok, NOW), v.verify_claiming(&ok, NOW).1);
+}
+
+/// Tokens emitidos para as constantes deste arquivo pelo portal do arven: os literais de
+/// `portal/tests/test_issuer.py` de `Arven-Labs/arven`. Nada liga as duas cópias: quem
+/// mudar o formato num lado tem de copiar os literais para o outro.
+const PORTAL_RW: &str = concat!(
+    "eyJhbGciOiJFZERTQSIsImtpZCI6ImsxIiwidHlwIjoiYXJjYS1lbnRpdGxlbWVudCtqd3QifQ.",
+    "eyJpc3MiOiJodHRwczovL2FydmVuLmV4YW1wbGUiLCJhdWQiOiJhcmNhLWJhY2t1cC1zdGFnaW5nIiwic3ViIjoi",
+    "MDE5MGYzYTItN2MxYi03ZDJlLThhM2YtNGI1YzZkN2U4ZjkwIiwiZXhwIjoxODAwMDAzNTQwLCJuYmYiOjE4MDAw",
+    "MDAwMDAsImlhdCI6MTgwMDAwMDAwMCwic2NvcGUiOiJiYWNrdXA6cnciLCJjb3RhIjoxMDAwMDAwMH0.",
+    "dgFvLj_AueD0SDUM7gIRdMpxguSCoFIWyiXUuSbTicVUJ5LtiNn2eiCKXk1oBcRxbRYicwNOhoZ7tnHLHMfFBg",
+);
+const PORTAL_RO: &str = concat!(
+    "eyJhbGciOiJFZERTQSIsImtpZCI6ImsxIiwidHlwIjoiYXJjYS1lbnRpdGxlbWVudCtqd3QifQ.",
+    "eyJpc3MiOiJodHRwczovL2FydmVuLmV4YW1wbGUiLCJhdWQiOiJhcmNhLWJhY2t1cC1zdGFnaW5nIiwic3ViIjoi",
+    "MDE5MGYzYTItN2MxYi03ZDJlLThhM2YtNGI1YzZkN2U4ZjkwIiwiZXhwIjoxODAwMDAzNTQwLCJuYmYiOjE4MDAw",
+    "MDAwMDAsImlhdCI6MTgwMDAwMDAwMCwic2NvcGUiOiJiYWNrdXA6cm8iLCJjb3RhIjowfQ.",
+    "MwA_KtnvGEn8q4F0cugeSqLd56lEhKibl18GDfamK5FfuUCwwps_2JvIJSgO2PGFukUfZkBX4WJMxTqDiwBWDA",
+);
+
+#[test]
+fn tokens_of_the_arven_portal_are_accepted_for_their_whole_life() {
+    // O portal emite com 3540 s de vida: sobram 60 s para o relógio daqui estar atrasado.
+    let exp = NOW + 3540;
+    for (token, scope, cota) in [
+        (PORTAL_RW, Scope::BackupRw, 10_000_000),
+        (PORTAL_RO, Scope::BackupRo, 0),
+    ] {
+        let entitlement = Entitlement {
+            account_id: AccountId::parse(SUB).unwrap(),
+            scope,
+            cota,
+            exp,
+        };
+        // 60 e 61 literais: mudar as constantes do gateway não pode mover o teste junto
+        for agora in [NOW - 60, NOW - 1, NOW, exp - 1] {
+            assert_eq!(
+                verifier().verify(token, agora),
+                Ok(entitlement.clone()),
+                "agora = {agora}"
+            );
+        }
+        assert_eq!(expect_err(token, NOW - 61), Recusa::TooLongLived);
+        assert_eq!(expect_err(token, exp), Recusa::Expired);
+    }
 }
