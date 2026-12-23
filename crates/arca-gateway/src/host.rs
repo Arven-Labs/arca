@@ -461,7 +461,7 @@ impl<F: StoreFactory> Gateway<F> {
                 &head,
                 served.discard,
                 self.limits.io_idle_timeout,
-                self.limits.min_upload_rate,
+                http::MIN_UPLOAD_RATE,
                 http::DISCARD_MAX_TOTAL,
             )
             .await;
