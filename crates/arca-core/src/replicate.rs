@@ -182,7 +182,7 @@ pub(crate) async fn replicate<A: BlobStore, B: BlobStore>(
     let policy = SourcePolicy {
         known: &known,
         classify: &classify,
-        origin: Origin::Local,
+        origin: Origin::Remote,
     };
     replicate_budgeted(from, to, &policy, &budget).await
 }
