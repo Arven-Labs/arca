@@ -298,7 +298,8 @@ pub async fn discard_body<S: AsyncRead + Unpin>(
     let rate = min_rate.max(1);
     let mut piece = vec![0u8; CHUNK];
     while seen < length {
-        let allowed = (io_idle + Duration::from_secs_f64(seen as f64 / rate as f64)).min(max_total);
+        let allowed = (io_idle + Duration::from_secs_f64(seen as f64 / rate as f64))
+            .min(max_total.saturating_mul(1000));
         let Some(left) = allowed.checked_sub(started.elapsed()) else {
             return;
         };
