@@ -476,7 +476,7 @@ where
                 budget.judged.lock().unwrap().insert(id);
             }
             Ok(None) => {}
-            Err(e) if refusal_aborts(&e, policy.origin) => return Err(e),
+            Err(e) if refusal_aborts(&e, Origin::Local) => return Err(e),
             Err(_) => {}
         }
     }
