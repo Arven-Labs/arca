@@ -476,7 +476,6 @@ where
                 budget.judged.lock().unwrap().insert(id);
             }
             Ok(None) => {}
-            Err(e) if refusal_aborts(&e, policy.origin) => return Err(e),
             Err(_) => {}
         }
     }
