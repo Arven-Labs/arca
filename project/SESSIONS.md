@@ -2,6 +2,17 @@
 
 Mais recente no topo.
 
+### 2026-12-22 — Sessão 226 (individual, o `HubStore` e o gateway tratam o `429` do limite por conta)
+
+- **Pedido do dono (2026-12-22, chat):** "sim" à tarefa do `429` (do teste que reproduz até o PR; área §4, limite de taxa do gateway) e, depois de medido que o envio grande recusado perdia o `429`, a opção "Gateway descarta o corpo (Recomendada)".
+- **Feito (arca#731):** o `HubStore` espera o `Retry-After` de um `429` e repete uma vez, como já fazia com `507`/`503`; o gateway descarta o corpo do `PUT` recusado pelo limite da conta (token válido e de escrita, vaga global e da conta, até o `Content-Length`, teto de 30 s); ADR 0019, SPEC-TECNICA §4.2 e P-53.
+- **Rodadas vermelhas:** 1 teste do `HubStore` caiu por asserção (run 51201994657; o outro é caracterização); os 2 testes com gateway real caíram por asserção nos PRs de medição #732 e #733; com o cliente corrigido e o gateway não, caiu o envio de 4 MiB (run 51203964780). Os 3 testes de descarte que entraram com a correção e os 4 acrescentados em `16d0d06` não tiveram rodada vermelha: a prova deles são as mutações.
+- **Mutações (#735 a #749, base `7fcb44b`):** 14 das 15 caíram. A M10 (aceitar `Content-Length: 0`) sobreviveu (não confirmada por `workflow_dispatch`): por leitura, o teste soltava as vagas antes de contá-las. O teste foi reforçado em `d2aaee6` e a mutação repetida no #750, onde caiu o teste previsto (`the_discard_is_only_marked_for_a_plausible_body_with_free_permits`, run 51220281819).
+- **Revisões:** `security-auditor` no plano; `security-auditor` e `adversarial-reviewer` no diff (`7610ab6`) e no delta até `53a2cc2`, sem achado crítico, alto ou médio. Depois disso só mudaram testes e docs (`53a2cc2..d2aaee6`), sem releitura.
+- **Não verificado:** proxy TLS e rede real (só loopback); que o `host.rs` passa o teto de 30 s ao descarte (P-53 (f)); os consumidores (anchor e Warden) só recebem a correção ao subir o `rev`.
+- **Retomada:** a sessão morreu com o CI na fila; outra terminou a leitura do CI e este registro.
+- **Produto da vez (anchor):** o primeiro backup pago com muitos anexos deixa de abortar no limite de pedidos (medido em loopback).
+
 ### 2026-12-22 — Sessão 225 (individual, roteiro dos experimentos do MVP; sem código)
 
 - **Pedido do dono (2026-12-22, chat, "segue a recomendação"):** escrever `project/VALIDACAO.md`, a etapa 4 do plano da Fase 4 (Sessão 103).
