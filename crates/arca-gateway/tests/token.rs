@@ -1,7 +1,7 @@
 //! Contrato da verificação do token de entitlement (ADR 0019 item 4, ADR 0009 do arven).
 //!
-//! As chaves Ed25519 deste arquivo são de teste, geradas com `openssl`, e não valem para
-//! nada fora dele.
+//! As chaves Ed25519 deste arquivo são públicas e só de teste, geradas com `openssl`: ver
+//! o P-54 em `project/PENDING.md`.
 
 use arca_gateway::account::AccountId;
 use arca_gateway::token::{
@@ -662,8 +662,8 @@ fn verify_claiming_returns_signed_account_only_after_the_signature() {
 }
 
 /// Tokens emitidos para as constantes deste arquivo pelo portal do arven: os literais de
-/// `portal/tests/test_issuer.py` de `Arven-Labs/arven`. Se um lado mudar o formato, este
-/// teste e aquele mudam juntos.
+/// `portal/tests/test_issuer.py` de `Arven-Labs/arven`. Nada liga as duas cópias: quem
+/// mudar o formato num lado tem de copiar os literais para o outro.
 const PORTAL_RW: &str = concat!(
     "eyJhbGciOiJFZERTQSIsImtpZCI6ImsxIiwidHlwIjoiYXJjYS1lbnRpdGxlbWVudCtqd3QifQ.",
     "eyJpc3MiOiJodHRwczovL2FydmVuLmV4YW1wbGUiLCJhdWQiOiJhcmNhLWJhY2t1cC1zdGFnaW5nIiwic3ViIjoi",
@@ -693,17 +693,15 @@ fn tokens_of_the_arven_portal_are_accepted_for_their_whole_life() {
             cota,
             exp,
         };
-        for agora in [NOW - CLOCK_LEEWAY_SECS, NOW - 1, NOW, exp - 1] {
+        // 60 e 61 literais: mudar as constantes do gateway não pode mover o teste junto
+        for agora in [NOW - 60, NOW - 1, NOW, exp - 1] {
             assert_eq!(
                 verifier().verify(token, agora),
                 Ok(entitlement.clone()),
                 "agora = {agora}"
             );
         }
-        assert_eq!(
-            expect_err(token, NOW - CLOCK_LEEWAY_SECS - 1),
-            Recusa::TooLongLived
-        );
+        assert_eq!(expect_err(token, NOW - 61), Recusa::TooLongLived);
         assert_eq!(expect_err(token, exp), Recusa::Expired);
     }
 }
