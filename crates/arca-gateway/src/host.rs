@@ -452,7 +452,7 @@ impl<F: StoreFactory> Gateway<F> {
             self.limits.io_idle_timeout,
         )
         .await;
-        if written.is_ok() && served.discard > 0 {
+        if written.is_err() && served.discard > 0 {
             http::discard_body(
                 &mut stream,
                 &head,
