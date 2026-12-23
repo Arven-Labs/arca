@@ -855,7 +855,7 @@ fn discardable_upload_length(head: &RequestHead) -> Option<u64> {
         return None;
     }
     let length = declared_length(head).ok()?;
-    (length > 0 && length <= limit).then_some(length)
+    (length <= limit).then_some(length)
 }
 
 fn declared_length(head: &RequestHead) -> Result<u64, Answer> {
