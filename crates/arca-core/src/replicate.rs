@@ -365,10 +365,6 @@ where
                 // `Corrupt` de `get`, e `verified_fetch` não o devolve). Um backend de
                 // terceiros que o devolva cai aqui como na `main`: acusado, sem gasto
                 Err(StoreError::Corrupt) => report.corrupt.push(id),
-                // recusa sistêmica da origem não é daquele objeto: para a rodada (P-53 (d))
-                Err(e @ StoreError::Unavailable(_)) if refusal_aborts(&e, policy.origin) => {
-                    return Err(e);
-                }
                 // falha ao ler UM objeto da origem não trava o lote; erro do destino aborta
                 Err(StoreError::Unavailable(_)) => report.unreadable.push(id),
                 Err(e) => return Err(e),
