@@ -16,7 +16,7 @@ use std::io;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -407,6 +407,7 @@ impl<F: StoreFactory> Gateway<F> {
                 drop(stream);
                 continue;
             };
+            let _ = stream.set_nodelay(true);
             let gateway = Arc::clone(&self);
             let peer_ip = Some(peer.ip());
             drop(tokio::spawn(async move {
@@ -416,8 +417,10 @@ impl<F: StoreFactory> Gateway<F> {
         }
     }
 
-    async fn handle_connection(self: Arc<Self>, mut stream: TcpStream, peer: Option<IpAddr>) {
-        let _ = stream.set_nodelay(true);
+    async fn handle_connection<S>(self: Arc<Self>, mut stream: S, peer: Option<IpAddr>)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         let head = match http::read_head(&mut stream, self.limits.head_timeout).await {
             HeadOutcome::Complete(head) => head,
             HeadOutcome::TooLarge => {
@@ -528,17 +531,26 @@ impl<F: StoreFactory> Gateway<F> {
         }
         let label = AccountLabel::of(&entitlement.account_id);
         let Some(global_permit) = self.global.clone().try_acquire_owned().ok() else {
-            return Served::new(
+            let mut served = Served::new(
                 Answer::text(503, "too many requests at once")
                     .with_retry_after(self.limits.retry_after_secs),
             );
+            if entitlement.scope.can_write() && entitlement.exp > (self.clock)() {
+                self.discard_refused_upload(&mut served, &label, head);
+            }
+            return served;
         };
         let account_semaphore = self.account_semaphore(&label);
         let Some(account_permit) = account_semaphore.try_acquire_owned().ok() else {
-            return Served::new(
+            drop(global_permit);
+            let mut served = Served::new(
                 Answer::text(503, "too many requests at once")
                     .with_retry_after(self.limits.retry_after_secs),
             );
+            if entitlement.scope.can_write() && entitlement.exp > (self.clock)() {
+                self.discard_refused_upload(&mut served, &label, head);
+            }
+            return served;
         };
         let mut served = Served {
             answer: Answer::text(500, "the request failed"),
@@ -582,6 +594,7 @@ impl<F: StoreFactory> Gateway<F> {
             };
             let precheck = self.precheck(&label, &id, length, entitlement.cota).await;
             if let Err(error) = precheck {
+                self.discard_on_store_refusal(&mut served, head, &error);
                 served.answer = store_error_answer(error, self.limits.retry_after_secs);
                 return served;
             }
@@ -617,6 +630,7 @@ impl<F: StoreFactory> Gateway<F> {
             let store = match self.store_for(&label, entitlement.cota) {
                 Ok(store) => store,
                 Err(error) => {
+                    // O corpo já foi lido: não há o que drenar.
                     served.answer = store_error_answer(error, self.limits.retry_after_secs);
                     return served;
                 }
@@ -679,35 +693,55 @@ impl<F: StoreFactory> Gateway<F> {
         }
     }
 
-    /// Envio recusado pelo limite de pedidos da própria conta: marca o corpo para descarte, senão
-    /// o cliente que ainda envia não lê o `429` (P-53). Ocupa as mesmas vagas de um envio aceito;
-    /// sem vaga, sem corpo, com tamanho ilegível ou acima do teto do objeto, fecha sem drenar.
+    /// Marca o corpo de um `PUT` recusado para descarte, para o cliente que ainda envia ler a
+    /// resposta (P-53). Tenta segurar as mesmas vagas de um envio aceito; sem vaga livre (o
+    /// `503` de vagas ou o `429` da conta), marca sem segurar: o descarte fica limitado pelo
+    /// teto de conexões e pelo prazo total. Sem corpo plausível, fecha sem drenar.
     fn discard_refused_upload(
         &self,
         served: &mut Served,
         label: &AccountLabel,
         head: &RequestHead,
     ) {
-        let limit = server::body_limit(&head.method, &head.target);
-        if head.headers_named("transfer-encoding").next().is_some()
-            || head.headers_named("content-length").count() > 1
-        {
+        let Some(length) = discardable_upload_length(head) else {
             return;
+        };
+        if served._permits.is_none() {
+            let permits = self
+                .global
+                .clone()
+                .try_acquire_owned()
+                .ok()
+                .and_then(|global| {
+                    self.account_semaphore(label)
+                        .try_acquire_owned()
+                        .ok()
+                        .map(|account| (global, account))
+                });
+            if let Some(permits) = permits {
+                served._permits = Some(permits);
+            }
         }
-        let Ok(length) = declared_length(head) else {
-            return;
-        };
-        if length == 0 || length > limit {
-            return;
-        }
-        let Ok(global_permit) = self.global.clone().try_acquire_owned() else {
-            return;
-        };
-        let Ok(account_permit) = self.account_semaphore(label).try_acquire_owned() else {
-            return;
-        };
-        served._permits = Some((global_permit, account_permit));
         served.discard = length;
+    }
+
+    /// Recusa da pré-checagem, antes de ler o corpo e já com as vagas do pedido nas mãos:
+    /// `503`/`507`/`410` marcam o corpo para descarte para a resposta não se perder.
+    fn discard_on_store_refusal(
+        &self,
+        served: &mut Served,
+        head: &RequestHead,
+        error: &StoreError,
+    ) {
+        if !matches!(
+            error,
+            StoreError::QuotaExceeded | StoreError::Unavailable(_) | StoreError::AccountGone
+        ) {
+            return;
+        }
+        if let Some(length) = discardable_upload_length(head) {
+            served.discard = length;
+        }
     }
 
     fn account_semaphore(&self, label: &AccountLabel) -> Arc<Semaphore> {
@@ -802,6 +836,19 @@ fn has_body(head: &RequestHead) -> bool {
                 Err(_) => true,
             }
     })
+}
+
+/// Tamanho do corpo que vale descartar numa recusa: só `PUT` de objeto, sem
+/// `Transfer-Encoding`, um `Content-Length` numérico e `0 < length <=` teto do objeto.
+fn discardable_upload_length(head: &RequestHead) -> Option<u64> {
+    let limit = server::body_limit(&head.method, &head.target);
+    if head.headers_named("transfer-encoding").next().is_some()
+        || head.headers_named("content-length").count() > 1
+    {
+        return None;
+    }
+    let length = declared_length(head).ok()?;
+    (length > 0 && length <= limit).then_some(length)
 }
 
 fn declared_length(head: &RequestHead) -> Result<u64, Answer> {
@@ -1223,7 +1270,9 @@ mod tests {
         })
     }
 
-    async fn read_response(stream: &mut TcpStream) -> Result<Response, String> {
+    async fn read_response<S: tokio::io::AsyncRead + Unpin>(
+        stream: &mut S,
+    ) -> Result<Response, String> {
         let mut raw = Vec::new();
         let read = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut raw))
             .await
@@ -2720,6 +2769,130 @@ mod tests {
         let raw = request_for("203.0.113.5, lixo");
         assert_eq!(send_ok(addr, raw.as_bytes()).await.status, 401);
         assert_eq!(send_ok(addr, raw.as_bytes()).await.status, 429);
+    }
+
+    /// Manda o cabeçalho de um `PUT` com `Content-Length` por um stream qualquer e lê a resposta.
+    async fn send_put_head<S: tokio::io::AsyncWrite + Unpin>(
+        client: &mut S,
+        token: &str,
+        id: &ObjectId,
+        content_length: u64,
+    ) -> Response {
+        let head = format!(
+            "PUT {} HTTP/1.1\r\nHost: gateway\r\nAuthorization: Bearer {token}\r\n\
+             Content-Length: {content_length}\r\n\r\n",
+            url(id)
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        read_response(client).await.unwrap()
+    }
+
+    /// Limites para o teste do descarte: toda requisição autenticada cai no `429` da conta.
+    fn always_limited_limits(io_idle_timeout: Duration, min_upload_rate: u64) -> Limits {
+        Limits {
+            account_requests: AccountRule {
+                max_requests: 0,
+                window: Duration::from_secs(60),
+            },
+            io_idle_timeout,
+            min_upload_rate,
+            ..test_limits()
+        }
+    }
+
+    /// Em tempo virtual: o `host` passa para o `discard_body` o `io_idle_timeout` do `Limits`.
+    #[tokio::test(start_paused = true)]
+    async fn host_discard_uses_the_limits_idle_timeout() {
+        let setup = Setup::new();
+        let gateway = setup.gateway(
+            always_limited_limits(Duration::from_secs(3), 64 * 1024),
+            vec![],
+        );
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(gateway.clone().handle_connection(server, None));
+        let (id, _) = obj(ObjectKind::Blob, b"recusado");
+        let rw = rw_token(SUB_A, 1_000_000);
+        let response = send_put_head(&mut client, &rw, &id, 100_000).await;
+        assert_eq!(response.status, 429);
+        assert_eq!(gateway.global.available_permits(), 15, "drenando");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            gateway.global.available_permits(),
+            15,
+            "io_idle de 3 s ainda prende em t=2 s"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            gateway.global.available_permits(),
+            16,
+            "soltou no io_idle de 3 s"
+        );
+        task.abort();
+    }
+
+    /// Em tempo virtual: o `host` passa para o `discard_body` o `min_upload_rate` do `Limits`.
+    #[tokio::test(start_paused = true)]
+    async fn host_discard_uses_the_limits_upload_rate() {
+        let setup = Setup::new();
+        let gateway = setup.gateway(always_limited_limits(Duration::from_secs(1), 1), vec![]);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(gateway.clone().handle_connection(server, None));
+        let (id, _) = obj(ObjectKind::Blob, b"recusado");
+        let rw = rw_token(SUB_A, 1_000_000);
+        let response = send_put_head(&mut client, &rw, &id, 10).await;
+        assert_eq!(response.status, 429);
+        client.write_all(&[0u8; 5]).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            gateway.global.available_permits(),
+            15,
+            "1 B/s dá 1 s + 5 s de prazo"
+        );
+        client.write_all(&[0u8; 5]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            gateway.global.available_permits(),
+            16,
+            "terminou no tamanho declarado"
+        );
+        task.abort();
+    }
+
+    /// Em tempo virtual: o `host` passa o teto total de 30 s ao `discard_body`, e um gotejo
+    /// dentro do `io_idle` não renova o teto.
+    #[tokio::test(start_paused = true)]
+    async fn host_discard_stops_at_the_total_cap() {
+        let setup = Setup::new();
+        let gateway = setup.gateway(always_limited_limits(Duration::from_secs(2), 1), vec![]);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(gateway.clone().handle_connection(server, None));
+        let (id, _) = obj(ObjectKind::Blob, b"recusado");
+        let rw = rw_token(SUB_A, 1_000_000);
+        let response = send_put_head(&mut client, &rw, &id, 1000).await;
+        assert_eq!(response.status, 429);
+        assert_eq!(gateway.global.available_permits(), 15, "drenando");
+        let writer = tokio::spawn(async move {
+            for _ in 0..500 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if client.write_all(&[0u8; 2]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert_eq!(
+            gateway.global.available_permits(),
+            15,
+            "em t=29 s ainda prende"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            gateway.global.available_permits(),
+            16,
+            "soltou no teto de 30 s"
+        );
+        writer.abort();
+        task.abort();
     }
 
     #[tokio::test]

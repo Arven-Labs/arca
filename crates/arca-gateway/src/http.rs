@@ -283,7 +283,8 @@ pub enum BodyError {
 /// dados por ler gera `RST`, e quem ainda envia perde a resposta (RFC 9112 §9.6). Para no tamanho
 /// declarado, no fim do fluxo, num erro, ou no prazo: o de um envio aceito (`io_idle` mais o
 /// tempo que `min_rate` permite para o que já chegou), nunca acima de `max_total`. A memória não
-/// cresce com `length`.
+/// cresce com `length`. Usa o relógio do `tokio`, o mesmo do `timeout`, para o prazo ser
+/// testável em tempo virtual.
 pub async fn discard_body<S: AsyncRead + Unpin>(
     stream: &mut S,
     head: &RequestHead,
@@ -294,7 +295,7 @@ pub async fn discard_body<S: AsyncRead + Unpin>(
 ) {
     let arrived = head.raw.get(head.body_start..).unwrap_or(&[]).len() as u64;
     let mut seen = arrived.min(length);
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let rate = min_rate.max(1);
     let mut piece = vec![0u8; CHUNK];
     while seen < length {

@@ -42,6 +42,6 @@ futures-util = { version = "0.3.34", default-features = false }
 zeroize = "1.9.1"
 
 [dev-dependencies]
-tokio = { version = "1.53.3", default-features = false, features = ["rt", "macros", "sync", "time"] }
+tokio = { version = "1.53.3", default-features = false, features = ["rt", "macros", "sync", "time", "test-util"] }
 # Só nos testes: o `HubStore` real contra este gateway, para provar o contrato dos dois lados.
 arca-core = { path = "../arca-core", default-features = false, features = ["hub", "s3"] }
