@@ -880,6 +880,11 @@ impl<S: BlobStore> Engine<S> {
     /// (o `429` depois da repetição única do `HubStore`) e, sendo origem remota como aqui,
     /// `Unavailable(PermissionDenied)` (`401` depois do refresh, `403`, `410`). O erro de leitura
     /// de UM objeto segue indo para `report.unreadable`, como antes.
+    ///
+    /// **`Origin::Remote` vale para qualquer `R: BlobStore`:** um `pull` com origem `DiskStore`
+    /// ou `S3Store` também aborta no primeiro `PermissionDenied` (um arquivo local sem permissão
+    /// ou um `403` de um objeto no S3), onde `push` o marcaria `unreadable`; limite registrado no
+    /// P-53 (d).
     pub async fn pull<R: BlobStore>(&self, remote: &R) -> Result<ReplicateReport, EngineError> {
         // a trava do estado cobre a leitura, a rodada e a gravação da pendência (ADR 0018)
         let _state_lock = self.lock_state().await?;

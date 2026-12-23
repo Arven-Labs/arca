@@ -432,8 +432,9 @@ fn check_status(status: reqwest::StatusCode) -> Result<bool, StoreError> {
         StatusCode::PAYLOAD_TOO_LARGE => Err(unavailable(io::ErrorKind::InvalidInput)),
         // reserva recusada por cota no gateway (ADR 0019 item 6 e I-A)
         StatusCode::INSUFFICIENT_STORAGE => Err(StoreError::QuotaExceeded),
-        // limite de taxa do gateway/hub (conta ou bloqueio por IP) depois da repetição única de
-        // `send_authed`: recusa a rodada, não um objeto (P-53 (d))
+        // limite de taxa do gateway/hub: `429` (com `Retry-After` <= 60 s houve a repetição única
+        // de `send_authed`; sem ele, não) vira `WouldBlock`, que o `replicate`/`pull` trata como
+        // recusa da rodada e não de um objeto (P-53 (d))
         StatusCode::TOO_MANY_REQUESTS => Err(unavailable(io::ErrorKind::WouldBlock)),
         // 3xx (nunca seguido), 5xx e o resto
         _ => Err(unavailable(io::ErrorKind::Other)),
