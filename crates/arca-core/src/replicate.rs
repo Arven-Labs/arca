@@ -477,7 +477,7 @@ where
             }
             Ok(None) => {}
             Err(e) if refusal_aborts(&e, policy.origin) => return Err(e),
-            Err(_) => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(())
