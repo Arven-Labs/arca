@@ -1155,6 +1155,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_429_then_401_renews_and_repeats_with_the_new_token() {
+        let hub = TestHub::start().await;
+        for i in 1..=4 {
+            hub.approve(&format!("t{i}"));
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let store = HubStore::with_token_provider(&hub.url, move || {
+            let c = c.clone();
+            async move {
+                let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(format!("t{n}"))
+            }
+        })
+        .unwrap();
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.force_sequence.push_back((429, Some("0".to_string())));
+            state.force_sequence.push_back((401, None));
+        }
+        let blob = obj(ObjectKind::Blob, b"conteudo");
+        assert_eq!(store.put(&blob.0, &blob.1).await, Ok(()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let seen = hub.seen();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].authorization.as_deref(), Some("Bearer t1"));
+        assert_eq!(seen[1].authorization.as_deref(), Some("Bearer t1"));
+        assert_eq!(seen[2].authorization.as_deref(), Some("Bearer t2"));
+        assert_eq!(hub.object_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_503_after_a_429_returns_without_a_second_wait() {
+        let (hub, store) = setup().await;
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.force_sequence.push_back((429, Some("0".to_string())));
+            state.force_sequence.push_back((503, Some("5".to_string())));
+        }
+        let id = obj(ObjectKind::Blob, b"x").0;
+        let started = Instant::now();
+        assert_eq!(
+            store.get(&id).await,
+            Err(StoreError::Unavailable(io::ErrorKind::Other))
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        let seen = hub.seen();
+        assert_eq!(seen.len(), 2);
+        let auth = format!("Bearer {TOKEN}");
+        assert_eq!(seen[0].authorization.as_deref(), Some(auth.as_str()));
+        assert_eq!(seen[1].authorization.as_deref(), Some(auth.as_str()));
+    }
+
+    #[tokio::test]
     async fn retry_after_one_second_waits_before_repeating() {
         let (hub, store) = setup().await;
         {

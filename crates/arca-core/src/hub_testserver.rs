@@ -11,7 +11,7 @@ use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::{ready, Future};
 use std::sync::{Arc, Mutex};
 
@@ -59,6 +59,8 @@ pub(crate) struct HubState {
     pub force_status: Option<u16>,
     /// Cabeçalho `Retry-After` junto de `force_status`, quando definido.
     pub force_retry_after: Option<String>,
+    /// Próximas respostas forçadas, uma por pedido, antes de `force_status`.
+    pub force_sequence: VecDeque<(u16, Option<String>)>,
     /// Responde `307` para `<isto><caminho>`.
     pub redirect_to: Option<String>,
     /// No `GET`, devolve bytes diferentes dos guardados.
@@ -146,14 +148,11 @@ fn gate(state: &Shared, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opti
                 .into_response(),
         );
     }
+    if let Some((code, retry_after)) = st.force_sequence.pop_front() {
+        return Some(forced_response(code, retry_after.as_deref()));
+    }
     if let Some(code) = st.force_status {
-        let mut response = StatusCode::from_u16(code).unwrap().into_response();
-        if let Some(value) = &st.force_retry_after {
-            if let Ok(value) = header::HeaderValue::from_str(value) {
-                response.headers_mut().insert(header::RETRY_AFTER, value);
-            }
-        }
-        return Some(response);
+        return Some(forced_response(code, st.force_retry_after.as_deref()));
     }
     let token = authorization
         .as_deref()
@@ -163,6 +162,14 @@ fn gate(state: &Shared, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opti
         Some(Access::Approved) => None,
         Some(_) => Some(StatusCode::FORBIDDEN.into_response()),
     }
+}
+
+fn forced_response(code: u16, retry_after: Option<&str>) -> Response {
+    let mut response = StatusCode::from_u16(code).unwrap().into_response();
+    if let Some(value) = retry_after.and_then(|value| header::HeaderValue::from_str(value).ok()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
 }
 
 /// Os objetos do `HubState` como um `BlobStore`, para o hub de teste usar o mesmo
