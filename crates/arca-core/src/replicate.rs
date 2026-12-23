@@ -143,7 +143,7 @@ pub(crate) enum Origin {
 fn refusal_aborts(error: &StoreError, origin: Origin) -> bool {
     match error {
         StoreError::Unavailable(io::ErrorKind::WouldBlock) => true,
-        StoreError::Unavailable(io::ErrorKind::PermissionDenied) => origin == Origin::Remote,
+        StoreError::Unavailable(io::ErrorKind::PermissionDenied) => true,
         _ => false,
     }
 }
