@@ -281,14 +281,16 @@ pub enum BodyError {
 
 /// Lê e joga fora o que resta de um corpo de `length` bytes já recusado. Fechar o socket com
 /// dados por ler gera `RST`, e quem ainda envia perde a resposta (RFC 9112 §9.6). Para no tamanho
-/// declarado, no fim do fluxo, num erro, ou no mesmo prazo de um envio aceito (`io_idle` mais o
-/// tempo que `min_rate` permite para o que já chegou). A memória não cresce com `length`.
+/// declarado, no fim do fluxo, num erro, ou no prazo: o de um envio aceito (`io_idle` mais o
+/// tempo que `min_rate` permite para o que já chegou), nunca acima de `max_total`. A memória não
+/// cresce com `length`.
 pub async fn discard_body<S: AsyncRead + Unpin>(
     stream: &mut S,
     head: &RequestHead,
     length: u64,
     io_idle: Duration,
     min_rate: u64,
+    max_total: Duration,
 ) {
     let arrived = head.raw.get(head.body_start..).unwrap_or(&[]).len() as u64;
     let mut seen = arrived.min(length);
@@ -296,7 +298,7 @@ pub async fn discard_body<S: AsyncRead + Unpin>(
     let rate = min_rate.max(1);
     let mut piece = vec![0u8; CHUNK];
     while seen < length {
-        let allowed = io_idle + Duration::from_secs_f64(seen as f64 / rate as f64);
+        let allowed = (io_idle + Duration::from_secs_f64(seen as f64 / rate as f64)).min(max_total);
         let Some(left) = allowed.checked_sub(started.elapsed()) else {
             return;
         };
@@ -347,6 +349,10 @@ pub async fn read_body<S: AsyncRead + Unpin>(
     Ok(body)
 }
 
+/// Teto do descarte de um corpo recusado: o cliente do projeto fecha a conexão logo depois de
+/// ler a resposta, e uma vaga não fica presa além disto.
+pub const DISCARD_MAX_TOTAL: Duration = Duration::from_secs(30);
+
 /// Quantos segundos de `Retry-After` para uma espera: piso de 1, teto de 60 (o cliente hub só
 /// aceita até 60).
 pub fn retry_after_seconds(duration: Duration) -> u64 {
@@ -360,6 +366,62 @@ mod tests {
     use super::*;
     use std::time::Instant;
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+
+    /// Alimenta o descarte com um byte a cada 50 ms e devolve quanto ele durou.
+    async fn discard_a_trickle(io_idle: Duration, max_total: Duration) -> Duration {
+        let (mut client, mut server) = duplex(64);
+        let feeder = tokio::spawn(async move {
+            for _ in 0..100 {
+                if client.write_all(b"x").await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let started = Instant::now();
+        discard_body(
+            &mut server,
+            &request(b"ab"),
+            1_000_000,
+            io_idle,
+            MIN_UPLOAD_RATE,
+            max_total,
+        )
+        .await;
+        feeder.abort();
+        started.elapsed()
+    }
+
+    #[tokio::test]
+    async fn discard_body_has_a_total_deadline_that_a_trickle_does_not_renew() {
+        let took = discard_a_trickle(Duration::from_millis(300), Duration::from_secs(10)).await;
+        assert!(took >= Duration::from_millis(300), "{took:?}");
+        assert!(took < Duration::from_millis(1500), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn discard_body_never_passes_the_total_cap() {
+        let took = discard_a_trickle(Duration::from_secs(10), Duration::from_millis(300)).await;
+        assert!(took >= Duration::from_millis(300), "{took:?}");
+        assert!(took < Duration::from_millis(1500), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn discard_body_returns_as_soon_as_the_caller_closes() {
+        let (client, mut server) = duplex(64);
+        drop(client);
+        let started = Instant::now();
+        discard_body(
+            &mut server,
+            &request(b"ab"),
+            1_000_000,
+            Duration::from_secs(5),
+            MIN_UPLOAD_RATE,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 
     fn request(raw: &[u8]) -> RequestHead {
         RequestHead {

@@ -459,6 +459,7 @@ impl<F: StoreFactory> Gateway<F> {
                 served.discard,
                 self.limits.io_idle_timeout,
                 self.limits.min_upload_rate,
+                http::DISCARD_MAX_TOTAL,
             )
             .await;
         }
@@ -679,8 +680,8 @@ impl<F: StoreFactory> Gateway<F> {
     }
 
     /// Envio recusado pelo limite de pedidos da própria conta: marca o corpo para descarte, senão
-    /// o cliente que ainda envia não lê o `429` (P-35). Ocupa as mesmas vagas de um envio aceito;
-    /// sem vaga, com tamanho ilegível ou acima do teto do objeto, fecha sem drenar, como antes.
+    /// o cliente que ainda envia não lê o `429` (P-53). Ocupa as mesmas vagas de um envio aceito;
+    /// sem vaga, sem corpo, com tamanho ilegível ou acima do teto do objeto, fecha sem drenar.
     fn discard_refused_upload(
         &self,
         served: &mut Served,
@@ -696,7 +697,7 @@ impl<F: StoreFactory> Gateway<F> {
         let Ok(length) = declared_length(head) else {
             return;
         };
-        if length > limit {
+        if length == 0 || length > limit {
             return;
         }
         let Ok(global_permit) = self.global.clone().try_acquire_owned() else {
@@ -2228,15 +2229,20 @@ mod tests {
             if index == 2 {
                 assert_account_is_limited(addr).await;
             }
+            let started = std::time::Instant::now();
             assert_eq!(store.put(id, bytes).await, Ok(()));
+            if index == 2 {
+                // o `Retry-After` nunca é menor que 1 s: quem viu o `429` esperou
+                assert!(started.elapsed() >= Duration::from_secs(1));
+            }
         }
         for (id, bytes) in &objects {
             assert_eq!(store.get(id).await, Ok(Some(bytes.clone())));
         }
     }
 
-    /// O gateway recusa sem ler o corpo: o cliente ainda precisa enxergar o `429` de um envio
-    /// grande, e não só uma conexão cortada.
+    /// O cliente precisa enxergar o `429` de um envio grande recusado, e não só uma conexão
+    /// cortada: por isso o gateway descarta o corpo.
     #[tokio::test]
     async fn hub_client_waits_out_the_account_limit_on_a_large_upload() {
         use arca_core::store::BlobStore;
@@ -2286,10 +2292,10 @@ mod tests {
         stream
     }
 
-    /// Espera as 16 vagas globais voltarem; `false` se passar de `limit`.
+    /// Espera todas as vagas globais voltarem; `false` se passar de `limit`.
     async fn permits_return_within(gateway: &Gateway<TestFactory>, limit: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + limit;
-        while gateway.global.available_permits() < 16 {
+        while gateway.global.available_permits() < gateway.limits.max_concurrent_requests {
             if tokio::time::Instant::now() > deadline {
                 return false;
             }
@@ -2302,11 +2308,97 @@ mod tests {
     async fn a_refused_upload_is_discarded_up_to_its_length_and_releases_the_permits() {
         let setup = Setup::new();
         let (gateway, addr) = always_limited(&setup).await;
-        let mut stream = refused_head(addr, "PUT", &rw_token(SUB_A, 1_000_000), 100_000).await;
-        assert_eq!(gateway.global.available_permits(), 15, "drenando");
-        stream.write_all(&vec![0u8; 100_000]).await.unwrap();
+        let (id, _) = obj(ObjectKind::Blob, b"recusado");
+        let rw = rw_token(SUB_A, 1_000_000);
+        // o começo do corpo vai junto do cabeçalho e conta no tamanho
+        let mut raw = format!(
+            "PUT {} HTTP/1.1\r\nHost: gateway\r\nAuthorization: Bearer {rw}\r\n\
+             Content-Length: 100000\r\n\r\n",
+            url(&id)
+        )
+        .into_bytes();
+        raw.extend_from_slice(&[0u8; 1000]);
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(&raw).await.unwrap();
+        assert_eq!(read_response(&mut stream).await.unwrap().status, 429);
+        stream.write_all(&vec![0u8; 98_999]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(gateway.global.available_permits(), 15, "falta um byte");
+        stream.write_all(&[0u8]).await.unwrap();
         // sem fechar o nosso lado: o descarte para no tamanho declarado, antes do prazo de 5 s
         assert!(permits_return_within(&gateway, Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn the_discard_is_only_marked_for_a_plausible_body_with_free_permits() {
+        let setup = Setup::new();
+        let limits = Limits {
+            max_concurrent_requests: 1,
+            max_per_account: 1,
+            ..test_limits()
+        };
+        let gateway = setup.gateway(limits, vec![]);
+        let (id, _) = obj(ObjectKind::Blob, b"recusado");
+        let target = url(&id);
+        let limit = arca_core::server::MAX_BLOB_OBJECT_BYTES;
+        let head = |headers: &[(&str, String)]| RequestHead {
+            method: "PUT".to_string(),
+            target: target.clone(),
+            headers: headers
+                .iter()
+                .map(|(name, value)| crate::http::Header {
+                    name: name.to_string(),
+                    value: value.clone().into_bytes(),
+                })
+                .collect(),
+            raw: Vec::new(),
+            body_start: 0,
+        };
+        let marked = |headers: &[(&str, String)], label: &AccountLabel| {
+            let mut served = Served::text(429, "recusado");
+            gateway.discard_refused_upload(&mut served, label, &head(headers));
+            served
+        };
+        let length = |n: u64| [("content-length", n.to_string())];
+
+        for n in [100, limit] {
+            let served = marked(&length(n), &label_a());
+            assert_eq!(served.discard, n);
+            assert_eq!(gateway.global.available_permits(), 0);
+            assert_eq!(gateway.account_semaphore(&label_a()).available_permits(), 0);
+        }
+        for headers in [
+            length(0).to_vec(),
+            length(limit + 1).to_vec(),
+            vec![("content-length", "dez".to_string())],
+            vec![
+                ("content-length", "100".to_string()),
+                ("content-length", "100".to_string()),
+            ],
+            vec![
+                ("content-length", "100".to_string()),
+                ("transfer-encoding", "chunked".to_string()),
+            ],
+        ] {
+            assert_eq!(marked(&headers, &label_a()).discard, 0, "{headers:?}");
+            assert_eq!(gateway.global.available_permits(), 1, "{headers:?}");
+        }
+
+        let account_busy = gateway
+            .account_semaphore(&label_a())
+            .try_acquire_owned()
+            .unwrap();
+        assert_eq!(marked(&length(100), &label_a()).discard, 0);
+        assert_eq!(gateway.global.available_permits(), 1, "vaga global solta");
+        drop(account_busy);
+
+        let held = marked(&length(100), &label_a());
+        assert_eq!(held.discard, 100);
+        assert_eq!(
+            marked(&length(100), &label_b()).discard,
+            0,
+            "sem vaga global"
+        );
     }
 
     #[tokio::test]
