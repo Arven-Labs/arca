@@ -254,7 +254,7 @@ impl Verifier {
                 return Err(ConfigError::InvalidKid);
             }
             if SMALL_ORDER_PUBLIC_KEYS.contains(&key) {
-                return Err(ConfigError::WeakKey);
+                return Err(ConfigError::InvalidKid);
             }
             // `from_ed_der` é só o nome: com `aws_lc_rs` e sem `use_pem`, os bytes são a
             // chave pública crua de 32 bytes que o `ED25519.verify_sig` espera.
