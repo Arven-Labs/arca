@@ -543,13 +543,10 @@ impl<F: StoreFactory> Gateway<F> {
         let account_semaphore = self.account_semaphore(&label);
         let Some(account_permit) = account_semaphore.try_acquire_owned().ok() else {
             drop(global_permit);
-            let mut served = Served::new(
+            let served = Served::new(
                 Answer::text(503, "too many requests at once")
                     .with_retry_after(self.limits.retry_after_secs),
             );
-            if entitlement.scope.can_write() && entitlement.exp > (self.clock)() {
-                self.discard_without_permits(&mut served, head);
-            }
             return served;
         };
         let mut served = Served {
