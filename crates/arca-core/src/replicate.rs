@@ -142,7 +142,7 @@ pub(crate) enum Origin {
 /// seguem por objeto (P-32: um objeto ilegível não trava o lote; P-53 (d)).
 fn refusal_aborts(error: &StoreError, origin: Origin) -> bool {
     match error {
-        StoreError::Unavailable(io::ErrorKind::WouldBlock) => true,
+        StoreError::Unavailable(io::ErrorKind::WouldBlock) => origin == Origin::Remote,
         StoreError::Unavailable(io::ErrorKind::PermissionDenied) => origin == Origin::Remote,
         _ => false,
     }
