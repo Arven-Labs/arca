@@ -542,6 +542,7 @@ impl<F: StoreFactory> Gateway<F> {
         let mut served = Served {
             answer: Answer::text(500, "the request failed"),
             _permits: Some((global_permit, account_permit)),
+            discard: 0,
         };
 
         if entitlement.exp <= (self.clock)() {
