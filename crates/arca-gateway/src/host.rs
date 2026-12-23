@@ -697,7 +697,7 @@ impl<F: StoreFactory> Gateway<F> {
         let Ok(length) = declared_length(head) else {
             return;
         };
-        if length == 0 || length > limit {
+        if length > limit {
             return;
         }
         let Ok(global_permit) = self.global.clone().try_acquire_owned() else {
