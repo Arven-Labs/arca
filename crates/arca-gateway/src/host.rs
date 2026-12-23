@@ -460,7 +460,7 @@ impl<F: StoreFactory> Gateway<F> {
                 &mut stream,
                 &head,
                 served.discard,
-                self.limits.io_idle_timeout,
+                Duration::from_secs(10),
                 self.limits.min_upload_rate,
                 http::DISCARD_MAX_TOTAL,
             )
