@@ -2716,6 +2716,47 @@ mod tests {
         assert_eq!(gateway.global.available_permits(), 16);
     }
 
+    /// O relógio salta para o vencimento entre o `verify` (primeira leitura) e o limite da conta
+    /// (segunda): o `429` não pode virar descarte (`entitlement.exp > clock` no ramo do limite).
+    #[tokio::test]
+    async fn expired_at_the_account_limit_does_not_drain_the_upload() {
+        let setup = Setup::new();
+        let limits = Limits {
+            account_requests: AccountRule {
+                max_requests: 0,
+                window: Duration::from_secs(60),
+            },
+            ..drain_limits()
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        let factory = TestFactory {
+            backend: setup.backend.clone(),
+        };
+        let gateway = Arc::new(
+            Gateway::new(verifier(), setup.ledger.clone(), factory, vec![])
+                .with_limits(limits)
+                .with_clock(move || {
+                    if calls2.fetch_add(1, Ordering::SeqCst) == 0 {
+                        NOW
+                    } else {
+                        NOW + 2_000
+                    }
+                }),
+        );
+        let addr = serve(gateway).await;
+        let (id, _) = obj(ObjectKind::Blob, b"grande");
+        let token = token_for(SUB_A, "backup:rw", 1_000_000, NOW + 1_800);
+        let declared = 8 * 1024 * 1024;
+        let (mut stream, response) = put_head(addr, &token, &id, declared).await;
+        assert_eq!(response.status, 429);
+        assert!(stream
+            .write_all(&vec![0u8; declared as usize])
+            .await
+            .is_err());
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+    }
+
     #[tokio::test]
     async fn expired_token_401_does_not_drain_the_upload() {
         let setup = Setup::new();
