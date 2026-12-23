@@ -12,6 +12,7 @@ use crate::object::{ObjectId, ObjectKind};
 use crate::seen::Seen;
 use crate::store::{verified_fetch, verified_get, BlobStore, Fetched, StoreError};
 use std::collections::HashSet;
+use std::io;
 use std::sync::Mutex;
 
 /// O que uma chamada de `replicate` fez.
@@ -34,7 +35,8 @@ pub struct ReplicateReport {
     /// acusado em toda rodada.
     pub missing: Vec<ObjectId>,
     /// Objetos que a origem listou e falharam no `get` (erro de E/S): pulados. Um blob assim
-    /// retém os manifests; um manifest assim não.
+    /// retém os manifests; um manifest assim não. **Exceção:** recusa sistêmica da origem
+    /// (`refusal_aborts`) não vira `unreadable`; a rodada inteira devolve `Err`.
     pub unreadable: Vec<ObjectId>,
     /// Objetos que não começam com um envelope válido do tipo do id (lixo, truncado, tipo
     /// trocado): nunca gravados, e não retêm os manifests (nenhum manifest legítimo cita lixo).
@@ -116,6 +118,49 @@ impl ReplicaStatus {
     }
 }
 
+/// De onde vem a origem: o `PermissionDenied` de um `get` da origem significa coisas diferentes
+/// nos dois lados.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// Origem local (`Engine::push`): um blob sem permissão é só `unreadable` daquele objeto e
+    /// retém os manifests; um manifest sem permissão fica `unreadable` e não retém os outros,
+    /// como diz `ReplicateReport::unreadable`.
+    Local,
+    /// Origem remota (`Engine::pull`, para qualquer `R: BlobStore`): `PermissionDenied` é a
+    /// recusa de autenticação do hub (`401` depois do refresh, `403`, `410`) e recusa a rodada
+    /// inteira. Vale também para `S3Store` (um `403` de um objeto aborta) e para um `pull` com
+    /// `DiskStore` (um arquivo sem permissão aborta): limite registrado no P-53 (d).
+    Remote,
+}
+
+/// Se o erro de leitura de UM objeto da origem encerra a rodada em vez de marcar o objeto como
+/// `unreadable`. É pelo `ErrorKind` de `StoreError::Unavailable`, não por um backend:
+/// `WouldBlock` (o `429` do gateway/hub depois da repetição única de `send_authed` quando há
+/// `Retry-After` ≤ 60 s; qualquer backend que devolva esse kind também aborta) em qualquer
+/// origem; e `PermissionDenied` só quando a origem é remota (recusa de autenticação do hub:
+/// `401` depois do refresh, `403`, `410`). Os demais `Unavailable` são falha daquele objeto e
+/// seguem por objeto (P-32: um objeto ilegível não trava o lote; P-53 (d)).
+fn refusal_aborts(error: &StoreError, origin: Origin) -> bool {
+    match error {
+        StoreError::Unavailable(io::ErrorKind::WouldBlock) => true,
+        StoreError::Unavailable(io::ErrorKind::PermissionDenied) => origin == Origin::Remote,
+        _ => false,
+    }
+}
+
+/// Como a rodada trata a origem: o que o chamador decide dos manifests (`known`, `classify`) e de
+/// onde ela vem (`origin`). Genérica nas closures para preservar os auto-traits delas: o futuro de
+/// `Engine::pull`/`Engine::push` continua `Send` (um trait object `&dyn Fn` sem `+ Sync` o tornaria
+/// `!Send`). Existe também para não dar 8 argumentos a `classify_foreign`.
+pub(crate) struct SourcePolicy<'a, K, C> {
+    /// Id já classificado como de outra época (cache negativo): nem é baixado de novo.
+    pub(crate) known: &'a K,
+    /// O que o chamador decide de um manifest da época (o `replicate` cru aceita tudo).
+    pub(crate) classify: &'a C,
+    /// Local no `push`, remota no `pull` (ver `refusal_aborts`).
+    pub(crate) origin: Origin,
+}
+
 /// Copia para `to` os blobs e depois os manifests que `from` tem e `to` não tem.
 /// Idempotente e retomável.
 pub(crate) async fn replicate<A: BlobStore, B: BlobStore>(
@@ -132,7 +177,14 @@ pub(crate) async fn replicate<A: BlobStore, B: BlobStore>(
         judged: &judged,
         start: StartAt::Zero,
     };
-    replicate_budgeted(from, to, |_| false, |_| Verdict::Accept, &budget).await
+    let known = |_: &ObjectId| false;
+    let classify = |_: &[u8]| Verdict::Accept;
+    let policy = SourcePolicy {
+        known: &known,
+        classify: &classify,
+        origin: Origin::Local,
+    };
+    replicate_budgeted(from, to, &policy, &budget).await
 }
 
 /// O teto de bytes de uma rodada de `replicate_budgeted` e a memória do que a leitura para
@@ -211,13 +263,20 @@ pub(crate) enum Verdict {
 /// o que já foi julgado não é lido de novo (`Budget::judged`). O objeto que não coube já foi
 /// lido da origem: a próxima rodada o lê de novo. Os outros limites conhecidos estão em
 /// `ReplicateReport::byte_limit_reached`.
-pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
+///
+/// Recusa sistêmica da origem (`refusal_aborts`: `Unavailable(WouldBlock)` em qualquer origem e
+/// `Unavailable(PermissionDenied)` com `Origin::Remote`) aborta a rodada com `Err`, em vez de
+/// virar `unreadable` de UM objeto. `list` e o destino já abortavam por `?`.
+pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore, K, C>(
     from: &A,
     to: &B,
-    known: impl Fn(&ObjectId) -> bool,
-    classify: impl Fn(&[u8]) -> Verdict,
+    policy: &SourcePolicy<'_, K, C>,
     budget: &Budget<'_>,
-) -> Result<ReplicateReport, StoreError> {
+) -> Result<ReplicateReport, StoreError>
+where
+    K: Fn(&ObjectId) -> bool,
+    C: Fn(&[u8]) -> Verdict,
+{
     let max_bytes = budget.max_bytes;
     let mut spent_bytes: u64 = 0;
     let mut report = ReplicateReport::default();
@@ -239,7 +298,7 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
         if kind == ObjectKind::Manifest && blob_gap {
             report.manifests_withheld = true;
             // nada é gravado, mas uma rotação não pode ficar escondida atrás de um blob ruim
-            classify_foreign(from, ids, &have, &known, &classify, budget, &mut report).await;
+            classify_foreign(from, ids, &have, policy, budget, &mut report).await?;
             break;
         }
         let mut seen = HashSet::new();
@@ -252,7 +311,7 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
                 report.already += 1;
                 continue;
             }
-            if kind == ObjectKind::Manifest && known(&id) {
+            if kind == ObjectKind::Manifest && (policy.known)(&id) {
                 continue;
             }
             match verified_fetch(from, &id).await {
@@ -264,7 +323,7 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
                         continue;
                     }
                     if kind == ObjectKind::Manifest {
-                        match classify(&bytes) {
+                        match (policy.classify)(&bytes) {
                             Verdict::Accept => {}
                             Verdict::Forged => {
                                 report.forged.push(id);
@@ -306,6 +365,10 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
                 // `Corrupt` de `get`, e `verified_fetch` não o devolve). Um backend de
                 // terceiros que o devolva cai aqui como na `main`: acusado, sem gasto
                 Err(StoreError::Corrupt) => report.corrupt.push(id),
+                // recusa sistêmica da origem não é daquele objeto: para a rodada (P-53 (d))
+                Err(e @ StoreError::Unavailable(_)) if refusal_aborts(&e, policy.origin) => {
+                    return Err(e);
+                }
                 // falha ao ler UM objeto da origem não trava o lote; erro do destino aborta
                 Err(StoreError::Unavailable(_)) => report.unreadable.push(id),
                 Err(e) => return Err(e),
@@ -369,23 +432,28 @@ fn stop_at_byte_limit(report: &mut ReplicateReport, kind: ObjectKind) {
 /// O `known` do `Engine::pull` só recebe uma época estrangeira se `epoch <= mine`, ou se já foi
 /// reconhecida, ou se coube nas 256 pendências; fora disso ela é lida de novo, e gasta orçamento,
 /// a cada rodada. Malformado e próprio (aceito ou forjado) vão para `budget.judged`. Objeto que
-/// falha na leitura ou no hash não entra em nenhum e não gasta orçamento.
-async fn classify_foreign<A: BlobStore>(
+/// falha na leitura ou no hash não entra em nenhum e não gasta orçamento. Recusa sistêmica da
+/// origem (`refusal_aborts`) devolve `Err` e encerra a rodada; os demais erros de leitura seguem
+/// pulando o manifest.
+async fn classify_foreign<A: BlobStore, K, C>(
     from: &A,
     ids: Vec<ObjectId>,
     have: &HashSet<ObjectId>,
-    known: &impl Fn(&ObjectId) -> bool,
-    classify: &impl Fn(&[u8]) -> Verdict,
+    policy: &SourcePolicy<'_, K, C>,
     budget: &Budget<'_>,
     report: &mut ReplicateReport,
-) {
+) -> Result<(), StoreError>
+where
+    K: Fn(&ObjectId) -> bool,
+    C: Fn(&[u8]) -> Verdict,
+{
     let mut seen = HashSet::new();
     let pending: Vec<ObjectId> = ids
         .into_iter()
         .filter(|id| {
             seen.insert(*id)
                 && !have.contains(id)
-                && !known(id)
+                && !(policy.known)(id)
                 && !budget.judged.lock().unwrap().contains(id)
         })
         .collect();
@@ -396,18 +464,23 @@ async fn classify_foreign<A: BlobStore>(
             report.byte_limit_reached = true;
             break;
         }
-        let Ok(Some(bytes)) = verified_get(from, &id).await else {
-            continue;
-        };
-        read_bytes = read_bytes.saturating_add(bytes.len() as u64);
-        if is_envelope_of(ObjectKind::Manifest, &bytes) {
-            if let Verdict::Foreign(epoch) = classify(&bytes) {
-                report.foreign_epochs.push(ForeignEpoch { epoch, id });
-                continue;
+        match verified_get(from, &id).await {
+            Ok(Some(bytes)) => {
+                read_bytes = read_bytes.saturating_add(bytes.len() as u64);
+                if is_envelope_of(ObjectKind::Manifest, &bytes) {
+                    if let Verdict::Foreign(epoch) = (policy.classify)(&bytes) {
+                        report.foreign_epochs.push(ForeignEpoch { epoch, id });
+                        continue;
+                    }
+                }
+                budget.judged.lock().unwrap().insert(id);
             }
+            Ok(None) => {}
+            Err(e) if refusal_aborts(&e, policy.origin) => return Err(e),
+            Err(_) => {}
         }
-        budget.judged.lock().unwrap().insert(id);
     }
+    Ok(())
 }
 
 /// O índice, em `0..len`, por onde a leitura de `classify_foreign` começa. Falha da fonte de
@@ -568,6 +641,64 @@ mod tests {
         }
     }
 
+    /// Origem de leitura falsa, em ordem fixa, que falha o `get` de um id com o erro dado e
+    /// registra cada id pedido (na ordem).
+    struct Refuser {
+        inner: Backend,
+        order: Vec<ObjectId>,
+        fail: Option<(ObjectId, StoreError)>,
+        gets: Arc<Mutex<Vec<ObjectId>>>,
+    }
+
+    impl Refuser {
+        fn new(
+            inner: Backend,
+            order: Vec<ObjectId>,
+            fail: Option<(ObjectId, StoreError)>,
+        ) -> Refuser {
+            Refuser {
+                inner,
+                order,
+                fail,
+                gets: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn gets(&self) -> Vec<ObjectId> {
+            self.gets.lock().unwrap().clone()
+        }
+    }
+
+    impl BlobStore for Refuser {
+        async fn put(&self, id: &ObjectId, bytes: &[u8]) -> Result<(), StoreError> {
+            self.inner.put(id, bytes).await
+        }
+        async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
+            self.gets.lock().unwrap().push(*id);
+            if let Some(fail) = self.fail.as_ref().filter(|(failed, _)| failed == id) {
+                return Err(fail.1.clone());
+            }
+            self.inner.get(id).await
+        }
+        async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
+            self.inner.has(id).await
+        }
+        async fn list(&self, kind: ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
+            Ok(self
+                .order
+                .iter()
+                .copied()
+                .filter(|id| id.kind == kind)
+                .collect())
+        }
+        async fn delete(&self, id: &ObjectId) -> Result<(), StoreError> {
+            self.inner.delete(id).await
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
     // ---------- replicate ----------
 
     #[tokio::test]
@@ -716,6 +847,42 @@ mod tests {
         assert_eq!(report.unreadable, vec![m1.0]);
         assert!(!report.manifests_withheld);
         assert_eq!(to.has(&m2.0).await, Ok(true));
+    }
+
+    /// `WouldBlock` é a recusa sistêmica de taxa (429 depois da repetição de `send_authed`,
+    /// P-53 (d)): encerra a rodada em vez de virar `unreadable` e ler o resto.
+    #[tokio::test]
+    async fn would_block_reading_the_source_aborts_the_round_and_does_not_read_the_rest() {
+        let tmp = TempDir::new();
+        let inner = disk(&tmp, "origem");
+        let (b1, b2, b3) = (
+            object(ObjectKind::Blob, b"1"),
+            object(ObjectKind::Blob, b"2"),
+            object(ObjectKind::Blob, b"3"),
+        );
+        let manifest = object(ObjectKind::Manifest, b"m");
+        put_all(
+            &inner,
+            &[b1.clone(), b2.clone(), b3.clone(), manifest.clone()],
+        )
+        .await;
+        let from = Refuser::new(
+            inner,
+            vec![b1.0, b2.0, b3.0, manifest.0],
+            Some((b2.0, StoreError::Unavailable(io::ErrorKind::WouldBlock))),
+        );
+        let to = disk(&tmp, "destino");
+
+        assert_eq!(
+            replicate(&from, &to).await,
+            Err(StoreError::Unavailable(io::ErrorKind::WouldBlock))
+        );
+        // premissa: b1 já foi escrito; b3 e o manifest nunca foram pedidos
+        assert_eq!(from.gets(), vec![b1.0, b2.0]);
+        assert_eq!(to.has(&b1.0).await, Ok(true));
+        assert_eq!(to.has(&b2.0).await, Ok(false));
+        assert_eq!(to.has(&b3.0).await, Ok(false));
+        assert_eq!(to.has(&manifest.0).await, Ok(false));
     }
 
     #[tokio::test]
@@ -980,9 +1147,18 @@ mod tests {
             judged: &judged,
             start: StartAt::Zero,
         };
-        replicate_budgeted(from, to, |_| false, |_| Verdict::Accept, &budget)
-            .await
-            .unwrap()
+        replicate_budgeted(
+            from,
+            to,
+            &SourcePolicy {
+                known: &|_: &ObjectId| false,
+                classify: &|_: &[u8]| Verdict::Accept,
+                origin: Origin::Remote,
+            },
+            &budget,
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -1685,6 +1861,198 @@ mod tests {
         assert_eq!(second.copied, 0);
         assert_eq!(second.already, first.copied);
         assert_eq!(second.forged, vec![forged.0]);
+    }
+
+    #[tokio::test]
+    async fn pull_aborts_on_would_block_at_a_manifest_and_does_not_read_the_rest() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let b1 = object(ObjectKind::Blob, b"1");
+        let b2 = object(ObjectKind::Blob, b"2");
+        let m1 = object(ObjectKind::Manifest, b"m1");
+        let m2 = object(ObjectKind::Manifest, b"m2");
+        put_all(&remote, &[b1.clone(), b2.clone(), m1.clone(), m2.clone()]).await;
+        let source = Refuser::new(
+            remote,
+            vec![b1.0, b2.0, m1.0, m2.0],
+            Some((m1.0, StoreError::Unavailable(io::ErrorKind::WouldBlock))),
+        );
+        let b = Device::new(&tmp, "b", false);
+
+        assert_eq!(
+            b.engine.pull(&source).await.map(|_| ()),
+            Err(EngineError::Store(StoreError::Unavailable(
+                io::ErrorKind::WouldBlock
+            )))
+        );
+        // os blobs foram gravados; m1 falhou e m2 não foi pedido
+        assert_eq!(source.gets(), vec![b1.0, b2.0, m1.0]);
+        assert_eq!(b.local.has(&b1.0).await, Ok(true));
+        assert_eq!(b.local.has(&b2.0).await, Ok(true));
+        assert_eq!(b.local.has(&m1.0).await, Ok(false));
+        assert_eq!(b.local.has(&m2.0).await, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn pull_aborts_on_permission_denied_and_does_not_read_the_rest() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let b1 = object(ObjectKind::Blob, b"1");
+        let b2 = object(ObjectKind::Blob, b"2");
+        let manifest = object(ObjectKind::Manifest, b"m");
+        put_all(&remote, &[b1.clone(), b2.clone(), manifest.clone()]).await;
+        let source = Refuser::new(
+            remote,
+            vec![b1.0, b2.0, manifest.0],
+            Some((
+                b2.0,
+                StoreError::Unavailable(io::ErrorKind::PermissionDenied),
+            )),
+        );
+        let b = Device::new(&tmp, "b", false);
+
+        assert_eq!(
+            b.engine.pull(&source).await.map(|_| ()),
+            Err(EngineError::Store(StoreError::Unavailable(
+                io::ErrorKind::PermissionDenied
+            )))
+        );
+        // b1 foi gravado; b2 falhou e o manifest nunca foi pedido
+        assert_eq!(source.gets(), vec![b1.0, b2.0]);
+        assert_eq!(b.local.has(&b1.0).await, Ok(true));
+        assert_eq!(b.local.has(&b2.0).await, Ok(false));
+        assert_eq!(b.local.has(&manifest.0).await, Ok(false));
+    }
+
+    /// Os demais `Unavailable` são falha de UM objeto: a rodada segue e os bons são copiados.
+    #[tokio::test]
+    async fn pull_keeps_other_unavailable_kinds_as_per_object_unreadable() {
+        let kinds = [
+            io::ErrorKind::Other,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::ConnectionRefused,
+        ];
+        let mut wrong = Vec::new();
+        for kind in kinds {
+            let tmp = TempDir::new();
+            let remote = disk(&tmp, "remoto");
+            let (b1, b2, b3) = (
+                object(ObjectKind::Blob, b"1"),
+                object(ObjectKind::Blob, b"2"),
+                object(ObjectKind::Blob, b"3"),
+            );
+            let manifest = object(ObjectKind::Manifest, b"m");
+            put_all(
+                &remote,
+                &[b1.clone(), b2.clone(), b3.clone(), manifest.clone()],
+            )
+            .await;
+            let source = Refuser::new(
+                remote,
+                vec![b1.0, b2.0, b3.0, manifest.0],
+                Some((b2.0, StoreError::Unavailable(kind))),
+            );
+            let b = Device::new(&tmp, "b", false);
+            let got = match b.engine.pull(&source).await {
+                Ok(report) => (
+                    report.unreadable.clone(),
+                    report.copied,
+                    report.manifests_withheld,
+                    b.local.has(&manifest.0).await,
+                    source.gets(),
+                ),
+                Err(e) => {
+                    wrong.push(format!("{kind:?}: Err {e:?}"));
+                    continue;
+                }
+            };
+            let expected = (
+                vec![b2.0],
+                2usize,
+                true,
+                Ok(false),
+                vec![b1.0, b2.0, b3.0, manifest.0],
+            );
+            if got != expected {
+                wrong.push(format!("{kind:?}: veio {got:?}, esperado {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Com `blob_gap` a rodada chama `classify_foreign`, que também para na recusa sistêmica em
+    /// vez de pular o manifest e pedir os seguintes.
+    #[tokio::test]
+    async fn pull_aborts_in_classify_foreign_on_a_systemic_refusal() {
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::PermissionDenied] {
+            let tmp = TempDir::new();
+            let remote = disk(&tmp, "remoto");
+            let good_blob = object(ObjectKind::Blob, b"bom");
+            let bad_blob = ObjectId::of(ObjectKind::Blob, b"corrompido");
+            let m1 = object(ObjectKind::Manifest, b"m1");
+            let m2 = object(ObjectKind::Manifest, b"m2");
+            put_all(&remote, &[good_blob.clone(), m1.clone(), m2.clone()]).await;
+            // pré-condição: o blob corrompido liga `blob_gap` e chama `classify_foreign`
+            corrupt_on_disk(&tmp, "remoto", &bad_blob);
+            assert_eq!(remote.has(&bad_blob).await, Ok(true));
+            let source = Refuser::new(
+                remote,
+                vec![good_blob.0, bad_blob, m1.0, m2.0],
+                Some((m1.0, StoreError::Unavailable(kind))),
+            );
+            let b = Device::new(&tmp, "b", false);
+
+            assert_eq!(
+                b.engine.pull(&source).await.map(|_| ()),
+                Err(EngineError::Store(StoreError::Unavailable(kind))),
+                "{kind:?}"
+            );
+            assert_eq!(source.gets(), vec![good_blob.0, bad_blob, m1.0], "{kind:?}");
+        }
+    }
+
+    /// Contrato assíncrono: os futuros públicos de `pull` e `push` têm de ser `Send` (os
+    /// consumidores podem os pôr em `tokio::spawn`); `SourcePolicy` é genérica nas closures para
+    /// preservar os auto-traits delas.
+    #[test]
+    fn pull_and_push_futures_are_send() {
+        fn assert_send<T: Send>(_: T) {}
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let b = Device::new(&tmp, "b", false);
+        assert_send(b.engine.pull(&remote));
+        assert_send(b.engine.push(&remote));
+    }
+
+    /// O contraste do aborto: em `classify_foreign`, um erro NÃO sistêmico de um manifest segue
+    /// pulando para o seguinte (aqui o de outra época aparece em `foreign_epochs`).
+    #[tokio::test]
+    async fn classify_foreign_skips_a_non_systemic_error_and_keeps_reading() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let bad_blob = ObjectId::of(ObjectKind::Blob, b"corrompido");
+        let m1 = object(ObjectKind::Manifest, b"m1");
+        let m2 = header_of_epoch(2, b"rotacao");
+        put_all(&remote, &[m1.clone(), m2.clone()]).await;
+        // pré-condição: um blob corrompido liga `blob_gap` e chama `classify_foreign`
+        corrupt_on_disk(&tmp, "remoto", &bad_blob);
+        assert_eq!(remote.has(&bad_blob).await, Ok(true));
+        let source = Refuser::new(
+            remote,
+            vec![bad_blob, m1.0, m2.0],
+            Some((m1.0, StoreError::Unavailable(io::ErrorKind::TimedOut))),
+        );
+        let b = Device::new(&tmp, "b", false);
+
+        let report = b.engine.pull(&source).await.unwrap();
+        assert_eq!(report.corrupt, vec![bad_blob]);
+        assert!(report.manifests_withheld);
+        assert_eq!(report.foreign_epochs, vec![at(2, &m2)]);
+        assert_eq!(source.gets(), vec![bad_blob, m1.0, m2.0]);
+        assert_eq!(b.local.has(&m1.0).await, Ok(false));
+        assert_eq!(b.local.has(&m2.0).await, Ok(false));
     }
 
     // ---------- época estrangeira no pull (ADR 0018, P-47b) ----------
