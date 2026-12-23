@@ -700,7 +700,7 @@ impl<F: StoreFactory> Gateway<F> {
         if length == 0 || length > limit {
             return;
         }
-        let Ok(global_permit) = self.global.clone().try_acquire_owned() else {
+        let Ok(global_permit) = Arc::new(Semaphore::new(1)).try_acquire_owned() else {
             return;
         };
         let Ok(account_permit) = self.account_semaphore(label).try_acquire_owned() else {
