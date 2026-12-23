@@ -30,7 +30,8 @@ rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"
-# Host HTTP/1.1 (fatia 3c): parser à mão do alvo cru e fechar sem drenar (ADR 0019 item 2).
+# Host HTTP/1.1 (fatia 3c): parser à mão do alvo cru e fechar sem drenar (ADR 0019 item 2; a
+# exceção é o envio recusado pelo limite de pedidos da conta, que é descartado).
 tokio = { version = "1.53.3", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "time"] }
 httparse = "1.10.1"
 # Ferramenta de exclusão (fatia 3d): `object_store` direto para listar e apagar com a
@@ -42,3 +43,5 @@ zeroize = "1.9.1"
 
 [dev-dependencies]
 tokio = { version = "1.53.3", default-features = false, features = ["rt", "macros", "sync", "time"] }
+# Só nos testes: o `HubStore` real contra este gateway, para provar o contrato dos dois lados.
+arca-core = { path = "../arca-core", default-features = false, features = ["hub", "s3"] }
