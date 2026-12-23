@@ -717,9 +717,7 @@ impl<F: StoreFactory> Gateway<F> {
                     .ok()
                     .map(|account| (global, account))
             });
-        if let Some(permits) = permits {
-            served._permits = Some(permits);
-        }
+        let _ = permits;
         served.discard = length;
     }
 
