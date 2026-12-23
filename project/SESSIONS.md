@@ -2,13 +2,14 @@
 
 Mais recente no topo.
 
-### 2026-12-22 — Sessão 226 (individual, o gateway aceita o token do portal do arven; só teste)
+### 2026-12-22 — Sessão 227 (individual, o gateway aceita o token do portal do arven; só teste)
 
 - **Pedido do dono:** começar o portal do arven pela emissão do token (arven#71); este PR é a prova de compatibilidade do plano aprovado.
 - **Feito:** em `crates/arca-gateway/tests/token.rs`, os dois vetores do emissor do arven (`backup:rw` e `backup:ro` com cota 0) são aceitos pelo `Verifier` de `now-60` a `exp-1` e recusados em `now-61` e em `exp`. O token vale 3540 s (errata do ADR 0009 do arven).
 - **CI:** verde no `d2a3e71` (run 51215288248). É teste de compatibilidade de código que já existia: não teve rodada vermelha.
 - **Não verificado:** nada liga as duas cópias dos literais automaticamente; diferença de relógio entre hosts reais não medida.
-- **Produto da vez (anchor):** o token que o backup pago vai usar é aceito pelo gateway.
+- **Aberto:** P-54, a chave de teste é pública e um gateway real não pode tê-la.
+- **Produto da vez (anchor):** o formato do token que o portal emite é aceito pelo gateway (com chave, `aud` e `iss` de teste).
 
 ### 2026-12-22 — Sessão 225 (individual, roteiro dos experimentos do MVP; sem código)
 
