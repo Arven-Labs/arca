@@ -252,7 +252,7 @@ impl HubStore {
     {
         let (mut token, mut generation) = self.current_token().await?;
         let mut auth_retried = false;
-        let mut retry_after_retried = false;
+        let mut retry_after_retried: Option<reqwest::StatusCode> = None;
         loop {
             let request = make().bearer_auth(token.as_str());
             let response = self.send(request, upload_bytes).await?;
@@ -264,13 +264,13 @@ impl HubStore {
                 generation = gen;
                 continue;
             }
-            if !retry_after_retried
+            if retry_after_retried != Some(status)
                 && (status == reqwest::StatusCode::INSUFFICIENT_STORAGE
                     || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
                     || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
             {
                 if let Some(delay) = retry_after_delay(&response) {
-                    retry_after_retried = true;
+                    retry_after_retried = Some(status);
                     drop(response);
                     tokio::time::sleep(delay).await;
                     continue;
