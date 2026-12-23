@@ -689,9 +689,7 @@ impl<F: StoreFactory> Gateway<F> {
         head: &RequestHead,
     ) {
         let limit = server::body_limit(&head.method, &head.target);
-        if head.headers_named("transfer-encoding").next().is_some()
-            || head.headers_named("content-length").count() > 1
-        {
+        if head.headers_named("content-length").count() > 1 {
             return;
         }
         let Ok(length) = declared_length(head) else {
