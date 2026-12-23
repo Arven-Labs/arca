@@ -751,7 +751,7 @@ fn verifier_config_rejects_small_order_public_keys() {
         ],
     ] {
         match Verifier::new(AUD, ISS, keys) {
-            Err(err) if err == ConfigError::WeakKey => {}
+            Err(ConfigError::WeakKey) => {}
             other => accepted.push(format!("par com chave fraca: {other:?}")),
         }
     }
