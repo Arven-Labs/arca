@@ -877,9 +877,10 @@ impl<S: BlobStore> Engine<S> {
     /// lista pode torná-la arbitrariamente pequena.
     ///
     /// **Recusa sistêmica da origem aborta a rodada com `Err` (P-53 (d)):** `Unavailable(WouldBlock)`
-    /// (o `429` depois da repetição única do `HubStore`) e, sendo origem remota como aqui,
-    /// `Unavailable(PermissionDenied)` (`401` depois do refresh, `403`, `410`). O erro de leitura
-    /// de UM objeto segue indo para `report.unreadable`, como antes.
+    /// (o `429` do gateway/hub; com `Retry-After` ≤ 60 s houve a repetição única do `HubStore`,
+    /// sem ele não) e, sendo origem remota como aqui, `Unavailable(PermissionDenied)` (`401`
+    /// depois do refresh, `403`, `410`). O erro de leitura de UM objeto segue indo para
+    /// `report.unreadable`, como antes.
     ///
     /// **`Origin::Remote` vale para qualquer `R: BlobStore`:** um `pull` com origem `DiskStore`
     /// ou `S3Store` também aborta no primeiro `PermissionDenied` (um arquivo local sem permissão
