@@ -21,7 +21,7 @@ pub const TOKEN_TYP: &str = "arca-entitlement+jwt";
 /// Teto do token em bytes, conferido antes de decodificar qualquer coisa.
 pub const MAX_TOKEN_BYTES: usize = 4096;
 /// Vida máxima aceita de `exp` em relação a `agora` (sem tolerância no `exp`).
-pub const MAX_LIFETIME_SECS: u64 = 3600;
+pub const MAX_LIFETIME_SECS: u64 = 3540;
 /// Tolerância de relógio só para `nbf`/`iat` (relógio adiantado).
 pub const CLOCK_LEEWAY_SECS: u64 = 60;
 /// Teto do `kid` na configuração (o token já tem teto próprio).
