@@ -293,7 +293,7 @@ pub async fn discard_body<S: AsyncRead + Unpin>(
     max_total: Duration,
 ) {
     let arrived = head.raw.get(head.body_start..).unwrap_or(&[]).len() as u64;
-    let mut seen = arrived.min(length);
+    let mut seen = arrived.saturating_sub(length);
     let started = std::time::Instant::now();
     let rate = min_rate.max(1);
     let mut piece = vec![0u8; CHUNK];
