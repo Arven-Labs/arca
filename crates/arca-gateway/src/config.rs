@@ -149,6 +149,23 @@ struct KeyEntry {
     key: String,
 }
 
+/// Chaves públicas de teste que já ficaram públicas (P-54; P-11 do arven): um gateway real
+/// configurado com qualquer uma delas aceitaria token forjado por quem conheça a chave privada
+/// de teste correspondente (publicada no repo). A recusa mora só na configuração
+/// (`parse_token_keys`); `Verifier::new` chamado direto continua aceitando estas chaves.
+const PUBLISHED_TEST_PUBLIC_KEYS: [[u8; 32]; 2] = [
+    [
+        0xa1, 0x03, 0x7d, 0xc9, 0x4f, 0xb5, 0x51, 0xc6, 0x0f, 0xe4, 0x0f, 0xb7, 0x7c, 0x4b, 0x8f,
+        0x92, 0xc5, 0x54, 0xf9, 0x52, 0x02, 0x6e, 0x93, 0x39, 0x09, 0x4c, 0x58, 0x19, 0x02, 0x4c,
+        0x31, 0x92,
+    ],
+    [
+        0xe2, 0xc7, 0x5b, 0x9e, 0x22, 0xb7, 0xfe, 0xe5, 0x76, 0xb3, 0x0b, 0x93, 0x57, 0x2d, 0xeb,
+        0x30, 0x2e, 0x1a, 0x10, 0x57, 0x3a, 0xaf, 0x5b, 0x72, 0xe5, 0xba, 0xa8, 0x3f, 0x04, 0x56,
+        0x97, 0xd1,
+    ],
+];
+
 fn parse_token_keys<F: Fn(&str) -> Option<String>>(
     lookup: &F,
 ) -> Result<Vec<(String, [u8; 32])>, ConfigError> {
@@ -166,6 +183,9 @@ fn parse_token_keys<F: Fn(&str) -> Option<String>>(
         let key: [u8; 32] = decoded
             .try_into()
             .map_err(|_| ConfigError::InvalidTokenConfig)?;
+        if PUBLISHED_TEST_PUBLIC_KEYS.contains(&key) {
+            return Err(ConfigError::InvalidTokenConfig);
+        }
         keys.push((entry.kid, key));
     }
     Ok(keys)
@@ -247,8 +267,13 @@ mod tests {
     use std::collections::HashMap;
 
     const PUB1_HEX: &str = "a1037dc94fb551c60fe40fb77c4b8f92c554f952026e9339094c5819024c3192";
+    const PUB2_HEX: &str = "e2c75b9e22b7fee576b30b93572deb302e1a10573aaf5b72e5baa83f045697d1";
+    /// Par Ed25519 próprio destes testes (gerado com `openssl`), fora das duas chaves
+    /// públicas de teste que a configuração recusa (P-54). Também é público: o limite está no
+    /// P-54 (não usar em configuração real).
+    const TEST_PUB_HEX: &str = "3f8664789b21e5d54cab1433dbaa008fa6e92489023ae27db3b3b878a124c239";
+    const TEST_PRIV: &str = "302e020100300506032b657004220420652057941e4f447cfcb93e5c5345ca539f4663bd02b8ace69366b6f57a26aad9";
     const SUB: &str = "0190f3a2-7c1b-7d2e-8a3f-4b5c6d7e8f90";
-    const PRIV1: &str = "302e020100300506032b657004220420cc80ae07ef9d56c87caf2235b2237c955fe0a18cfa6604693bee201d2e73aadc";
 
     fn unhex(text: &str) -> Vec<u8> {
         let digit = |c: u8| match c {
@@ -267,13 +292,29 @@ mod tests {
         format!("{{\"kid\":\"{kid}\",\"key\":\"{encoded}\"}}")
     }
 
+    /// Formas (hex e base64url) em que o erro não pode ecoar a chave recusada.
+    fn echo_of_denied_key(err: &ConfigError, pub_hex: &str) -> Option<String> {
+        let encoded = URL_SAFE_NO_PAD.encode(unhex(pub_hex));
+        for text in [format!("{err:?}"), err.to_string()] {
+            for form in [pub_hex, encoded.as_str()] {
+                if text.contains(form) {
+                    return Some(text);
+                }
+            }
+        }
+        None
+    }
+
     fn valid_map() -> HashMap<&'static str, String> {
         [
             (ENV_LISTEN, "127.0.0.1:8443".to_string()),
             (ENV_LEDGER_PATH, "/tmp/arca-ledger.sqlite".to_string()),
             (ENV_TOKEN_ISS, "https://arven.example".to_string()),
             (ENV_TOKEN_AUD, "arca-backup-staging".to_string()),
-            (ENV_TOKEN_KEYS, format!("[{}]", key_entry("k1", PUB1_HEX))),
+            (
+                ENV_TOKEN_KEYS,
+                format!("[{}]", key_entry("k1", TEST_PUB_HEX)),
+            ),
             (ENV_S3_ENDPOINT, "https://s3.example".to_string()),
             (ENV_S3_REGION, "us-west-004".to_string()),
             (ENV_S3_BUCKET, "arca-backup".to_string()),
@@ -305,7 +346,7 @@ mod tests {
         assert!(!debug.contains("segredo-super-secreto"));
         assert!(!debug.contains("access"));
         // A chave privada não vive na config; o verificador aceita um token assinado com ela.
-        let token = sign(PRIV1);
+        let token = sign(TEST_PRIV);
         assert!(cfg.verifier.verify(&token, 1_800_000_000).is_ok());
     }
 
@@ -385,8 +426,8 @@ mod tests {
                 ENV_TOKEN_KEYS,
                 format!(
                     "[{},{}]",
-                    key_entry("k1", PUB1_HEX),
-                    key_entry("k1", PUB1_HEX)
+                    key_entry("k1", TEST_PUB_HEX),
+                    key_entry("k1", TEST_PUB_HEX)
                 ),
                 ConfigError::InvalidTokenConfig,
             ),
@@ -437,5 +478,67 @@ mod tests {
         ] {
             assert!(Cidr::parse(bad).is_none(), "aceitou {bad:?}");
         }
+    }
+
+    #[test]
+    fn config_rejects_the_published_test_public_keys() {
+        let mut accepted = Vec::new();
+        for pub_hex in [PUB1_HEX, PUB2_HEX] {
+            for kid in ["k1", "prod"] {
+                let mut map = valid_map();
+                map.insert(ENV_TOKEN_KEYS, format!("[{}]", key_entry(kid, pub_hex)));
+                match parse(&map) {
+                    Err(err) if err == ConfigError::InvalidTokenConfig => {
+                        if let Some(text) = echo_of_denied_key(&err, pub_hex) {
+                            accepted.push(format!("erro ecoou a chave {pub_hex}: {text}"));
+                        }
+                    }
+                    other => accepted.push(format!("{pub_hex} kid={kid}: {other:?}")),
+                }
+            }
+            for (first, second) in [(TEST_PUB_HEX, pub_hex), (pub_hex, TEST_PUB_HEX)] {
+                let mut map = valid_map();
+                map.insert(
+                    ENV_TOKEN_KEYS,
+                    format!("[{},{}]", key_entry("k1", first), key_entry("k2", second)),
+                );
+                match parse(&map) {
+                    Err(err) if err == ConfigError::InvalidTokenConfig => {
+                        if let Some(text) = echo_of_denied_key(&err, pub_hex) {
+                            accepted.push(format!("erro ecoou a chave {pub_hex}: {text}"));
+                        }
+                    }
+                    other => accepted.push(format!("{first} + {second}: {other:?}")),
+                }
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "aceitou ou ecoou chave pública de teste: {accepted:#?}"
+        );
+    }
+
+    #[test]
+    fn config_accepts_keys_that_only_resemble_the_published_test_keys() {
+        // A config só decodifica a chave; não valida que os 32 bytes são um ponto Ed25519 (os
+        // bytes mutados podem não ser, e isso não muda o que este teste prova). Cada posição é
+        // trocada para provar que a comparação é dos 32 bytes inteiros, não de um prefixo.
+        let mut refused = Vec::new();
+        for (name, published) in [("PUB1", PUB1_HEX), ("PUB2", PUB2_HEX)] {
+            for position in 0..32 {
+                let mut bytes = unhex(published);
+                bytes[position] ^= 0x01;
+                let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                let mut map = valid_map();
+                map.insert(ENV_TOKEN_KEYS, format!("[{}]", key_entry("k1", &hex)));
+                if let Err(err) = parse(&map) {
+                    refused.push(format!("{name} byte {position}: {err:?}"));
+                }
+            }
+        }
+        assert!(
+            refused.is_empty(),
+            "recusou chave parecida com a pública: {refused:#?}"
+        );
     }
 }
