@@ -279,6 +279,35 @@ pub enum BodyError {
     Unavailable,
 }
 
+/// Lê e joga fora o que resta de um corpo de `length` bytes já recusado. Fechar o socket com
+/// dados por ler gera `RST`, e quem ainda envia perde a resposta (RFC 9112 §9.6). Para no tamanho
+/// declarado, no fim do fluxo, num erro, ou no mesmo prazo de um envio aceito (`io_idle` mais o
+/// tempo que `min_rate` permite para o que já chegou). A memória não cresce com `length`.
+pub async fn discard_body<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    head: &RequestHead,
+    length: u64,
+    io_idle: Duration,
+    min_rate: u64,
+) {
+    let arrived = head.raw.get(head.body_start..).unwrap_or(&[]).len() as u64;
+    let mut seen = arrived.min(length);
+    let started = std::time::Instant::now();
+    let rate = min_rate.max(1);
+    let mut piece = vec![0u8; CHUNK];
+    while seen < length {
+        let allowed = io_idle + Duration::from_secs_f64(seen as f64 / rate as f64);
+        let Some(left) = allowed.checked_sub(started.elapsed()) else {
+            return;
+        };
+        let want = usize::try_from(length - seen).map_or(piece.len(), |rest| rest.min(piece.len()));
+        match tokio::time::timeout(left, stream.read(&mut piece[..want])).await {
+            Ok(Ok(n)) if n > 0 => seen += n as u64,
+            _ => return,
+        }
+    }
+}
+
 /// Lê exatamente `length` bytes do corpo, aproveitando o que já veio junto do cabeçalho. O
 /// prazo de cada pedaço é `io_idle` mais o tempo que `min_rate` permite para o que já chegou;
 /// abaixo disso (ou truncado) devolve erro.

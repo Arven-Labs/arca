@@ -268,6 +268,8 @@ struct Served {
     answer: Answer,
     #[allow(dead_code)]
     _permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+    /// Tamanho do corpo recusado a descartar depois de responder; 0: fecha sem drenar.
+    discard: u64,
 }
 
 impl Served {
@@ -275,6 +277,7 @@ impl Served {
         Served {
             answer,
             _permits: None,
+            discard: 0,
         }
     }
 
@@ -442,13 +445,23 @@ impl<F: StoreFactory> Gateway<F> {
         };
         let head_only = head.method == "HEAD";
         let served = self.process(&mut stream, &head, peer).await;
-        let _ = http::write_response(
+        let written = http::write_response(
             &mut stream,
             head_only,
             &served.answer,
             self.limits.io_idle_timeout,
         )
         .await;
+        if written.is_ok() && served.discard > 0 {
+            http::discard_body(
+                &mut stream,
+                &head,
+                served.discard,
+                self.limits.io_idle_timeout,
+                self.limits.min_upload_rate,
+            )
+            .await;
+        }
         drop(served);
     }
 
@@ -485,10 +498,16 @@ impl<F: StoreFactory> Gateway<F> {
                     // não consome tentativa do IP (que atrás do proxy é o proxy inteiro).
                     ticket.release();
                 }
-                return Served::new(
+                let mut served = Served::new(
                     Answer::text(429, "this account is sending requests too fast")
                         .with_retry_after(http::retry_after_seconds(wait)),
                 );
+                if let Ok(entitlement) = &verdict {
+                    if entitlement.scope.can_write() && entitlement.exp > (self.clock)() {
+                        self.discard_refused_upload(&mut served, &label, head);
+                    }
+                }
+                return served;
             }
         }
         let entitlement = match verdict {
@@ -656,6 +675,37 @@ impl<F: StoreFactory> Gateway<F> {
             Ok(result) => result,
             Err(_) => Err(StoreError::Unavailable(io::ErrorKind::Other)),
         }
+    }
+
+    /// Envio recusado pelo limite de pedidos da própria conta: marca o corpo para descarte, senão
+    /// o cliente que ainda envia não lê o `429` (P-35). Ocupa as mesmas vagas de um envio aceito;
+    /// sem vaga, com tamanho ilegível ou acima do teto do objeto, fecha sem drenar, como antes.
+    fn discard_refused_upload(
+        &self,
+        served: &mut Served,
+        label: &AccountLabel,
+        head: &RequestHead,
+    ) {
+        let limit = server::body_limit(&head.method, &head.target);
+        if head.headers_named("transfer-encoding").next().is_some()
+            || head.headers_named("content-length").count() > 1
+        {
+            return;
+        }
+        let Ok(length) = declared_length(head) else {
+            return;
+        };
+        if length > limit {
+            return;
+        }
+        let Ok(global_permit) = self.global.clone().try_acquire_owned() else {
+            return;
+        };
+        let Ok(account_permit) = self.account_semaphore(label).try_acquire_owned() else {
+            return;
+        };
+        served._permits = Some((global_permit, account_permit));
+        served.discard = length;
     }
 
     fn account_semaphore(&self, label: &AccountLabel) -> Arc<Semaphore> {
@@ -2198,6 +2248,90 @@ mod tests {
         assert_eq!(store.put(&second, &second_bytes).await, Ok(()));
         assert_account_is_limited(addr).await;
         assert_eq!(store.put(&large, &large_bytes).await, Ok(()));
+    }
+
+    /// Gateway que recusa todo pedido autenticado pelo limite da conta, para olhar as vagas.
+    async fn always_limited(setup: &Setup) -> (Arc<Gateway<TestFactory>>, SocketAddr) {
+        let limits = Limits {
+            account_requests: AccountRule {
+                max_requests: 0,
+                window: Duration::from_secs(60),
+            },
+            io_idle_timeout: Duration::from_secs(5),
+            ..test_limits()
+        };
+        let gateway = setup.gateway(limits, vec![]);
+        let addr = serve(gateway.clone()).await;
+        (gateway, addr)
+    }
+
+    /// Manda só o cabeçalho (sem meio fechamento) e lê a resposta até o gateway fechar a escrita.
+    async fn refused_head(
+        addr: SocketAddr,
+        method: &str,
+        token: &str,
+        content_length: u64,
+    ) -> TcpStream {
+        let (id, _) = obj(ObjectKind::Blob, b"recusado");
+        let head = format!(
+            "{method} {} HTTP/1.1\r\nHost: gateway\r\nAuthorization: Bearer {token}\r\n\
+             Content-Length: {content_length}\r\n\r\n",
+            url(&id)
+        );
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let response = read_response(&mut stream).await.unwrap();
+        assert_eq!(response.status, 429);
+        stream
+    }
+
+    /// Espera as 16 vagas globais voltarem; `false` se passar de `limit`.
+    async fn permits_return_within(gateway: &Gateway<TestFactory>, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        while gateway.global.available_permits() < 16 {
+            if tokio::time::Instant::now() > deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
+    }
+
+    #[tokio::test]
+    async fn a_refused_upload_is_discarded_up_to_its_length_and_releases_the_permits() {
+        let setup = Setup::new();
+        let (gateway, addr) = always_limited(&setup).await;
+        let mut stream = refused_head(addr, "PUT", &rw_token(SUB_A, 1_000_000), 100_000).await;
+        assert_eq!(gateway.global.available_permits(), 15, "drenando");
+        stream.write_all(&vec![0u8; 100_000]).await.unwrap();
+        // sem fechar o nosso lado: o descarte para no tamanho declarado, antes do prazo de 5 s
+        assert!(permits_return_within(&gateway, Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn a_refused_upload_that_never_arrives_is_abandoned_at_the_idle_deadline() {
+        let setup = Setup::new();
+        let (gateway, addr) = always_limited(&setup).await;
+        let _stream = refused_head(addr, "PUT", &rw_token(SUB_A, 1_000_000), 100_000).await;
+        assert_eq!(gateway.global.available_permits(), 15, "drenando");
+        assert!(permits_return_within(&gateway, Duration::from_secs(8)).await);
+    }
+
+    #[tokio::test]
+    async fn refused_calls_that_must_not_be_discarded_take_no_permit() {
+        let setup = Setup::new();
+        let (gateway, addr) = always_limited(&setup).await;
+        let rw = rw_token(SUB_A, 1_000_000);
+        let ro = ro_token(SUB_A, 1_000_000);
+        let too_large = arca_core::server::MAX_BLOB_OBJECT_BYTES + 1;
+        for (method, token, length) in [
+            ("PUT", &rw, too_large),
+            ("PUT", &ro, 100_000),
+            ("GET", &rw, 100_000),
+        ] {
+            let _stream = refused_head(addr, method, token, length).await;
+            assert_eq!(gateway.global.available_permits(), 16, "{method} {length}");
+        }
     }
 
     #[tokio::test]
