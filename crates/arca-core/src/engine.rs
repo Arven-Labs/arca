@@ -904,7 +904,7 @@ impl<S: BlobStore> Engine<S> {
         let policy = SourcePolicy {
             known: &known,
             classify: &classify,
-            origin: Origin::Remote,
+            origin: Origin::Local,
         };
         let report = replicate_budgeted(
             remote,
