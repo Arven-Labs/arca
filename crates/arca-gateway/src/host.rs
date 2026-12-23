@@ -2295,6 +2295,24 @@ mod tests {
         stream
     }
 
+    /// Manda só o cabeçalho de um `PUT` com `Content-Length` e lê a resposta, sem enviar o corpo.
+    async fn put_head(
+        addr: SocketAddr,
+        token: &str,
+        id: &ObjectId,
+        content_length: u64,
+    ) -> (TcpStream, Response) {
+        let head = format!(
+            "PUT {} HTTP/1.1\r\nHost: gateway\r\nAuthorization: Bearer {token}\r\n\
+             Content-Length: {content_length}\r\n\r\n",
+            url(id)
+        );
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let response = read_response(&mut stream).await.unwrap();
+        (stream, response)
+    }
+
     /// Espera todas as vagas globais voltarem; `false` se passar de `limit`.
     async fn permits_return_within(gateway: &Gateway<TestFactory>, limit: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + limit;
@@ -2333,7 +2351,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_discard_is_only_marked_for_a_plausible_body_with_free_permits() {
+    async fn the_discard_is_marked_for_a_plausible_body_with_or_without_free_permits() {
         let setup = Setup::new();
         let limits = Limits {
             max_concurrent_requests: 1,
@@ -2393,17 +2411,177 @@ mod tests {
             .account_semaphore(&label_a())
             .try_acquire_owned()
             .unwrap();
-        assert_eq!(marked(&length(100), &label_a()).discard, 0);
-        assert_eq!(gateway.global.available_permits(), 1, "vaga global solta");
+        assert_eq!(marked(&length(100), &label_a()).discard, 100);
+        assert_eq!(
+            gateway.global.available_permits(),
+            1,
+            "sem a vaga da conta, nem a global fica"
+        );
+        assert_eq!(gateway.account_semaphore(&label_a()).available_permits(), 0);
         drop(account_busy);
 
         let held = marked(&length(100), &label_a());
         assert_eq!(held.discard, 100);
+        assert_eq!(gateway.global.available_permits(), 0);
         assert_eq!(
             marked(&length(100), &label_b()).discard,
-            0,
-            "sem vaga global"
+            100,
+            "marca mesmo sem vaga global"
         );
+    }
+
+    #[tokio::test]
+    async fn quota_refusal_drains_the_declared_upload_and_holds_the_permits() {
+        let setup = Setup::new();
+        let gateway = setup.gateway(test_limits(), vec![]);
+        let addr = serve(gateway.clone()).await;
+        let (id, _) = obj(ObjectKind::Blob, b"recusado");
+        let rw_zero = rw_token(SUB_A, 0);
+        let (mut stream, response) = put_head(addr, &rw_zero, &id, 100_000).await;
+        assert_eq!(response.status, 507);
+        assert_eq!(
+            response.headers.get("retry-after").map(String::as_str),
+            Some("1")
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(gateway.global.available_permits(), 15, "drenando");
+        stream.write_all(&vec![0u8; 100_000]).await.unwrap();
+        assert!(permits_return_within(&gateway, Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn tombstoned_account_refusal_drains_the_declared_upload() {
+        let setup = Setup::new();
+        setup.ledger.mark_purging(&label_a()).unwrap();
+        let gateway = setup.gateway(test_limits(), vec![]);
+        let addr = serve(gateway.clone()).await;
+        let (id, _) = obj(ObjectKind::Blob, b"recusado");
+        let rw = rw_token(SUB_A, 1_000_000);
+        let (mut stream, response) = put_head(addr, &rw, &id, 100_000).await;
+        assert_eq!(response.status, 410);
+        assert_eq!(response.body.as_slice(), b"account gone");
+        assert!(!response.headers.contains_key("retry-after"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(gateway.global.available_permits(), 15, "drenando");
+        stream.write_all(&vec![0u8; 100_000]).await.unwrap();
+        assert!(permits_return_within(&gateway, Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn pending_object_503_drains_the_declared_upload() {
+        let setup = Setup::new();
+        let (id, _) = obj(ObjectKind::Blob, b"pendente");
+        assert!(matches!(
+            setup
+                .ledger
+                .reserve(&label_a(), &id, 4096, 1_000_000)
+                .unwrap(),
+            Reserve::Reserved(_)
+        ));
+        let gateway = setup.gateway(test_limits(), vec![]);
+        let addr = serve(gateway.clone()).await;
+        let rw = rw_token(SUB_A, 1_000_000);
+        let (mut stream, response) = put_head(addr, &rw, &id, 100_000).await;
+        assert_eq!(response.status, 503);
+        assert_eq!(
+            response.headers.get("retry-after").map(String::as_str),
+            Some("1")
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(gateway.global.available_permits(), 15, "drenando");
+        stream.write_all(&vec![0u8; 100_000]).await.unwrap();
+        assert!(permits_return_within(&gateway, Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn global_slot_503_drains_the_upload_without_holding_a_permit() {
+        let setup = Setup::new();
+        let limits = Limits {
+            max_concurrent_requests: 1,
+            max_per_account: 1,
+            ..test_limits()
+        };
+        let gateway = setup.gateway(limits, vec![]);
+        let addr = serve(gateway.clone()).await;
+        let busy = gateway.global.clone().try_acquire_owned().unwrap();
+        let (id, _) = obj(ObjectKind::Blob, b"grande");
+        let rw = rw_token(SUB_A, 1_000_000);
+        let declared = 8 * 1024 * 1024;
+        let (mut stream, response) = put_head(addr, &rw, &id, declared).await;
+        assert_eq!(response.status, 503);
+        assert_eq!(
+            response.headers.get("retry-after").map(String::as_str),
+            Some("1")
+        );
+        stream
+            .write_all(&vec![0u8; declared as usize])
+            .await
+            .expect("o gateway drena o corpo recusado");
+        assert_eq!(gateway.global.available_permits(), 0);
+        drop(busy);
+    }
+
+    #[tokio::test]
+    async fn account_slot_503_drains_the_upload_without_holding_a_permit() {
+        let setup = Setup::new();
+        let limits = Limits {
+            max_concurrent_requests: 2,
+            max_per_account: 1,
+            ..test_limits()
+        };
+        let gateway = setup.gateway(limits, vec![]);
+        let addr = serve(gateway.clone()).await;
+        let busy = gateway
+            .account_semaphore(&label_a())
+            .try_acquire_owned()
+            .unwrap();
+        let (id, _) = obj(ObjectKind::Blob, b"grande");
+        let rw = rw_token(SUB_A, 1_000_000);
+        let declared = 8 * 1024 * 1024;
+        let (mut stream, response) = put_head(addr, &rw, &id, declared).await;
+        assert_eq!(response.status, 503);
+        assert_eq!(
+            response.headers.get("retry-after").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            gateway.global.available_permits(),
+            2,
+            "a vaga global não fica presa"
+        );
+        stream
+            .write_all(&vec![0u8; declared as usize])
+            .await
+            .expect("o gateway drena o corpo recusado");
+        drop(busy);
+    }
+
+    #[tokio::test]
+    async fn account_429_without_a_free_slot_drains_the_upload() {
+        let setup = Setup::new();
+        let limits = Limits {
+            account_requests: AccountRule {
+                max_requests: 0,
+                window: Duration::from_secs(60),
+            },
+            max_concurrent_requests: 1,
+            max_per_account: 1,
+            ..test_limits()
+        };
+        let gateway = setup.gateway(limits, vec![]);
+        let addr = serve(gateway.clone()).await;
+        let busy = gateway.global.clone().try_acquire_owned().unwrap();
+        let (id, _) = obj(ObjectKind::Blob, b"grande");
+        let rw = rw_token(SUB_A, 1_000_000);
+        let declared = 8 * 1024 * 1024;
+        let (mut stream, response) = put_head(addr, &rw, &id, declared).await;
+        assert_eq!(response.status, 429);
+        assert!(response.headers.contains_key("retry-after"));
+        stream
+            .write_all(&vec![0u8; declared as usize])
+            .await
+            .expect("o gateway drena o corpo recusado");
+        drop(busy);
     }
 
     #[tokio::test]
