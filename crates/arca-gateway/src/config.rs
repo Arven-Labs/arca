@@ -184,7 +184,7 @@ fn parse_token_keys<F: Fn(&str) -> Option<String>>(
             .try_into()
             .map_err(|_| ConfigError::InvalidTokenConfig)?;
         if PUBLISHED_TEST_PUBLIC_KEYS.contains(&key) {
-            return Err(ConfigError::InvalidTokenConfig);
+            return Err(ConfigError::InvalidSetting);
         }
         keys.push((entry.kid, key));
     }
