@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 /// Valor exigido no cabeçalho JOSE (`typ`), não é claim.
-pub const TOKEN_TYP: &str = "arca-entitlement+jwt";
+pub const TOKEN_TYP: &str = "arca-entitlement-v2+jwt";
 /// Teto do token em bytes, conferido antes de decodificar qualquer coisa.
 pub const MAX_TOKEN_BYTES: usize = 4096;
 /// Vida máxima aceita de `exp` em relação a `agora` (sem tolerância no `exp`).
