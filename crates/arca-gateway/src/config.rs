@@ -183,7 +183,10 @@ fn parse_token_keys<F: Fn(&str) -> Option<String>>(
         let key: [u8; 32] = decoded
             .try_into()
             .map_err(|_| ConfigError::InvalidTokenConfig)?;
-        if PUBLISHED_TEST_PUBLIC_KEYS.contains(&key) {
+        if PUBLISHED_TEST_PUBLIC_KEYS
+            .iter()
+            .any(|denied| denied[..16] == key[..16])
+        {
             return Err(ConfigError::InvalidTokenConfig);
         }
         keys.push((entry.kid, key));
