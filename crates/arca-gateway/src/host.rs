@@ -504,7 +504,7 @@ impl<F: StoreFactory> Gateway<F> {
                         .with_retry_after(http::retry_after_seconds(wait)),
                 );
                 if let Ok(entitlement) = &verdict {
-                    if entitlement.scope.can_write() && entitlement.exp > (self.clock)() {
+                    if entitlement.exp > (self.clock)() {
                         self.discard_refused_upload(&mut served, &label, head);
                     }
                 }
