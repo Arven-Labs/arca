@@ -435,7 +435,7 @@ fn check_status(status: reqwest::StatusCode) -> Result<bool, StoreError> {
         // limite de taxa do gateway/hub: `429` (com `Retry-After` <= 60 s houve a repetição única
         // de `send_authed`; sem ele, não) vira `WouldBlock`, que o `replicate`/`pull` trata como
         // recusa da rodada e não de um objeto (P-53 (d))
-        StatusCode::TOO_MANY_REQUESTS => Err(unavailable(io::ErrorKind::WouldBlock)),
+        StatusCode::TOO_MANY_REQUESTS => Err(unavailable(io::ErrorKind::Other)),
         // 3xx (nunca seguido), 5xx e o resto
         _ => Err(unavailable(io::ErrorKind::Other)),
     }
