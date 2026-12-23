@@ -150,7 +150,9 @@ struct KeyEntry {
 }
 
 /// Chaves públicas de teste que já ficaram públicas (P-54; P-11 do arven): um gateway real
-/// configurado com qualquer uma delas aceitaria token forjado por quem conheça a chave.
+/// configurado com qualquer uma delas aceitaria token forjado por quem conheça a chave privada
+/// de teste correspondente (publicada no repo). A recusa mora só na configuração
+/// (`parse_token_keys`); `Verifier::new` chamado direto continua aceitando estas chaves.
 const PUBLISHED_TEST_PUBLIC_KEYS: [[u8; 32]; 2] = [
     [
         0xa1, 0x03, 0x7d, 0xc9, 0x4f, 0xb5, 0x51, 0xc6, 0x0f, 0xe4, 0x0f, 0xb7, 0x7c, 0x4b, 0x8f,
@@ -267,7 +269,8 @@ mod tests {
     const PUB1_HEX: &str = "a1037dc94fb551c60fe40fb77c4b8f92c554f952026e9339094c5819024c3192";
     const PUB2_HEX: &str = "e2c75b9e22b7fee576b30b93572deb302e1a10573aaf5b72e5baa83f045697d1";
     /// Par Ed25519 próprio destes testes (gerado com `openssl`), fora das duas chaves
-    /// públicas de teste que a configuração recusa (P-54).
+    /// públicas de teste que a configuração recusa (P-54). Também é público: o limite está no
+    /// P-54 (não usar em configuração real).
     const TEST_PUB_HEX: &str = "3f8664789b21e5d54cab1433dbaa008fa6e92489023ae27db3b3b878a124c239";
     const TEST_PRIV: &str = "302e020100300506032b657004220420652057941e4f447cfcb93e5c5345ca539f4663bd02b8ace69366b6f57a26aad9";
     const SUB: &str = "0190f3a2-7c1b-7d2e-8a3f-4b5c6d7e8f90";
@@ -287,6 +290,19 @@ mod tests {
     fn key_entry(kid: &str, pub_hex: &str) -> String {
         let encoded = URL_SAFE_NO_PAD.encode(unhex(pub_hex));
         format!("{{\"kid\":\"{kid}\",\"key\":\"{encoded}\"}}")
+    }
+
+    /// Formas (hex e base64url) em que o erro não pode ecoar a chave recusada.
+    fn echo_of_denied_key(err: &ConfigError, pub_hex: &str) -> Option<String> {
+        let encoded = URL_SAFE_NO_PAD.encode(unhex(pub_hex));
+        for text in [format!("{err:?}"), err.to_string()] {
+            for form in [pub_hex, encoded.as_str()] {
+                if text.contains(form) {
+                    return Some(text);
+                }
+            }
+        }
+        None
     }
 
     fn valid_map() -> HashMap<&'static str, String> {
@@ -473,10 +489,8 @@ mod tests {
                 map.insert(ENV_TOKEN_KEYS, format!("[{}]", key_entry(kid, pub_hex)));
                 match parse(&map) {
                     Err(err) if err == ConfigError::InvalidTokenConfig => {
-                        for text in [format!("{err:?}"), err.to_string()] {
-                            if text.contains(pub_hex) {
-                                accepted.push(format!("erro ecoou a chave {pub_hex}: {text}"));
-                            }
+                        if let Some(text) = echo_of_denied_key(&err, pub_hex) {
+                            accepted.push(format!("erro ecoou a chave {pub_hex}: {text}"));
                         }
                     }
                     other => accepted.push(format!("{pub_hex} kid={kid}: {other:?}")),
@@ -490,10 +504,8 @@ mod tests {
                 );
                 match parse(&map) {
                     Err(err) if err == ConfigError::InvalidTokenConfig => {
-                        for text in [format!("{err:?}"), err.to_string()] {
-                            if text.contains(pub_hex) {
-                                accepted.push(format!("erro ecoou a chave {pub_hex}: {text}"));
-                            }
+                        if let Some(text) = echo_of_denied_key(&err, pub_hex) {
+                            accepted.push(format!("erro ecoou a chave {pub_hex}: {text}"));
                         }
                     }
                     other => accepted.push(format!("{first} + {second}: {other:?}")),
@@ -508,20 +520,20 @@ mod tests {
 
     #[test]
     fn config_accepts_keys_that_only_resemble_the_published_test_keys() {
+        // A config só decodifica a chave; não valida que os 32 bytes são um ponto Ed25519 (os
+        // bytes mutados podem não ser, e isso não muda o que este teste prova). Cada posição é
+        // trocada para provar que a comparação é dos 32 bytes inteiros, não de um prefixo.
         let mut refused = Vec::new();
-        for (name, position, published) in [
-            ("PUB1", 0usize, PUB1_HEX),
-            ("PUB1", 31, PUB1_HEX),
-            ("PUB2", 0, PUB2_HEX),
-            ("PUB2", 31, PUB2_HEX),
-        ] {
-            let mut bytes = unhex(published);
-            bytes[position] ^= 0x01;
-            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-            let mut map = valid_map();
-            map.insert(ENV_TOKEN_KEYS, format!("[{}]", key_entry("k1", &hex)));
-            if let Err(err) = parse(&map) {
-                refused.push(format!("{name} byte {position}: {err:?}"));
+        for (name, published) in [("PUB1", PUB1_HEX), ("PUB2", PUB2_HEX)] {
+            for position in 0..32 {
+                let mut bytes = unhex(published);
+                bytes[position] ^= 0x01;
+                let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                let mut map = valid_map();
+                map.insert(ENV_TOKEN_KEYS, format!("[{}]", key_entry("k1", &hex)));
+                if let Err(err) = parse(&map) {
+                    refused.push(format!("{name} byte {position}: {err:?}"));
+                }
             }
         }
         assert!(
