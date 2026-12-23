@@ -294,7 +294,7 @@ pub async fn discard_body<S: AsyncRead + Unpin>(
 ) {
     let arrived = head.raw.get(head.body_start..).unwrap_or(&[]).len() as u64;
     let mut seen = arrived.min(length);
-    let started = std::time::Instant::now();
+    let mut started = std::time::Instant::now();
     let rate = min_rate.max(1);
     let mut piece = vec![0u8; CHUNK];
     while seen < length {
@@ -304,7 +304,10 @@ pub async fn discard_body<S: AsyncRead + Unpin>(
         };
         let want = usize::try_from(length - seen).map_or(piece.len(), |rest| rest.min(piece.len()));
         match tokio::time::timeout(left, stream.read(&mut piece[..want])).await {
-            Ok(Ok(n)) if n > 0 => seen += n as u64,
+            Ok(Ok(n)) if n > 0 => {
+                seen += n as u64;
+                started = std::time::Instant::now();
+            }
             _ => return,
         }
     }
