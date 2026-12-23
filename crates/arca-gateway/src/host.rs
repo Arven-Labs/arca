@@ -2254,7 +2254,10 @@ mod tests {
         assert_eq!(store.put(&first, &first_bytes).await, Ok(()));
         assert_eq!(store.put(&second, &second_bytes).await, Ok(()));
         assert_account_is_limited(addr).await;
+        let started = std::time::Instant::now();
         assert_eq!(store.put(&large, &large_bytes).await, Ok(()));
+        // o `Retry-After` nunca é menor que 1 s: quem viu o `429` esperou
+        assert!(started.elapsed() >= Duration::from_secs(1));
     }
 
     /// Gateway que recusa todo pedido autenticado pelo limite da conta, para olhar as vagas.

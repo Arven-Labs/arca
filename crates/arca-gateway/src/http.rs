@@ -712,6 +712,7 @@ mod tests {
         assert_eq!(retry_after_seconds(Duration::from_millis(1500)), 2);
         assert_eq!(retry_after_seconds(Duration::from_secs(3600)), 60);
         assert_eq!(MIN_RESPONSE_RATE, 64 * 1024);
+        assert_eq!(DISCARD_MAX_TOTAL, Duration::from_secs(30));
         assert_eq!(
             response_budget(0, Duration::from_secs(10), MIN_RESPONSE_RATE),
             Duration::from_secs(10)
