@@ -1120,7 +1120,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_429_with_retry_after_zero_repeats_once_as_unavailable() {
+    async fn a_429_with_retry_after_zero_repeats_once_as_would_block() {
         let (hub, store) = setup().await;
         {
             let mut state = hub.state.lock().unwrap();
@@ -1130,9 +1130,23 @@ mod tests {
         let id = obj(ObjectKind::Blob, b"x").0;
         assert_eq!(
             store.get(&id).await,
-            Err(StoreError::Unavailable(io::ErrorKind::Other))
+            Err(StoreError::Unavailable(io::ErrorKind::WouldBlock))
         );
         assert_eq!(hub.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_429_then_ok_succeeds_after_the_single_retry() {
+        let (hub, store) = setup().await;
+        let blob = obj(ObjectKind::Blob, b"conteudo");
+        store.put(&blob.0, &blob.1).await.unwrap();
+        hub.state
+            .lock()
+            .unwrap()
+            .force_sequence
+            .push_back((429, Some("0".to_string())));
+        assert_eq!(store.get(&blob.0).await, Ok(Some(blob.1)));
+        assert_eq!(hub.seen().len(), 3); // o `put` e as 2 tentativas do `get`
     }
 
     #[tokio::test]
@@ -1147,7 +1161,7 @@ mod tests {
             let id = obj(ObjectKind::Blob, b"x").0;
             assert_eq!(
                 store.get(&id).await,
-                Err(StoreError::Unavailable(io::ErrorKind::Other)),
+                Err(StoreError::Unavailable(io::ErrorKind::WouldBlock)),
                 "{value:?}"
             );
             assert_eq!(hub.seen().len(), 1, "{value:?}");

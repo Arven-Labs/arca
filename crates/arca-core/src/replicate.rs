@@ -568,6 +568,66 @@ mod tests {
         }
     }
 
+    /// Origem de leitura falsa, em ordem fixa, que falha o `get` de um id com o erro dado e
+    /// registra cada id pedido (na ordem).
+    struct Refuser {
+        inner: Backend,
+        order: Vec<ObjectId>,
+        fail: Option<(ObjectId, StoreError)>,
+        gets: Arc<Mutex<Vec<ObjectId>>>,
+    }
+
+    impl Refuser {
+        fn new(
+            inner: Backend,
+            order: Vec<ObjectId>,
+            fail: Option<(ObjectId, StoreError)>,
+        ) -> Refuser {
+            Refuser {
+                inner,
+                order,
+                fail,
+                gets: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn gets(&self) -> Vec<ObjectId> {
+            self.gets.lock().unwrap().clone()
+        }
+    }
+
+    impl BlobStore for Refuser {
+        async fn put(&self, id: &ObjectId, bytes: &[u8]) -> Result<(), StoreError> {
+            self.inner.put(id, bytes).await
+        }
+        async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
+            self.gets.lock().unwrap().push(*id);
+            if let Some((failed, error)) = &self.fail {
+                if failed == id {
+                    return Err(error.clone());
+                }
+            }
+            self.inner.get(id).await
+        }
+        async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
+            self.inner.has(id).await
+        }
+        async fn list(&self, kind: ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
+            Ok(self
+                .order
+                .iter()
+                .copied()
+                .filter(|id| id.kind == kind)
+                .collect())
+        }
+        async fn delete(&self, id: &ObjectId) -> Result<(), StoreError> {
+            self.inner.delete(id).await
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
     // ---------- replicate ----------
 
     #[tokio::test]
@@ -716,6 +776,42 @@ mod tests {
         assert_eq!(report.unreadable, vec![m1.0]);
         assert!(!report.manifests_withheld);
         assert_eq!(to.has(&m2.0).await, Ok(true));
+    }
+
+    /// `WouldBlock` é a recusa sistêmica de taxa (429 depois da repetição de `send_authed`,
+    /// P-53 (d)): encerra a rodada em vez de virar `unreadable` e ler o resto.
+    #[tokio::test]
+    async fn would_block_reading_the_source_aborts_the_round_and_does_not_read_the_rest() {
+        let tmp = TempDir::new();
+        let inner = disk(&tmp, "origem");
+        let (b1, b2, b3) = (
+            object(ObjectKind::Blob, b"1"),
+            object(ObjectKind::Blob, b"2"),
+            object(ObjectKind::Blob, b"3"),
+        );
+        let manifest = object(ObjectKind::Manifest, b"m");
+        put_all(
+            &inner,
+            &[b1.clone(), b2.clone(), b3.clone(), manifest.clone()],
+        )
+        .await;
+        let from = Refuser::new(
+            inner,
+            vec![b1.0, b2.0, b3.0, manifest.0],
+            Some((b2.0, StoreError::Unavailable(io::ErrorKind::WouldBlock))),
+        );
+        let to = disk(&tmp, "destino");
+
+        assert_eq!(
+            replicate(&from, &to).await,
+            Err(StoreError::Unavailable(io::ErrorKind::WouldBlock))
+        );
+        // premissa: b1 já foi escrito; b3 e o manifest nunca foram pedidos
+        assert_eq!(from.gets(), vec![b1.0, b2.0]);
+        assert_eq!(to.has(&b1.0).await, Ok(true));
+        assert_eq!(to.has(&b2.0).await, Ok(false));
+        assert_eq!(to.has(&b3.0).await, Ok(false));
+        assert_eq!(to.has(&manifest.0).await, Ok(false));
     }
 
     #[tokio::test]
@@ -1685,6 +1781,156 @@ mod tests {
         assert_eq!(second.copied, 0);
         assert_eq!(second.already, first.copied);
         assert_eq!(second.forged, vec![forged.0]);
+    }
+
+    #[tokio::test]
+    async fn pull_aborts_on_would_block_at_a_manifest_and_does_not_read_the_rest() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let b1 = object(ObjectKind::Blob, b"1");
+        let b2 = object(ObjectKind::Blob, b"2");
+        let m1 = object(ObjectKind::Manifest, b"m1");
+        let m2 = object(ObjectKind::Manifest, b"m2");
+        put_all(&remote, &[b1.clone(), b2.clone(), m1.clone(), m2.clone()]).await;
+        let source = Refuser::new(
+            remote,
+            vec![b1.0, b2.0, m1.0, m2.0],
+            Some((m1.0, StoreError::Unavailable(io::ErrorKind::WouldBlock))),
+        );
+        let b = Device::new(&tmp, "b", false);
+
+        assert_eq!(
+            b.engine.pull(&source).await.map(|_| ()),
+            Err(EngineError::Store(StoreError::Unavailable(
+                io::ErrorKind::WouldBlock
+            )))
+        );
+        // os blobs foram gravados; m1 falhou e m2 não foi pedido
+        assert_eq!(source.gets(), vec![b1.0, b2.0, m1.0]);
+        assert_eq!(b.local.has(&b1.0).await, Ok(true));
+        assert_eq!(b.local.has(&b2.0).await, Ok(true));
+        assert_eq!(b.local.has(&m1.0).await, Ok(false));
+        assert_eq!(b.local.has(&m2.0).await, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn pull_aborts_on_permission_denied_and_does_not_read_the_rest() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let b1 = object(ObjectKind::Blob, b"1");
+        let b2 = object(ObjectKind::Blob, b"2");
+        let manifest = object(ObjectKind::Manifest, b"m");
+        put_all(&remote, &[b1.clone(), b2.clone(), manifest.clone()]).await;
+        let source = Refuser::new(
+            remote,
+            vec![b1.0, b2.0, manifest.0],
+            Some((
+                b2.0,
+                StoreError::Unavailable(io::ErrorKind::PermissionDenied),
+            )),
+        );
+        let b = Device::new(&tmp, "b", false);
+
+        assert_eq!(
+            b.engine.pull(&source).await.map(|_| ()),
+            Err(EngineError::Store(StoreError::Unavailable(
+                io::ErrorKind::PermissionDenied
+            )))
+        );
+        // b1 foi gravado; b2 falhou e o manifest nunca foi pedido
+        assert_eq!(source.gets(), vec![b1.0, b2.0]);
+        assert_eq!(b.local.has(&b1.0).await, Ok(true));
+        assert_eq!(b.local.has(&b2.0).await, Ok(false));
+        assert_eq!(b.local.has(&manifest.0).await, Ok(false));
+    }
+
+    /// Os demais `Unavailable` são falha de UM objeto: a rodada segue e os bons são copiados.
+    #[tokio::test]
+    async fn pull_keeps_other_unavailable_kinds_as_per_object_unreadable() {
+        let kinds = [
+            io::ErrorKind::Other,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::ConnectionRefused,
+        ];
+        let mut wrong = Vec::new();
+        for kind in kinds {
+            let tmp = TempDir::new();
+            let remote = disk(&tmp, "remoto");
+            let (b1, b2, b3) = (
+                object(ObjectKind::Blob, b"1"),
+                object(ObjectKind::Blob, b"2"),
+                object(ObjectKind::Blob, b"3"),
+            );
+            let manifest = object(ObjectKind::Manifest, b"m");
+            put_all(
+                &remote,
+                &[b1.clone(), b2.clone(), b3.clone(), manifest.clone()],
+            )
+            .await;
+            let source = Refuser::new(
+                remote,
+                vec![b1.0, b2.0, b3.0, manifest.0],
+                Some((b2.0, StoreError::Unavailable(kind))),
+            );
+            let b = Device::new(&tmp, "b", false);
+            let got = match b.engine.pull(&source).await {
+                Ok(report) => (
+                    report.unreadable.clone(),
+                    report.copied,
+                    report.manifests_withheld,
+                    b.local.has(&manifest.0).await,
+                    source.gets(),
+                ),
+                Err(e) => {
+                    wrong.push(format!("{kind:?}: Err {e:?}"));
+                    continue;
+                }
+            };
+            let expected = (
+                vec![b2.0],
+                2usize,
+                true,
+                Ok(false),
+                vec![b1.0, b2.0, b3.0, manifest.0],
+            );
+            if got != expected {
+                wrong.push(format!("{kind:?}: veio {got:?}, esperado {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Com `blob_gap` a rodada chama `classify_foreign`, que também para na recusa sistêmica em
+    /// vez de pular o manifest e pedir os seguintes.
+    #[tokio::test]
+    async fn pull_aborts_in_classify_foreign_on_a_systemic_refusal() {
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::PermissionDenied] {
+            let tmp = TempDir::new();
+            let remote = disk(&tmp, "remoto");
+            let good_blob = object(ObjectKind::Blob, b"bom");
+            let bad_blob = ObjectId::of(ObjectKind::Blob, b"corrompido");
+            let m1 = object(ObjectKind::Manifest, b"m1");
+            let m2 = object(ObjectKind::Manifest, b"m2");
+            put_all(&remote, &[good_blob.clone(), m1.clone(), m2.clone()]).await;
+            // pré-condição: o blob corrompido liga `blob_gap` e chama `classify_foreign`
+            corrupt_on_disk(&tmp, "remoto", &bad_blob);
+            assert_eq!(remote.has(&bad_blob).await, Ok(true));
+            let source = Refuser::new(
+                remote,
+                vec![good_blob.0, bad_blob, m1.0, m2.0],
+                Some((m1.0, StoreError::Unavailable(kind))),
+            );
+            let b = Device::new(&tmp, "b", false);
+
+            assert_eq!(
+                b.engine.pull(&source).await.map(|_| ()),
+                Err(EngineError::Store(StoreError::Unavailable(kind))),
+                "{kind:?}"
+            );
+            assert_eq!(source.gets(), vec![good_blob.0, bad_blob, m1.0], "{kind:?}");
+        }
     }
 
     // ---------- época estrangeira no pull (ADR 0018, P-47b) ----------
