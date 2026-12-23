@@ -152,11 +152,11 @@ fn refusal_aborts(error: &StoreError, origin: Origin) -> bool {
 /// onde ela vem (`origin`). Genérica nas closures para preservar os auto-traits delas: o futuro de
 /// `Engine::pull`/`Engine::push` continua `Send` (um trait object `&dyn Fn` sem `+ Sync` o tornaria
 /// `!Send`). Existe também para não dar 8 argumentos a `classify_foreign`.
-pub(crate) struct SourcePolicy<'a, K, C> {
+pub(crate) struct SourcePolicy<'a> {
     /// Id já classificado como de outra época (cache negativo): nem é baixado de novo.
-    pub(crate) known: &'a K,
+    pub(crate) known: &'a dyn Fn(&ObjectId) -> bool,
     /// O que o chamador decide de um manifest da época (o `replicate` cru aceita tudo).
-    pub(crate) classify: &'a C,
+    pub(crate) classify: &'a dyn Fn(&[u8]) -> Verdict,
     /// Local no `push`, remota no `pull` (ver `refusal_aborts`).
     pub(crate) origin: Origin,
 }
@@ -267,16 +267,12 @@ pub(crate) enum Verdict {
 /// Recusa sistêmica da origem (`refusal_aborts`: `Unavailable(WouldBlock)` em qualquer origem e
 /// `Unavailable(PermissionDenied)` com `Origin::Remote`) aborta a rodada com `Err`, em vez de
 /// virar `unreadable` de UM objeto. `list` e o destino já abortavam por `?`.
-pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore, K, C>(
+pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
     from: &A,
     to: &B,
-    policy: &SourcePolicy<'_, K, C>,
+    policy: &SourcePolicy<'_>,
     budget: &Budget<'_>,
-) -> Result<ReplicateReport, StoreError>
-where
-    K: Fn(&ObjectId) -> bool,
-    C: Fn(&[u8]) -> Verdict,
-{
+) -> Result<ReplicateReport, StoreError> {
     let max_bytes = budget.max_bytes;
     let mut spent_bytes: u64 = 0;
     let mut report = ReplicateReport::default();
@@ -435,18 +431,14 @@ fn stop_at_byte_limit(report: &mut ReplicateReport, kind: ObjectKind) {
 /// falha na leitura ou no hash não entra em nenhum e não gasta orçamento. Recusa sistêmica da
 /// origem (`refusal_aborts`) devolve `Err` e encerra a rodada; os demais erros de leitura seguem
 /// pulando o manifest.
-async fn classify_foreign<A: BlobStore, K, C>(
+async fn classify_foreign<A: BlobStore>(
     from: &A,
     ids: Vec<ObjectId>,
     have: &HashSet<ObjectId>,
-    policy: &SourcePolicy<'_, K, C>,
+    policy: &SourcePolicy<'_>,
     budget: &Budget<'_>,
     report: &mut ReplicateReport,
-) -> Result<(), StoreError>
-where
-    K: Fn(&ObjectId) -> bool,
-    C: Fn(&[u8]) -> Verdict,
-{
+) -> Result<(), StoreError> {
     let mut seen = HashSet::new();
     let pending: Vec<ObjectId> = ids
         .into_iter()
