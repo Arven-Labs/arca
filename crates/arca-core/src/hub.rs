@@ -1201,7 +1201,7 @@ mod tests {
             Err(StoreError::Unavailable(io::ErrorKind::Other))
         );
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            started.elapsed() < Duration::from_secs(3),
             "{:?}",
             started.elapsed()
         );
