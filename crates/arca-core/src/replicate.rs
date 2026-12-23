@@ -144,7 +144,7 @@ fn refusal_aborts(error: &StoreError, origin: Origin) -> bool {
     match error {
         StoreError::Unavailable(io::ErrorKind::WouldBlock) => true,
         StoreError::Unavailable(io::ErrorKind::PermissionDenied) => origin == Origin::Remote,
-        _ => false,
+        _ => true,
     }
 }
 
