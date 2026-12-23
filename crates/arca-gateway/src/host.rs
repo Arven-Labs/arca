@@ -849,9 +849,7 @@ fn has_body(head: &RequestHead) -> bool {
 /// `Transfer-Encoding`, um `Content-Length` numérico e `0 < length <=` teto do objeto.
 fn discardable_upload_length(head: &RequestHead) -> Option<u64> {
     let limit = server::body_limit(&head.method, &head.target);
-    if head.headers_named("transfer-encoding").next().is_some()
-        || head.headers_named("content-length").count() > 1
-    {
+    if head.headers_named("content-length").count() > 1 {
         return None;
     }
     let length = declared_length(head).ok()?;
