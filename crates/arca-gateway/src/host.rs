@@ -17,7 +17,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2772,7 +2772,7 @@ mod tests {
     }
 
     /// Manda o cabeçalho de um `PUT` com `Content-Length` por um stream qualquer e lê a resposta.
-    async fn send_put_head<S: tokio::io::AsyncWrite + Unpin>(
+    async fn send_put_head<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         client: &mut S,
         token: &str,
         id: &ObjectId,
