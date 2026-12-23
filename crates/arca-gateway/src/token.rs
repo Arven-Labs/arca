@@ -253,7 +253,10 @@ impl Verifier {
             if !valid_kid(&kid) {
                 return Err(ConfigError::InvalidKid);
             }
-            if SMALL_ORDER_PUBLIC_KEYS.contains(&key) {
+            if SMALL_ORDER_PUBLIC_KEYS
+                .iter()
+                .any(|weak| weak[..16] == key[..16])
+            {
                 return Err(ConfigError::WeakKey);
             }
             // `from_ed_der` é só o nome: com `aws_lc_rs` e sem `use_pem`, os bytes são a
