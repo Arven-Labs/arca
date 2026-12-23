@@ -739,7 +739,9 @@ impl<F: StoreFactory> Gateway<F> {
                 served._permits.is_some(),
                 "a pré-checagem roda com as vagas do pedido"
             );
-            self.discard_without_permits(served, head);
+            if let Some(length) = discardable_upload_length(head) {
+                served.discard = length / 2;
+            }
         }
     }
 
