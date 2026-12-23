@@ -2383,7 +2383,9 @@ mod tests {
                 ("transfer-encoding", "chunked".to_string()),
             ],
         ] {
-            assert_eq!(marked(&headers, &label_a()).discard, 0, "{headers:?}");
+            // o `served` fica vivo na asserção: é ele que seguraria a vaga
+            let served = marked(&headers, &label_a());
+            assert_eq!(served.discard, 0, "{headers:?}");
             assert_eq!(gateway.global.available_permits(), 1, "{headers:?}");
         }
 
