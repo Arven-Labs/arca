@@ -12,6 +12,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use jsonwebtoken::{Algorithm, EncodingKey};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 const AUD: &str = "arca-backup-staging";
 const ISS: &str = "https://arven.example";
@@ -704,4 +705,119 @@ fn tokens_of_the_arven_portal_are_accepted_for_their_whole_life() {
         assert_eq!(expect_err(token, NOW - 61), Recusa::TooLongLived);
         assert_eq!(expect_err(token, exp), Recusa::Expired);
     }
+}
+
+/// As oito chaves públicas Ed25519 de ordem pequena (hex, 32 bytes), geradas por
+/// `project/vetores/chaves_fracas_ed25519.py`; a ordem é a lexicográfica do hex.
+const SMALL_ORDER_KEYS: [&str; 8] = [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000080",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+];
+
+#[test]
+fn verifier_config_rejects_small_order_public_keys() {
+    let mut accepted = Vec::new();
+    for hex in SMALL_ORDER_KEYS {
+        match Verifier::new(AUD, ISS, [("k1".to_string(), key32(hex))]) {
+            Err(err) if err == ConfigError::WeakKey => {
+                if err.to_string() != "token verification key is weak" {
+                    accepted.push(format!("{hex}: texto {err}"));
+                }
+                let encoded = URL_SAFE_NO_PAD.encode(unhex(hex));
+                for text in [format!("{err:?}"), err.to_string()] {
+                    if text.contains(hex) || text.contains(&encoded) {
+                        accepted.push(format!("{hex}: erro ecoou a chave: {text}"));
+                    }
+                }
+            }
+            other => accepted.push(format!("{hex}: {other:?}")),
+        }
+    }
+    // Chave fraca ao lado de uma forte, nas duas ordens.
+    for keys in [
+        vec![
+            ("k1".to_string(), key32(PUB1)),
+            ("k2".to_string(), key32(SMALL_ORDER_KEYS[0])),
+        ],
+        vec![
+            ("k1".to_string(), key32(SMALL_ORDER_KEYS[0])),
+            ("k2".to_string(), key32(PUB1)),
+        ],
+    ] {
+        match Verifier::new(AUD, ISS, keys) {
+            Err(err) if err == ConfigError::WeakKey => {}
+            other => accepted.push(format!("par com chave fraca: {other:?}")),
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "aceitou chave pública de ordem pequena: {accepted:#?}"
+    );
+}
+
+#[test]
+fn verifier_accepts_keys_that_only_resemble_small_order_keys() {
+    // O verificador compara os 32 bytes da lista; não decodifica o ponto. Os bytes mutados
+    // podem não ser pontos Ed25519 válidos, e isso não muda o que este teste prova. O XOR de
+    // 0x02 nunca leva uma das oito chaves da lista a outra (elas diferem em 0x01 no byte 0 ou
+    // 0x80 no byte 31).
+    let mut refused = Vec::new();
+    for hex in SMALL_ORDER_KEYS {
+        for position in 0..32 {
+            let mut bytes = unhex(hex);
+            bytes[position] ^= 0x02;
+            let key: [u8; 32] = bytes.try_into().expect("32 bytes");
+            if let Err(err) = Verifier::new(AUD, ISS, [("k1".to_string(), key)]) {
+                refused.push(format!("{hex} byte {position}: {err:?}"));
+            }
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "recusou chave que só parece de ordem pequena: {refused:#?}"
+    );
+}
+
+#[test]
+fn gateway_config_rejects_small_order_public_key() {
+    use arca_gateway::config::{
+        ConfigError as GatewayConfigError, GatewayConfig, ENV_LEDGER_PATH, ENV_LISTEN,
+        ENV_S3_ACCESS_KEY_ID, ENV_S3_BUCKET, ENV_S3_ENDPOINT, ENV_S3_REGION,
+        ENV_S3_SECRET_ACCESS_KEY, ENV_TOKEN_AUD, ENV_TOKEN_ISS, ENV_TOKEN_KEYS,
+    };
+    let mut accepted = Vec::new();
+    for hex in SMALL_ORDER_KEYS {
+        let entry = format!(
+            "{{\"kid\":\"k1\",\"key\":\"{}\"}}",
+            URL_SAFE_NO_PAD.encode(unhex(hex))
+        );
+        let map: HashMap<&'static str, String> = [
+            (ENV_LISTEN, "127.0.0.1:8443".to_string()),
+            (ENV_LEDGER_PATH, "/tmp/arca-ledger.sqlite".to_string()),
+            (ENV_TOKEN_ISS, ISS.to_string()),
+            (ENV_TOKEN_AUD, AUD.to_string()),
+            (ENV_TOKEN_KEYS, format!("[{entry}]")),
+            (ENV_S3_ENDPOINT, "https://s3.example".to_string()),
+            (ENV_S3_REGION, "us-west-004".to_string()),
+            (ENV_S3_BUCKET, "arca-backup".to_string()),
+            (ENV_S3_ACCESS_KEY_ID, "id".to_string()),
+            (ENV_S3_SECRET_ACCESS_KEY, "segredo".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        match GatewayConfig::from_lookup(|name| map.get(name).cloned()) {
+            Err(GatewayConfigError::InvalidTokenConfig) => {}
+            other => accepted.push(format!("{hex}: {other:?}")),
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "configuração aceitou chave pública de ordem pequena: {accepted:#?}"
+    );
 }

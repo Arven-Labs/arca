@@ -110,6 +110,8 @@ pub enum ConfigError {
     InvalidIssuer,
     #[error("no verification key was given")]
     EmptyKeys,
+    #[error("token verification key is weak")]
+    WeakKey,
     #[error("key id is empty, too long or has control characters")]
     InvalidKid,
     #[error("duplicate key id")]
