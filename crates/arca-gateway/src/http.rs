@@ -351,7 +351,7 @@ pub async fn read_body<S: AsyncRead + Unpin>(
 
 /// Teto do descarte de um corpo recusado: o cliente do projeto fecha a conexão logo depois de
 /// ler a resposta, e uma vaga não fica presa além disto.
-pub const DISCARD_MAX_TOTAL: Duration = Duration::from_secs(30);
+pub const DISCARD_MAX_TOTAL: Duration = Duration::from_secs(3000);
 
 /// Quantos segundos de `Retry-After` para uma espera: piso de 1, teto de 60 (o cliente hub só
 /// aceita até 60).
