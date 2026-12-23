@@ -9,9 +9,21 @@ Mais recente no topo.
 - **CI:** verde no `d2a3e71` (run 51215288248). É teste de compatibilidade de código que já existia: não teve rodada vermelha.
 - **Revisão (`adversarial-reviewer`, sobre `72fcbd9`):** sem crítico; 4 importantes de registro e processo (o P-54 citava só uma das duas chaves, o ADR 0019 dizia 1 h, um comentário prometia que os dois lados mudam juntos, faltava a tabela de mutações), aplicados em `49ab2f5`, com os limites `now-60`/`now-61` literais (CI verde, run 51227109179).
 - **Mutações (#751 a #754, base `49ab2f5`):** as 4 derrubaram o teste novo. Vida máxima 3540 s, folga de 30 s e outro `typ`: só ele caiu; `exp` não estrito: ele e `exp_is_strict_and_lifetime_is_capped`.
+- **Auditoria (`security-auditor`, sobre `cb36207`):** 0 críticos e 0 altos; 1 médio que já está no P-54 (o gateway aceita as públicas de teste) e 3 baixos, 2 deles no P-54 (chave pública fraca, não executado; onde cada chave está).
 - **Não verificado:** nada liga as duas cópias dos literais automaticamente; só o `Verifier` é chamado (não passa pela `GatewayConfig` nem pelo host HTTP); diferença de relógio entre hosts reais não medida.
 - **Aberto:** P-54, as duas chaves de teste são públicas e um gateway real não pode tê-las.
 - **Produto da vez (anchor):** o formato do token que o portal emite é aceito pelo `Verifier` do gateway (com chave, `aud` e `iss` de teste).
+
+### 2026-12-22 — Sessão 226 (individual, o `HubStore` e o gateway tratam o `429` do limite por conta)
+
+- **Pedido do dono (2026-12-22, chat):** "sim" à tarefa do `429` (do teste que reproduz até o PR; área §4, limite de taxa do gateway) e, depois de medido que o envio grande recusado perdia o `429`, a opção "Gateway descarta o corpo (Recomendada)".
+- **Feito (arca#731):** o `HubStore` espera o `Retry-After` de um `429` e repete uma vez, como já fazia com `507`/`503`; o gateway descarta o corpo do `PUT` recusado pelo limite da conta (token válido e de escrita, vaga global e da conta, até o `Content-Length`, teto de 30 s); ADR 0019, SPEC-TECNICA §4.2 e P-53.
+- **Rodadas vermelhas:** 1 teste do `HubStore` caiu por asserção (run 51201994657; o outro é caracterização); os 2 testes com gateway real caíram por asserção nos PRs de medição #732 e #733; com o cliente corrigido e o gateway não, caiu o envio de 4 MiB (run 51203964780). Os 3 testes de descarte que entraram com a correção e os 4 acrescentados em `16d0d06` não tiveram rodada vermelha: a prova deles são as mutações.
+- **Mutações (#735 a #749, base `7fcb44b`):** 14 das 15 caíram. A M10 (aceitar `Content-Length: 0`) sobreviveu (não confirmada por `workflow_dispatch`): por leitura, o teste soltava as vagas antes de contá-las. O teste foi reforçado em `d2aaee6` e a mutação repetida no #750, onde caiu o teste previsto (`the_discard_is_only_marked_for_a_plausible_body_with_free_permits`, run 51220281819).
+- **Revisões:** `security-auditor` no plano: nenhum crítico ou alto e 2 médios (o `429` perdido no envio grande, decidido pelo dono; os testes do gateway sem rodada vermelha, medidos em #732 e #733). No diff (`7610ab6`): o `security-auditor` sem achado crítico, alto ou médio; o `adversarial-reviewer` sem crítico e com 4 importantes (vagas sem teste, prazo total sem teste, tamanho provado pela metade, descarte de cerca de 68 min segurando vaga), resolvidos em `16d0d06`. Os dois releram o delta até `53a2cc2`: sem crítico nem importante no código de produção. Depois disso só mudaram testes e docs, sem releitura.
+- **Não verificado:** proxy TLS e rede real (só loopback); que o `host.rs` passa o teto de 30 s ao descarte (P-53 (f)); os consumidores (anchor e Warden) só recebem a correção ao subir o `rev`.
+- **Retomada:** a sessão morreu com o CI na fila; outra terminou a leitura do CI e este registro.
+- **Produto da vez (anchor):** o primeiro backup pago com muitos anexos deixa de abortar no limite de pedidos (medido em loopback).
 
 ### 2026-12-22 — Sessão 225 (individual, roteiro dos experimentos do MVP; sem código)
 

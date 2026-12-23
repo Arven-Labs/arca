@@ -239,8 +239,9 @@ impl HubStore {
     }
 
     /// Envia a requisição com o token atual. Em `401` renova e repete uma vez com os mesmos
-    /// bytes/url; em `507`/`503` com `Retry-After` válido (≤ 60 s) espera e repete uma vez. Cada
-    /// classe tem no máximo um retry (até 3 tentativas no total).
+    /// bytes/url; em `507`/`503`/`429` com `Retry-After` válido (≤ 60 s) espera e repete uma vez.
+    /// Cada classe tem no máximo um retry (até 3 tentativas no total); os três status dividem a
+    /// mesma classe.
     async fn send_authed<F>(
         &self,
         upload_bytes: u64,
@@ -265,7 +266,8 @@ impl HubStore {
             }
             if !retry_after_retried
                 && (status == reqwest::StatusCode::INSUFFICIENT_STORAGE
-                    || status == reqwest::StatusCode::SERVICE_UNAVAILABLE)
+                    || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
             {
                 if let Some(delay) = retry_after_delay(&response) {
                     retry_after_retried = true;
@@ -1115,6 +1117,41 @@ mod tests {
             Err(StoreError::Unavailable(io::ErrorKind::Other))
         );
         assert_eq!(hub.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_429_with_retry_after_zero_repeats_once_as_unavailable() {
+        let (hub, store) = setup().await;
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.force_status = Some(429);
+            state.force_retry_after = Some("0".to_string());
+        }
+        let id = obj(ObjectKind::Blob, b"x").0;
+        assert_eq!(
+            store.get(&id).await,
+            Err(StoreError::Unavailable(io::ErrorKind::Other))
+        );
+        assert_eq!(hub.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_429_without_a_usable_retry_after_does_not_repeat() {
+        for value in [None, Some("61"), Some("abc")] {
+            let (hub, store) = setup().await;
+            {
+                let mut state = hub.state.lock().unwrap();
+                state.force_status = Some(429);
+                state.force_retry_after = value.map(str::to_string);
+            }
+            let id = obj(ObjectKind::Blob, b"x").0;
+            assert_eq!(
+                store.get(&id).await,
+                Err(StoreError::Unavailable(io::ErrorKind::Other)),
+                "{value:?}"
+            );
+            assert_eq!(hub.seen().len(), 1, "{value:?}");
+        }
     }
 
     #[tokio::test]
