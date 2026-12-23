@@ -304,7 +304,7 @@ pub async fn discard_body<S: AsyncRead + Unpin>(
         };
         let want = usize::try_from(length - seen).map_or(piece.len(), |rest| rest.min(piece.len()));
         match tokio::time::timeout(left, stream.read(&mut piece[..want])).await {
-            Ok(Ok(n)) if n > 0 => seen += n as u64,
+            Ok(Ok(n)) => seen += n as u64,
             _ => return,
         }
     }
