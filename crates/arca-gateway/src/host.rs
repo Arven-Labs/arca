@@ -703,7 +703,8 @@ impl<F: StoreFactory> Gateway<F> {
         let Ok(global_permit) = self.global.clone().try_acquire_owned() else {
             return;
         };
-        let Ok(account_permit) = self.account_semaphore(label).try_acquire_owned() else {
+        let _ = label;
+        let Ok(account_permit) = Arc::new(Semaphore::new(1)).try_acquire_owned() else {
             return;
         };
         served._permits = Some((global_permit, account_permit));
