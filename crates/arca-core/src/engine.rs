@@ -26,7 +26,7 @@ use crate::manifest::{
 use crate::merge::{common_ancestor, fit_copy_name, merge_files, reachable, Conflict, Side};
 use crate::object::{ObjectId, ObjectKind};
 use crate::replicate::{
-    replicate, replicate_budgeted, Budget, Origin, ReplicateReport, StartAt, Verdict,
+    replicate, replicate_budgeted, Budget, Origin, ReplicateReport, SourcePolicy, StartAt, Verdict,
     MAX_PULL_BYTES,
 };
 use crate::scan::{scan_class_with, Candidate, ScanFilter, Skipped, MAX_FILE_BYTES};
@@ -884,27 +884,32 @@ impl<S: BlobStore> Engine<S> {
         // a trava do estado cobre a leitura, a rodada e a gravação da pendência (ADR 0018)
         let _state_lock = self.lock_state().await?;
         let mine = self.keys.epoch();
+        let known = |id: &ObjectId| self.foreign_seen.lock().unwrap().contains(id);
+        let classify = |bytes: &[u8]| match Header::decode(bytes) {
+            Ok((header, _)) if header.key_epoch == mine => {
+                if Manifest::open(&self.keys, bytes).is_ok() {
+                    Verdict::Accept
+                } else {
+                    Verdict::Forged
+                }
+            }
+            Ok((header, _)) => Verdict::Foreign(header.key_epoch),
+            Err(_) => Verdict::Forged,
+        };
+        let policy = SourcePolicy {
+            known: &known,
+            classify: &classify,
+            origin: Origin::Remote,
+        };
         let report = replicate_budgeted(
             remote,
             &self.store,
-            |id| self.foreign_seen.lock().unwrap().contains(id),
-            |bytes| match Header::decode(bytes) {
-                Ok((header, _)) if header.key_epoch == mine => {
-                    if Manifest::open(&self.keys, bytes).is_ok() {
-                        Verdict::Accept
-                    } else {
-                        Verdict::Forged
-                    }
-                }
-                Ok((header, _)) => Verdict::Foreign(header.key_epoch),
-                Err(_) => Verdict::Forged,
-            },
+            &policy,
             &Budget {
                 max_bytes: self.pull_max_bytes,
                 judged: &self.judged_seen,
                 start: self.pull_start,
             },
-            Origin::Remote,
         )
         .await?;
         self.note_foreign(mine, &report.foreign_epochs).await?;

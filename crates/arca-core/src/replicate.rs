@@ -143,6 +143,17 @@ fn refusal_aborts(error: &StoreError, origin: Origin) -> bool {
     }
 }
 
+/// Como a rodada trata a origem: o que o chamador decide dos manifests (`known`, `classify`) e de
+/// onde ela vem (`origin`).
+pub(crate) struct SourcePolicy<'a> {
+    /// Id já classificado como de outra época (cache negativo): nem é baixado de novo.
+    pub(crate) known: &'a dyn Fn(&ObjectId) -> bool,
+    /// O que o chamador decide de um manifest da época (o `replicate` cru aceita tudo).
+    pub(crate) classify: &'a dyn Fn(&[u8]) -> Verdict,
+    /// Local no `push`, remota no `pull` (ver `refusal_aborts`).
+    pub(crate) origin: Origin,
+}
+
 /// Copia para `to` os blobs e depois os manifests que `from` tem e `to` não tem.
 /// Idempotente e retomável.
 pub(crate) async fn replicate<A: BlobStore, B: BlobStore>(
@@ -159,15 +170,14 @@ pub(crate) async fn replicate<A: BlobStore, B: BlobStore>(
         judged: &judged,
         start: StartAt::Zero,
     };
-    replicate_budgeted(
-        from,
-        to,
-        |_| false,
-        |_| Verdict::Accept,
-        &budget,
-        Origin::Local,
-    )
-    .await
+    let known = |_: &ObjectId| false;
+    let classify = |_: &[u8]| Verdict::Accept;
+    let policy = SourcePolicy {
+        known: &known,
+        classify: &classify,
+        origin: Origin::Local,
+    };
+    replicate_budgeted(from, to, &policy, &budget).await
 }
 
 /// O teto de bytes de uma rodada de `replicate_budgeted` e a memória do que a leitura para
@@ -253,10 +263,8 @@ pub(crate) enum Verdict {
 pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
     from: &A,
     to: &B,
-    known: impl Fn(&ObjectId) -> bool,
-    classify: impl Fn(&[u8]) -> Verdict,
+    policy: &SourcePolicy<'_>,
     budget: &Budget<'_>,
-    origin: Origin,
 ) -> Result<ReplicateReport, StoreError> {
     let max_bytes = budget.max_bytes;
     let mut spent_bytes: u64 = 0;
@@ -279,17 +287,7 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
         if kind == ObjectKind::Manifest && blob_gap {
             report.manifests_withheld = true;
             // nada é gravado, mas uma rotação não pode ficar escondida atrás de um blob ruim
-            classify_foreign(
-                from,
-                ids,
-                &have,
-                &known,
-                &classify,
-                budget,
-                &mut report,
-                origin,
-            )
-            .await?;
+            classify_foreign(from, ids, &have, policy, budget, &mut report).await?;
             break;
         }
         let mut seen = HashSet::new();
@@ -302,7 +300,7 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
                 report.already += 1;
                 continue;
             }
-            if kind == ObjectKind::Manifest && known(&id) {
+            if kind == ObjectKind::Manifest && (policy.known)(&id) {
                 continue;
             }
             match verified_fetch(from, &id).await {
@@ -314,7 +312,7 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
                         continue;
                     }
                     if kind == ObjectKind::Manifest {
-                        match classify(&bytes) {
+                        match (policy.classify)(&bytes) {
                             Verdict::Accept => {}
                             Verdict::Forged => {
                                 report.forged.push(id);
@@ -357,7 +355,7 @@ pub(crate) async fn replicate_budgeted<A: BlobStore, B: BlobStore>(
                 // terceiros que o devolva cai aqui como na `main`: acusado, sem gasto
                 Err(StoreError::Corrupt) => report.corrupt.push(id),
                 // recusa sistêmica da origem não é daquele objeto: para a rodada (P-53 (d))
-                Err(e @ StoreError::Unavailable(_)) if refusal_aborts(&e, origin) => {
+                Err(e @ StoreError::Unavailable(_)) if refusal_aborts(&e, policy.origin) => {
                     return Err(e);
                 }
                 // falha ao ler UM objeto da origem não trava o lote; erro do destino aborta
@@ -430,11 +428,9 @@ async fn classify_foreign<A: BlobStore>(
     from: &A,
     ids: Vec<ObjectId>,
     have: &HashSet<ObjectId>,
-    known: &impl Fn(&ObjectId) -> bool,
-    classify: &impl Fn(&[u8]) -> Verdict,
+    policy: &SourcePolicy<'_>,
     budget: &Budget<'_>,
     report: &mut ReplicateReport,
-    origin: Origin,
 ) -> Result<(), StoreError> {
     let mut seen = HashSet::new();
     let pending: Vec<ObjectId> = ids
@@ -442,7 +438,7 @@ async fn classify_foreign<A: BlobStore>(
         .filter(|id| {
             seen.insert(*id)
                 && !have.contains(id)
-                && !known(id)
+                && !(policy.known)(id)
                 && !budget.judged.lock().unwrap().contains(id)
         })
         .collect();
@@ -457,7 +453,7 @@ async fn classify_foreign<A: BlobStore>(
             Ok(Some(bytes)) => {
                 read_bytes = read_bytes.saturating_add(bytes.len() as u64);
                 if is_envelope_of(ObjectKind::Manifest, &bytes) {
-                    if let Verdict::Foreign(epoch) = classify(&bytes) {
+                    if let Verdict::Foreign(epoch) = (policy.classify)(&bytes) {
                         report.foreign_epochs.push(ForeignEpoch { epoch, id });
                         continue;
                     }
@@ -465,7 +461,7 @@ async fn classify_foreign<A: BlobStore>(
                 budget.judged.lock().unwrap().insert(id);
             }
             Ok(None) => {}
-            Err(e) if refusal_aborts(&e, origin) => return Err(e),
+            Err(e) if refusal_aborts(&e, policy.origin) => return Err(e),
             Err(_) => {}
         }
     }
@@ -1139,10 +1135,12 @@ mod tests {
         replicate_budgeted(
             from,
             to,
-            |_| false,
-            |_| Verdict::Accept,
+            &SourcePolicy {
+                known: &|_| false,
+                classify: &|_| Verdict::Accept,
+                origin: Origin::Remote,
+            },
             &budget,
-            Origin::Remote,
         )
         .await
         .unwrap()
