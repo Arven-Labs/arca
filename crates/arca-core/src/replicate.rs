@@ -104,15 +104,27 @@ pub struct ReplicateReport {
     /// o mais antigo).
     pub byte_limit_reached: bool,
     /// `true` se a rodada parou por causa do teto de **objetos** (`MAX_PULL_OBJECTS` no
-    /// `Engine::pull`: 100 000, palpite não medido). Conta o mesmo que o teto de bytes: cada
-    /// objeto gravado (blob ou manifest) e cada blob corrompido lido; na classificação de época
-    /// (`classify_foreign`), cada manifest lido, com um orçamento de objetos próprio. Não contam
-    /// `already`, o já classificado (`known`/`judged`), `malformed`, forjado, de outra época,
-    /// `missing` nem `unreadable` (o teto de bytes também não os conta; lixo listado antes não
-    /// pode travar a gravação dos bons). Quando os dois tetos impedem o mesmo objeto, vale o de
-    /// bytes (conferido primeiro) e só `byte_limit_reached` liga. O objeto que não coube já foi
-    /// lido da origem e volta na rodada seguinte. `Ok` com isto ligado não é sucesso, como em
-    /// `byte_limit_reached` e `manifests_withheld`.
+    /// `Engine::pull`: `MAX_FILES` = 100 000, palpite não medido). O que conta depende da fase,
+    /// em dois orçamentos separados do mesmo tamanho:
+    ///
+    /// - **Gravação (`replicate_budgeted`):** cada objeto **gravado** (blob ou manifest) e cada
+    ///   **blob corrompido** lido, o mesmo critério do teto de bytes. Não contam `already`, o que
+    ///   o `known` pula, `malformed`, forjado, de outra época, `missing`, `unreadable` nem
+    ///   manifest corrompido (o teto de bytes também não os conta; lixo listado antes não pode
+    ///   travar a gravação dos bons). O objeto que não coube **já foi lido** da origem e volta na
+    ///   rodada seguinte.
+    /// - **Classificação de época (`classify_foreign`), só com os manifests retidos:** cada
+    ///   manifest cuja leitura devolve bytes, **inclusive** forjado, de outra época e malformado
+    ///   com hash válido (o teto de bytes da classificação também conta esses). Não contam o que
+    ///   o filtro tira antes (`have`/`already`, `known`, `judged`) nem os que não devolvem bytes
+    ///   (`missing`, `unreadable`, hash que não bate). O orçamento é conferido **antes** da
+    ///   leitura: o próximo que não coube **nem foi lido**.
+    ///
+    /// Em qualquer fase o teto de bytes é conferido antes do de objetos: quando os dois impedem
+    /// o mesmo objeto, só `byte_limit_reached` liga. `Ok` com isto ligado não é sucesso, como em
+    /// `byte_limit_reached` e `manifests_withheld`. O teto padrão igual a `MAX_FILES` implica que
+    /// um snapshot cheio (`MAX_FILES` blobs mais ao menos 1 manifest) precisa de ao menos duas
+    /// rodadas com o teto padrão.
     pub object_limit_reached: bool,
     /// Manifests de **outra época** (maior ou menor) que o dispositivo não abre, classificados
     /// pelo cabeçalho em claro nesta rodada: **nunca gravados** (ADR 0018, item 2) e, mesmo com
@@ -266,15 +278,19 @@ pub(crate) enum StartAt {
 /// não cobre está nesse campo.
 pub(crate) const MAX_PULL_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Teto de objetos de uma rodada de `Engine::pull` (100 000, o mesmo número de `MAX_FILES` do
-/// manifest). **Valor de palpite, não medido.** Conta o mesmo que `MAX_PULL_BYTES`: cada objeto
-/// gravado no destino (blob ou manifest) e cada blob corrompido lido; e, com o mesmo tamanho e
-/// em separado, cada manifest lido só para classificar época (`classify_foreign`). `already`, o
-/// já classificado (`known`/`judged`), malformado, forjado, de outra época, `missing` e
-/// `unreadable` não contam (lixo listado antes não trava a gravação dos bons). O `push` não tem
-/// teto de contagem (`usize::MAX`). Ao estourar, a rodada para
-/// (`ReplicateReport::object_limit_reached`) e a seguinte continua do que falta.
-pub(crate) const MAX_PULL_OBJECTS: usize = 100_000;
+/// Teto de objetos de uma rodada de `Engine::pull` (`MAX_FILES` = 100 000, o teto de arquivos do
+/// manifest). **Valor de palpite, não medido.** Gravação: conta cada objeto gravado no destino
+/// (blob ou manifest) e cada blob corrompido lido, o mesmo critério de `MAX_PULL_BYTES`;
+/// `already`, o que o `known` pula, malformado, forjado, de outra época, manifest corrompido,
+/// `missing` e `unreadable` não contam (lixo listado antes não trava a gravação dos bons).
+/// Classificação de época (`classify_foreign`), em orçamento separado do mesmo tamanho: conta
+/// cada manifest cuja leitura devolve bytes, inclusive forjado, de outra época e malformado com
+/// hash válido; não contam `have`/`already`, `known`, `judged` nem os que não devolvem bytes.
+/// Como o padrão é `MAX_FILES`, um snapshot cheio (`MAX_FILES` blobs mais ao menos 1 manifest)
+/// precisa de ao menos duas rodadas com o teto padrão. O `push` não tem teto de contagem
+/// (`usize::MAX`). Ao estourar, a rodada para (`ReplicateReport::object_limit_reached`) e a
+/// seguinte continua do que falta.
+pub(crate) const MAX_PULL_OBJECTS: usize = crate::manifest::MAX_FILES;
 
 // O primeiro objeto de uma rodada com o teto padrão sempre cabe.
 const _: () = assert!(MAX_PULL_OBJECTS >= 1);
@@ -519,13 +535,18 @@ fn stop_at_limit(report: &mut ReplicateReport, kind: ObjectKind, limit: Limit) {
 /// `byte_limit_reached` e para: a época nova entre os que ficaram sem ler só aparece numa rodada
 /// seguinte.
 ///
-/// O teto de objetos (`budget.max_objects`) é outro orçamento próprio: cada leitura que devolve
-/// bytes gasta um, e a leitura para ao chegar nele com manifests ainda por ler, ligando
-/// `object_limit_reached` (com `max_objects >= 1` o primeiro é lido; com 0, nenhum).
+/// O teto de objetos (`budget.max_objects`) é outro orçamento próprio: conta cada manifest cuja
+/// leitura devolve bytes, **inclusive** forjado, de outra época e malformado com hash válido (o
+/// teto de bytes daqui também conta esses); não contam o que os pulos filtram (`have`/`already`,
+/// `known`, `judged`) nem os que não devolvem bytes (`missing`, `unreadable`, hash que não bate).
+/// A conferência é **antes** da leitura: ao chegar nele com manifests ainda por ler, liga
+/// `object_limit_reached` e para (com `max_objects >= 1` o primeiro é lido; com 0, nenhum); o
+/// que não coube nem foi lido. O teto de bytes é conferido antes do de objetos: com os dois
+/// estourados, só `byte_limit_reached` liga.
 ///
 /// A lista a ler é a de `ids` sem repetidos, sem o que o destino tem, sem o que o chamador já
 /// classificou como de outra época (`known`) e sem o que já foi julgado (`budget.judged`), **nesta
-/// ordem de pulos, e todos antes do orçamento**: um já julgado nunca liga `byte_limit_reached`.
+/// ordem de pulos, e todos antes dos orçamentos**: um já julgado nunca liga nenhum dos dois.
 /// A leitura começa num ponto dessa lista dado por `budget.start` (aleatório em produção) e dá a
 /// volta até ele, cada id no máximo uma vez.
 ///
@@ -1624,6 +1645,142 @@ mod tests {
         );
         assert_eq!(to.has(&good_blob.0).await, Ok(true));
         assert_eq!(to.has(&good_manifest.0).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn the_object_limit_does_not_spend_on_missing_or_unreadable_blobs() {
+        let tmp = TempDir::new();
+        let good_blob = object(ObjectKind::Blob, b"bom");
+        let ghost = ObjectId::of(ObjectKind::Blob, b"fantasma");
+
+        // missing: o blob listado e não entregue passa sem gastar; o bom (listado depois) é
+        // copiado com o teto 1
+        let inner = disk(&tmp, "origem");
+        inner.put(&good_blob.0, &good_blob.1).await.unwrap();
+        let from = Ordered {
+            inner,
+            order: vec![ghost, good_blob.0],
+        };
+        let to = disk(&tmp, "destino-missing");
+        let report = budgeted_with(&from, &to, u64::MAX, 1).await;
+        assert_eq!(report.missing, vec![ghost]);
+        assert_eq!(
+            (report.copied, report.object_limit_reached),
+            (1, false),
+            "{report:?}"
+        );
+        assert_eq!(to.has(&good_blob.0).await, Ok(true));
+
+        // unreadable: o erro de leitura de um objeto não é sistêmico (Origin::Remote só aborta
+        // em WouldBlock e PermissionDenied) e não gasta; o bom é copiado com o teto 1
+        let unreadable = ObjectId::of(ObjectKind::Blob, b"ilegivel");
+        let origin = disk(&tmp, "origem-unreadable");
+        origin.put(&good_blob.0, &good_blob.1).await.unwrap();
+        let from = Refuser::new(
+            origin,
+            vec![unreadable, good_blob.0],
+            Some((unreadable, StoreError::Unavailable(io::ErrorKind::Other))),
+        );
+        let to = disk(&tmp, "destino-unreadable");
+        let report = budgeted_with(&from, &to, u64::MAX, 1).await;
+        assert_eq!(report.unreadable, vec![unreadable]);
+        assert_eq!(
+            (report.copied, report.object_limit_reached),
+            (1, false),
+            "{report:?}"
+        );
+        assert_eq!(to.has(&good_blob.0).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn the_byte_limit_wins_when_both_limits_block_the_same_object_in_the_write_phase() {
+        let tmp = TempDir::new();
+        let blob = object(ObjectKind::Blob, &[1u8; 10]);
+        let manifest = object(ObjectKind::Manifest, &[2u8; 20]);
+        let (blob_len, manifest_len) = (len_of(&blob), len_of(&manifest));
+        assert!(manifest_len > blob_len + 1, "{blob_len} {manifest_len}");
+        let from = disk(&tmp, "origem");
+        put_all(&from, &[blob.clone(), manifest.clone()]).await;
+
+        // blob: os dois tetos impedem o único blob; o de bytes é conferido primeiro
+        let to = disk(&tmp, "destino-blob");
+        let report = budgeted_with(&from, &to, blob_len - 1, 0).await;
+        assert_eq!(
+            (
+                report.copied,
+                report.byte_limit_reached,
+                report.object_limit_reached,
+                report.manifests_withheld
+            ),
+            (0, true, false, true)
+        );
+        let to = disk(&tmp, "destino-blob-objetos");
+        let report = budgeted_with(&from, &to, u64::MAX, 0).await;
+        assert_eq!(
+            (
+                report.copied,
+                report.byte_limit_reached,
+                report.object_limit_reached,
+                report.manifests_withheld
+            ),
+            (0, false, true, true)
+        );
+
+        // manifest: o blob cabe (gasta bytes e um objeto); o manifest estoura os dois
+        let to = disk(&tmp, "destino-manifest");
+        let report = budgeted_with(&from, &to, blob_len, 1).await;
+        assert_eq!(
+            (
+                report.copied,
+                report.byte_limit_reached,
+                report.object_limit_reached,
+                report.manifests_withheld
+            ),
+            (1, true, false, true)
+        );
+        let to = disk(&tmp, "destino-manifest-objetos");
+        let report = budgeted_with(&from, &to, u64::MAX, 1).await;
+        assert_eq!(
+            (
+                report.copied,
+                report.byte_limit_reached,
+                report.object_limit_reached,
+                report.manifests_withheld
+            ),
+            (1, false, true, true)
+        );
+
+        // blob corrompido: os dois tetos estouram no mesmo objeto lido
+        let bad = object(ObjectKind::Blob, &[3u8; 10]);
+        let inner = disk(&tmp, "origem-corrompido");
+        inner.put(&bad.0, &bad.1).await.unwrap();
+        corrupt_on_disk(&tmp, "origem-corrompido", &bad.0);
+        let from = Ordered {
+            inner,
+            order: vec![bad.0],
+        };
+        let to = disk(&tmp, "destino-corrompido");
+        let report = budgeted_with(&from, &to, 0, 0).await;
+        assert_eq!(report.corrupt, vec![bad.0]);
+        assert_eq!(
+            (
+                report.copied,
+                report.byte_limit_reached,
+                report.object_limit_reached
+            ),
+            (0, true, false)
+        );
+        let to = disk(&tmp, "destino-corrompido-objetos");
+        let report = budgeted_with(&from, &to, u64::MAX, 0).await;
+        assert_eq!(report.corrupt, vec![bad.0]);
+        assert_eq!(
+            (
+                report.copied,
+                report.byte_limit_reached,
+                report.object_limit_reached
+            ),
+            (0, false, true)
+        );
     }
 
     /// Origem cuja `list` devolve uma ordem fixa: a do disco (`read_dir`) não é especificada.
@@ -3402,6 +3559,103 @@ mod tests {
         assert_eq!(
             b.engine.foreign_epochs().await,
             Ok(vec![at(2, &n2), at(3, &n3)])
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_at_the_object_limit_does_not_count_a_foreign_manifest() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, mut b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let base = publish_base(&a, &remote).await;
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        let newer = header_of_epoch(2, b"rotacao");
+        remote.put(&newer.0, &newer.1).await.unwrap();
+        let from = Ordered {
+            inner: remote.clone(),
+            // o manifest de outra época vem antes do próprio e não pode gastar o teto
+            order: vec![blob, newer.0, base],
+        };
+        b.engine = b.engine.with_pull_object_limit(2);
+        let report = b.engine.pull(&from).await.unwrap();
+        assert_eq!(report.foreign_epochs, vec![at(2, &newer)]);
+        assert_eq!(
+            (
+                report.copied,
+                report.object_limit_reached,
+                report.manifests_withheld
+            ),
+            (2, false, false),
+            "{report:?}"
+        );
+        assert_eq!(b.local.has(&base).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn the_classification_reads_stop_exactly_at_the_object_limit_without_flagging() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, mut b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let base = publish_base(&a, &remote).await;
+        // o blob corrompido retém os manifests: a classificação lê base (próprio), n2 e n3
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        corrupt_on_disk(&tmp, "remoto", &blob);
+        let (n2, n3) = (
+            header_of_epoch(2, b"rotacao-a"),
+            header_of_epoch(3, b"rotacao-b"),
+        );
+        remote.put(&n2.0, &n2.1).await.unwrap();
+        remote.put(&n3.0, &n3.1).await.unwrap();
+        let from = Ordered {
+            inner: remote.clone(),
+            order: vec![blob, base, n2.0, n3.0],
+        };
+        // três manifests pendentes e teto 3: lê os três e termina sem marcar limite (o do blob
+        // corrompido, na gravação, é outro orçamento: 1 objeto gasto)
+        b.engine = b.engine.with_pull_object_limit(3);
+        let report = b.engine.pull(&from).await.unwrap();
+        assert_eq!(report.corrupt, vec![blob]);
+        assert!(report.manifests_withheld);
+        assert!(
+            !report.object_limit_reached && !report.byte_limit_reached,
+            "{report:?}"
+        );
+        assert_eq!(report.foreign_epochs, vec![at(2, &n2), at(3, &n3)]);
+    }
+
+    #[tokio::test]
+    async fn the_byte_limit_wins_when_both_limits_block_the_classification_read() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, mut b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let base = publish_base(&a, &remote).await;
+        // um blob listado e não entregue retém os manifests sem gastar teto de gravação
+        let ghost = ObjectId::of(ObjectKind::Blob, b"fantasma");
+        let from = Ordered {
+            inner: remote.clone(),
+            order: vec![ghost, base],
+        };
+
+        // os dois tetos no zero impedem a leitura de classificação: prevalece o de bytes
+        b.engine = b.engine.with_pull_limit(0).with_pull_object_limit(0);
+        let first = b.engine.pull(&from).await.unwrap();
+        assert_eq!(first.missing, vec![ghost]);
+        assert!(first.manifests_withheld);
+        assert_eq!(
+            (first.byte_limit_reached, first.object_limit_reached),
+            (true, false),
+            "{first:?}"
+        );
+        // controle: só o teto de objetos impede
+        b.engine = b
+            .engine
+            .with_pull_limit(MAX_PULL_BYTES)
+            .with_pull_object_limit(0);
+        let second = b.engine.pull(&from).await.unwrap();
+        assert_eq!(
+            (second.byte_limit_reached, second.object_limit_reached),
+            (false, true),
+            "{second:?}"
         );
     }
 

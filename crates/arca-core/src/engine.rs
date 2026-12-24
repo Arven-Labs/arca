@@ -899,13 +899,21 @@ impl<S: BlobStore> Engine<S> {
     /// `ReplicateReport::byte_limit_reached` para o que o teto não cobre. **`Ok` com
     /// `byte_limit_reached`, `object_limit_reached` ou `manifests_withheld` ligado é rodada
     /// incompleta**: nenhum manifest foi gravado sem os blobs que ele cita. **O teto de objetos
-    /// (`MAX_PULL_OBJECTS`, 100 000, palpite não medido)** gasta um por objeto gravado (blob ou
-    /// manifest) e um por blob corrompido lido, o mesmo critério do teto de bytes, e, em
-    /// orçamento separado do mesmo tamanho, um por manifest lido só para classificar época; ao
-    /// estourar liga `object_limit_reached` e para a rodada (a seguinte continua). `already`, o
-    /// já classificado, malformado, forjado, de outra época, `missing` e `unreadable` não
-    /// gastam (lixo listado antes não pode travar a gravação dos bons). Quando os dois tetos
-    /// impedem o mesmo objeto, só `byte_limit_reached` liga (o de bytes é conferido primeiro).
+    /// (`MAX_PULL_OBJECTS` = `MAX_FILES` = 100 000, palpite não medido)** tem dois orçamentos
+    /// separados do mesmo tamanho. Na gravação gasta um por objeto gravado (blob ou manifest) e
+    /// um por blob corrompido lido, o mesmo critério do teto de bytes: `already`, o que o
+    /// `known` pula, `malformed`, forjado, de outra época, manifest corrompido, `missing` e
+    /// `unreadable` não gastam (lixo listado antes não pode travar a gravação dos bons); o
+    /// objeto que não coube já foi lido e volta na rodada seguinte. Na classificação de época
+    /// (`classify_foreign`), gasta um por manifest cuja leitura devolve bytes, **inclusive**
+    /// forjado, de outra época e malformado com hash válido; não gastam o que os pulos filtram
+    /// (`have`/`already`, `known`, `judged`) nem os que não devolvem bytes (`missing`,
+    /// `unreadable`, hash que não bate); a conferência é antes da leitura, então o próximo que
+    /// não coube nem foi lido. Ao estourar em qualquer fase, liga `object_limit_reached` e para
+    /// a rodada (a seguinte continua); `manifests_withheld` liga como no teto de bytes. Quando
+    /// os dois tetos impedem o mesmo objeto, só `byte_limit_reached` liga (o de bytes é
+    /// conferido primeiro). Como o padrão é `MAX_FILES`, um snapshot cheio (`MAX_FILES` blobs
+    /// mais ao menos 1 manifest) precisa de ao menos duas rodadas com o teto padrão.
     /// **Essas flags não cobrem tudo:** um
     /// manifest que a origem listou e não entregou só aparece em `ReplicateReport::missing`, sem
     /// ligar `manifests_withheld` (e, com blob pulado, nem em `missing`). Repetir o `pull` neste
