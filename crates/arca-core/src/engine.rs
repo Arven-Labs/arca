@@ -27,7 +27,7 @@ use crate::merge::{common_ancestor, fit_copy_name, merge_files, reachable, Confl
 use crate::object::{ObjectId, ObjectKind};
 use crate::replicate::{
     replicate_budgeted, replicate_limited, Budget, Origin, ReplicateReport, SourcePolicy, StartAt,
-    Verdict, MAX_PULL_BYTES, MAX_PUSH_BYTES,
+    Verdict, MAX_PULL_BYTES, MAX_PULL_OBJECTS, MAX_PUSH_BYTES,
 };
 use crate::scan::{scan_class_with, Candidate, ScanFilter, Skipped, MAX_FILE_BYTES};
 use crate::seen::{Seen, MAX_SEEN};
@@ -485,6 +485,9 @@ pub struct Engine<S> {
     judged_seen: Mutex<Seen>,
     /// Teto de bytes de uma rodada de `pull` (`MAX_PULL_BYTES`); só os testes o baixam.
     pub(crate) pull_max_bytes: u64,
+    /// Teto de objetos de uma rodada de `pull` (`MAX_PULL_OBJECTS`, palpite não medido); só os
+    /// testes o baixam.
+    pub(crate) pull_max_objects: usize,
     /// Por onde a classificação do `pull` começa na lista (aleatório; só os testes o fixam).
     pull_start: StartAt,
     /// Teto de bytes de uma rodada de `push` (`MAX_PUSH_BYTES`); só os testes o baixam.
@@ -511,6 +514,7 @@ impl<S: BlobStore> Engine<S> {
             foreign_seen: Mutex::new(Seen::new(MAX_SEEN)),
             judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
             pull_max_bytes: MAX_PULL_BYTES,
+            pull_max_objects: MAX_PULL_OBJECTS,
             pull_start: StartAt::Random,
             push_max_bytes: MAX_PUSH_BYTES,
         })
@@ -534,6 +538,20 @@ impl<S: BlobStore> Engine<S> {
     /// `byte_limit_reached`): o primeiro objeto só cabe sempre com o teto padrão.
     pub fn with_pull_limit(mut self, max_bytes: u64) -> Engine<S> {
         self.pull_max_bytes = max_bytes;
+        self
+    }
+
+    /// Troca o teto de objetos que uma rodada de `pull` grava, contados com os blobs corrompidos
+    /// lidos (padrão: `MAX_PULL_OBJECTS`, 100 000, valor de palpite). Os testes o baixam para
+    /// provar o corte e o laço; a classificação de época (`classify_foreign`) tem um orçamento
+    /// próprio do mesmo tamanho.
+    ///
+    /// Baixar o teto só traz mais rodadas incompletas (`ReplicateReport::object_limit_reached`):
+    /// `Ok` com o teto atingido continua sendo rodada incompleta, nunca um sucesso a mais. O teto
+    /// 0 não copia nem o primeiro objeto; com o padrão, o primeiro sempre cabe. Repetir o `pull`
+    /// no mesmo `Engine` continua do que falta (o que o destino já tem não gasta objeto).
+    pub fn with_pull_object_limit(mut self, max_objects: usize) -> Engine<S> {
+        self.pull_max_objects = max_objects;
         self
     }
 
@@ -930,6 +948,7 @@ impl<S: BlobStore> Engine<S> {
             &policy,
             &Budget {
                 max_bytes: self.pull_max_bytes,
+                max_objects: self.pull_max_objects,
                 judged: &self.judged_seen,
                 start: self.pull_start,
             },
@@ -1603,6 +1622,7 @@ impl<S: BlobStore> Engine<S> {
             foreign_seen: Mutex::new(Seen::new(MAX_SEEN)),
             judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
             pull_max_bytes: self.pull_max_bytes,
+            pull_max_objects: self.pull_max_objects,
             pull_start: self.pull_start,
             push_max_bytes: self.push_max_bytes,
         };
@@ -10160,16 +10180,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_engine_has_the_default_push_limit_and_begin_epoch_inherits_a_lowered_one() {
+    async fn a_new_engine_has_the_default_limits_and_begin_epoch_inherits_lowered_ones() {
         let rig = Rig::new();
-        assert_eq!(rig.engine("pc").push_max_bytes, MAX_PUSH_BYTES);
+        let fresh = rig.engine("pc");
+        assert_eq!(fresh.pull_max_bytes, MAX_PULL_BYTES);
+        assert_eq!(fresh.pull_max_objects, MAX_PULL_OBJECTS);
+        assert_eq!(fresh.push_max_bytes, MAX_PUSH_BYTES);
         let (vault, _) = old_vault(&rig).await;
-        let engine = rig.engine("pc").with_pull_limit(7).with_push_limit(11);
+        let engine = rig
+            .engine("pc")
+            .with_pull_limit(7)
+            .with_pull_object_limit(13)
+            .with_push_limit(11);
         let (next, _) = engine
             .begin_epoch(&new_key(), &vault_only(&vault), 5)
             .await
             .unwrap();
-        assert_eq!((next.pull_max_bytes, next.push_max_bytes), (7, 11));
+        assert_eq!(
+            (
+                next.pull_max_bytes,
+                next.pull_max_objects,
+                next.push_max_bytes
+            ),
+            (7, 13, 11)
+        );
     }
 
     #[tokio::test]
