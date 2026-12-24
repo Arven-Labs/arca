@@ -308,7 +308,7 @@ mod imp {
             return std::fs::remove_dir(path);
         };
         let dir = open_path_walking(parent)?;
-        unlinkat(&dir, name, AtFlags::REMOVEDIR)?;
+        unlinkat(&dir, name, AtFlags::empty())?;
         Ok(())
     }
 
