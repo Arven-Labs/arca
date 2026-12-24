@@ -503,7 +503,7 @@ enum Limit {
 /// Gasta um objeto do teto da rodada. `false` (e nada gasto) se não cabe no que sobrou: quem
 /// chama encerra a rodada.
 fn spend_object(spent_objects: &mut usize, max_objects: usize) -> bool {
-    if *spent_objects >= max_objects {
+    if *spent_objects > max_objects {
         return false;
     }
     *spent_objects += 1;
