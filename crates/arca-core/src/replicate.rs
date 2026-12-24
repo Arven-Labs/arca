@@ -598,7 +598,7 @@ where
             report.byte_limit_reached = true;
             break;
         }
-        if read_objects >= budget.max_objects {
+        if read_objects > budget.max_objects {
             report.object_limit_reached = true;
             break;
         }
