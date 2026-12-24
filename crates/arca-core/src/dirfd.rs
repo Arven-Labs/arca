@@ -192,7 +192,7 @@ mod imp {
     /// Abre todos os componentes de `path` com `WALK` (segue link em cada um), devolvendo o
     /// descritor do último; `""` ou `.` abre o diretório atual.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn open_path_walking(path: &Path) -> io::Result<OwnedFd> {
+    fn open_path_walking(path: &Path) -> Result<OwnedFd, Errno> {
         let mut fd: Option<OwnedFd> = None;
         for part in path.components() {
             fd = Some(match part {
@@ -200,7 +200,7 @@ mod imp {
                 Component::CurDir => continue,
                 Component::ParentDir => at(&fd, OsStr::new(".."), WALK)?,
                 Component::Normal(name) => at(&fd, name, WALK)?,
-                Component::Prefix(_) => return Err(io::ErrorKind::InvalidInput.into()),
+                Component::Prefix(_) => return Err(Errno::INVAL),
             });
         }
         match fd {
@@ -955,7 +955,10 @@ mod tests {
         let nested = blocked.join("a/b");
         let result = (|| -> io::Result<()> {
             create_root_dir(&nested)?;
-            let folder = Folder::open_beneath(&nested, Path::new(""))?;
+            let folder = Folder::open_beneath(&nested, Path::new("")).map_err(|e| match e {
+                OpenError::Io(e) => e,
+                OpenError::NotAFolder => io::ErrorKind::NotADirectory.into(),
+            })?;
             assert!(folder.is_empty()?);
             remove_root_dir(&nested)?;
             remove_root_dir(&blocked.join("a"))?;
