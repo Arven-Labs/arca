@@ -428,12 +428,12 @@ where
                             }
                         }
                     }
-                    if !spend(&mut spent_bytes, bytes.len() as u64, max_bytes) {
-                        stop_at_limit(&mut report, kind, Limit::Bytes);
-                        break;
-                    }
                     if !spend_object(&mut spent_objects, max_objects) {
                         stop_at_limit(&mut report, kind, Limit::Objects);
+                        break;
+                    }
+                    if !spend(&mut spent_bytes, bytes.len() as u64, max_bytes) {
+                        stop_at_limit(&mut report, kind, Limit::Bytes);
                         break;
                     }
                     to.put(&id, &bytes).await?;
