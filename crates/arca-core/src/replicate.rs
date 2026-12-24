@@ -594,12 +594,12 @@ where
     let mut read_bytes: u64 = 0;
     let mut read_objects: usize = 0;
     for id in pending[offset..].iter().chain(&pending[..offset]).copied() {
-        if read_bytes >= budget.max_bytes {
-            report.byte_limit_reached = true;
-            break;
-        }
         if read_objects >= budget.max_objects {
             report.object_limit_reached = true;
+            break;
+        }
+        if read_bytes >= budget.max_bytes {
+            report.byte_limit_reached = true;
             break;
         }
         match verified_get(from, &id).await {
