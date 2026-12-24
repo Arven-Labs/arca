@@ -1604,7 +1604,7 @@ impl<S: BlobStore> Engine<S> {
             judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
             pull_max_bytes: self.pull_max_bytes,
             pull_start: self.pull_start,
-            push_max_bytes: self.push_max_bytes,
+            push_max_bytes: MAX_PUSH_BYTES,
         };
         // uma trava só: pedi-la de novo (pelo `snapshot` do `next`) daria `Busy` contra mim mesmo
         let _state_lock = self.lock_state().await?;
