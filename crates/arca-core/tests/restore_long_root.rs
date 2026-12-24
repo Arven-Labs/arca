@@ -51,9 +51,11 @@
 //!   fazia e os arquivos saem no destino real;
 //! - `a_root_under_an_ancestor_without_read_permission_works`: ancestral do caminho da raiz com
 //!   modo `0311` (escrita e busca, sem leitura); a raiz existente vazia e a raiz a criar
-//!   restauram como o caminho único de antes (os intermediários vão com `O_PATH`). Entrou na
-//!   revisão do PR (achado I-1), sem rodada vermelha própria: a mutação que troca `O_PATH` por
-//!   leitura nos intermediários o derruba.
+//!   restauram como o caminho único de antes (`O_PATH` para busca nos intermediários e no pai
+//!   ao criar/remover). Entrou na revisão do PR (achado I-1), sem rodada vermelha própria: a
+//!   mutação que troca `O_PATH` por leitura (`WALK = DIR`) o derruba, junto do unitário
+//!   `root_helpers_work_under_a_parent_without_read_permission` (o lib roda antes e é o nome
+//!   que aparece no log). Só distingue fora de root (o CI é runner não-root).
 //!
 //! Cada caso: monta uma árvore de origem (`top` na raiz e `<pastas>/f`), faz o `snapshot` dela
 //! (que funciona, #374) e restaura o manifest numa raiz de destino que existe e está vazia. Dois
@@ -869,7 +871,8 @@ async fn a_symlink_in_the_root_path_is_followed_as_before() -> Vec<String> {
 
 /// Ancestral do caminho da raiz sem permissão de leitura (0311: escrita e busca para o dono):
 /// como o caminho único de antes, abrir, criar e restaurar só exigem busca nos ancestrais; a
-/// raiz existente vazia e a raiz a criar restauram os dois arquivos.
+/// raiz existente vazia e a raiz a criar restauram os dois arquivos. Só distingue fora de root
+/// (o CI é runner não-root).
 async fn a_root_under_an_ancestor_without_read_permission_works() -> Vec<String> {
     use std::os::unix::fs::PermissionsExt;
     let mut problems = Vec::new();

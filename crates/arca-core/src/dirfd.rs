@@ -943,8 +943,11 @@ mod tests {
     }
 
     /// O ancestral sem leitura (0311, só escrita e busca para o dono) continua atravessável:
-    /// como o caminho único de antes, abrir, criar e remover a raiz só exigem busca (`x`) nos
-    /// ancestrais (no Linux via `O_PATH`); a leitura é exigida só na raiz/pai imediato.
+    /// como o caminho único de antes, criar e remover a raiz só exigem busca (`x`) nos
+    /// ancestrais (no Linux via `O_PATH`; criar/remover não leem o pai, só busca e escrita), e
+    /// a leitura só aparece em `Folder::open_beneath` (a raiz aberta legível para ser lida e
+    /// travada). Só distingue quando o processo NÃO é root (o CI é runner não-root): como root
+    /// as permissões não barram e um `openat` legível passaria.
     #[test]
     fn root_helpers_work_under_a_parent_without_read_permission() {
         use std::os::unix::fs::PermissionsExt;
