@@ -981,7 +981,7 @@ impl<S: BlobStore> Engine<S> {
     /// retidos não são lidos só para isso, e um `Unavailable(WouldBlock)` de um deles não aborta
     /// o push (limite no P-45).
     pub async fn push<R: BlobStore>(&self, remote: &R) -> Result<ReplicateReport, StoreError> {
-        replicate_limited(&self.store, remote, self.push_max_bytes).await
+        replicate_limited(&self.store, remote, u64::MAX).await
     }
 
     /// Os conflitos das fusões que `to` alcança e `from` (o manifest que a pasta reflete; `None`
