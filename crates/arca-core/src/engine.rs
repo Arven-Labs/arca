@@ -877,10 +877,6 @@ impl<S: BlobStore> Engine<S> {
             return Ok(Arc::clone(manifest));
         }
         let manifest = Arc::new(Manifest::open(&self.keys, bytes)?);
-        self.opened
-            .lock()
-            .unwrap()
-            .insert(*id, Arc::clone(&manifest));
         Ok(manifest)
     }
 
