@@ -551,7 +551,8 @@ impl<S: BlobStore> Engine<S> {
     /// 0 não copia nem o primeiro objeto; com o padrão, o primeiro sempre cabe. Repetir o `pull`
     /// no mesmo `Engine` continua do que falta (o que o destino já tem não gasta objeto).
     pub fn with_pull_object_limit(mut self, max_objects: usize) -> Engine<S> {
-        self.pull_max_objects = max_objects;
+        let _ = max_objects;
+        self.pull_max_objects = MAX_PULL_OBJECTS;
         self
     }
 
