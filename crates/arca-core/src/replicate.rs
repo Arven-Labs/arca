@@ -1799,7 +1799,7 @@ mod tests {
         let tmp = TempDir::new();
         // quatro blobs malformados de 40 bytes (hash certo, sem envelope); teto para dois e meio
         let bads: Vec<_> = (1..=4u8)
-            .map(|n| junk(ObjectKind::Blob, &vec![n; 40]))
+            .map(|n| junk(ObjectKind::Blob, &[n; 40]))
             .collect();
         let from = disk(&tmp, "origem");
         put_all(&from, &bads).await;
@@ -1827,7 +1827,7 @@ mod tests {
         let tmp = TempDir::new();
         // 50 + 50 = 100, exatamente o teto: lê os dois e não liga nada
         let exact: Vec<_> = (1..=2u8)
-            .map(|n| junk(ObjectKind::Blob, &vec![n; 50]))
+            .map(|n| junk(ObjectKind::Blob, &[n; 50]))
             .collect();
         let from = disk(&tmp, "origem-exato");
         put_all(&from, &exact).await;
@@ -1868,7 +1868,7 @@ mod tests {
         let base = publish_base(&a, &remote).await;
         // três forjados do mesmo tamanho; o teto cabe dois
         let forged: Vec<_> = (1..=3u8)
-            .map(|n| object(ObjectKind::Manifest, &vec![n; 60]))
+            .map(|n| object(ObjectKind::Manifest, &[n; 60]))
             .collect();
         put_all(&remote, &forged).await;
         let per = len_of(&forged[0]);
@@ -1938,7 +1938,7 @@ mod tests {
         let from = disk(&tmp, "origem");
         let good = object(ObjectKind::Manifest, b"bom");
         let bads: Vec<_> = (1..=3u8)
-            .map(|n| object(ObjectKind::Manifest, &vec![n; 60]))
+            .map(|n| object(ObjectKind::Manifest, &[n; 60]))
             .collect();
         let mut all = bads.clone();
         all.push(good.clone());
@@ -1976,7 +1976,7 @@ mod tests {
         let ghost = ObjectId::of(ObjectKind::Blob, b"fantasma");
         // caso 1: 3 adulterados de 60 bytes, teto 100 -> lê 2 e para antes do 3º
         let bads: Vec<_> = (1..=3u8)
-            .map(|n| object(ObjectKind::Manifest, &vec![n; 60]))
+            .map(|n| object(ObjectKind::Manifest, &[n; 60]))
             .collect();
         let remote = disk(&tmp, "remoto-3");
         put_all(&remote, &bads).await;
@@ -2004,7 +2004,7 @@ mod tests {
 
         // controle: 2 adulterados de 60 bytes e teto 120: lê os dois, nada sobra, sem flag
         let bads: Vec<_> = (1..=2u8)
-            .map(|n| object(ObjectKind::Manifest, &vec![n; 60]))
+            .map(|n| object(ObjectKind::Manifest, &[n; 60]))
             .collect();
         let remote = disk(&tmp, "remoto-2");
         put_all(&remote, &bads).await;
