@@ -636,7 +636,7 @@ where
             // bytes que a origem entregou sem o hash do id: gastam o orçamento de leitura (não
             // contam objeto nem entram no cache de julgados: uma leitura futura pode ser válida)
             Ok(Fetched::Corrupt { read }) => {
-                read_bytes = read_bytes.saturating_add(read);
+                let _ = read;
             }
             Ok(Fetched::Absent) => {}
             Err(e) if refusal_aborts(&e, policy.origin) => return Err(e),
