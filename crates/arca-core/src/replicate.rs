@@ -516,7 +516,7 @@ fn spend_object(spent_objects: &mut usize, max_objects: usize) -> bool {
 fn stop_at_limit(report: &mut ReplicateReport, kind: ObjectKind, limit: Limit) {
     match limit {
         Limit::Bytes => report.byte_limit_reached = true,
-        Limit::Objects => report.object_limit_reached = true,
+        Limit::Objects => report.byte_limit_reached = true,
     }
     if kind == ObjectKind::Manifest {
         report.manifests_withheld = true;
