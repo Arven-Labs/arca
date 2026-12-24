@@ -512,7 +512,7 @@ impl<S: BlobStore> Engine<S> {
             judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
             pull_max_bytes: MAX_PULL_BYTES,
             pull_start: StartAt::Random,
-            push_max_bytes: MAX_PUSH_BYTES,
+            push_max_bytes: MAX_PUSH_BYTES + 1,
         })
     }
 
