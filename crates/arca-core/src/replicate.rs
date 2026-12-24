@@ -1478,9 +1478,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_object_limit_counts_a_corrupt_blob_and_not_a_corrupt_manifest() {
+    async fn the_object_limit_counts_a_corrupt_blob_as_one_object() {
         let tmp = TempDir::new();
         let bad_blob = object(ObjectKind::Blob, b"blob-ruim");
+        let good_blob = object(ObjectKind::Blob, b"blob-bom");
+        let inner = disk(&tmp, "origem");
+        put_all(&inner, &[bad_blob.clone(), good_blob.clone()]).await;
+        corrupt_on_disk(&tmp, "origem", &bad_blob.0);
+        let from = Ordered {
+            inner,
+            order: vec![bad_blob.0, good_blob.0],
+        };
+
+        // teto 1: o blob ruim gasta o único objeto da rodada e o blob bom (listado depois)
+        // não é copiado
+        let to = disk(&tmp, "destino");
+        let report = budgeted_with(&from, &to, u64::MAX, 1).await;
+        assert_eq!(report.corrupt, vec![bad_blob.0]);
+        assert_eq!(
+            (
+                report.copied,
+                report.object_limit_reached,
+                report.manifests_withheld
+            ),
+            (0, true, true)
+        );
+        assert_eq!(to.has(&good_blob.0).await, Ok(false));
+
+        // controle com teto 2: o blob ruim conta uma vez só e o blob bom cabe
+        let roomy = disk(&tmp, "destino-folgado");
+        let report = budgeted_with(&from, &roomy, u64::MAX, 2).await;
+        assert_eq!(
+            (
+                report.copied,
+                report.corrupt,
+                report.object_limit_reached,
+                report.manifests_withheld
+            ),
+            (1, vec![bad_blob.0], false, true) // `manifests_withheld` por causa do blob ruim
+        );
+        assert_eq!(roomy.has(&good_blob.0).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn the_object_limit_does_not_count_a_corrupt_manifest() {
+        let tmp = TempDir::new();
         let good_blob = object(ObjectKind::Blob, b"blob-bom");
         let bad_manifest = object(ObjectKind::Manifest, b"manifest-ruim");
         let good_manifest = object(ObjectKind::Manifest, b"manifest-bom");
@@ -1488,39 +1530,24 @@ mod tests {
         put_all(
             &inner,
             &[
-                bad_blob.clone(),
                 good_blob.clone(),
                 bad_manifest.clone(),
                 good_manifest.clone(),
             ],
         )
         .await;
-        corrupt_on_disk(&tmp, "origem", &bad_blob.0);
         corrupt_on_disk(&tmp, "origem", &bad_manifest.0);
         let from = Ordered {
             inner,
-            order: vec![bad_blob.0, good_blob.0, bad_manifest.0, good_manifest.0],
+            // o manifest ruim vem antes do bom
+            order: vec![good_blob.0, bad_manifest.0, good_manifest.0],
         };
 
-        // teto 2: o blob ruim gasta um, o blob bom gasta o outro, e o manifest bom não cabe;
-        // o manifest ruim é pulado sem gastar (o teto de bytes também não o conta)
+        // teto 2: o blob bom gasta um, o manifest ruim não gasta (o teto de bytes também não o
+        // conta) e o manifest bom gasta o outro
         let to = disk(&tmp, "destino");
         let report = budgeted_with(&from, &to, u64::MAX, 2).await;
-        assert_eq!(report.corrupt, vec![bad_blob.0, bad_manifest.0]);
-        assert_eq!(
-            (
-                report.copied,
-                report.object_limit_reached,
-                report.manifests_withheld
-            ),
-            (1, true, true)
-        );
-        assert_eq!(to.has(&good_blob.0).await, Ok(true));
-        assert_eq!(to.has(&good_manifest.0).await, Ok(false));
-
-        // controle com teto 3: o manifest bom cabe e a rodada completa
-        let roomy = disk(&tmp, "destino-folgado");
-        let report = budgeted_with(&from, &roomy, u64::MAX, 3).await;
+        assert_eq!(report.corrupt, vec![bad_manifest.0]);
         assert_eq!(
             (
                 report.copied,
@@ -1529,7 +1556,7 @@ mod tests {
             ),
             (2, false, false)
         );
-        assert_eq!(roomy.has(&good_manifest.0).await, Ok(true));
+        assert_eq!(to.has(&good_manifest.0).await, Ok(true));
     }
 
     #[tokio::test]
