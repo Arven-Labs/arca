@@ -359,7 +359,7 @@ mod imp {
             for entry in Dir::read_from(&self.fd)? {
                 let entry = entry?;
                 if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
-                    return Ok(false);
+                    return Ok(true);
                 }
             }
             Ok(true)
