@@ -444,12 +444,12 @@ where
                     // Todo objeto que a origem entregou gasta o teto de bytes, gravado ou
                     // descartado: um hub hostil não faz cada rodada baixar lixo sem teto (P-45).
                     // O descartado não gasta objeto nem ocupa o lugar do bom.
+                    if discarded {
+                        continue;
+                    }
                     if !spend(&mut spent_bytes, len, max_bytes) {
                         stop_at_limit(&mut report, kind, Limit::Bytes);
                         break;
-                    }
-                    if discarded {
-                        continue;
                     }
                     if !spend_object(&mut spent_objects, max_objects) {
                         stop_at_limit(&mut report, kind, Limit::Objects);
