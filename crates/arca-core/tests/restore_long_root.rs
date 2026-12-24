@@ -9,23 +9,30 @@
 //! 47908243085 no controle #393): o vermelho foi com a asserção ANTIGA, que esperava `Ok` em
 //! todos os casos. O controle passava e os seis casos falhavam com `Io(InvalidFilename)` (o
 //! `ErrorKind` do `ENAMETOOLONG`; o erro do `Engine` guarda só o `kind`), com a raiz vazia e o
-//! sentinela intactos. Só quatro desses vermelhos provam a correção: `root_4095`,
-//! `parent_abs_4095`, `parent_abs_4096` e `file_rel_4096`. `root_4096` e `root_4200` já davam
-//! `InvalidFilename` antes e continuam dando, hoje por asserção nova (recusa pelo
-//! `check_target`): para eles não há vermelho que prove nada. Qual chamada devolveu o erro em
-//! cada caso é LEITURA do código, não medida: nos casos de arquivo fundo e em `root_4095`, o
-//! `place`; em `root_4096` e `root_4200`, antes de tudo, o `check_target` (`fs::read_dir(root)`).
+//! sentinela intactos. Só quatro desses vermelhos provam a correção do #390: `root_4095`,
+//! `parent_abs_4095`, `parent_abs_4096` e `file_rel_4096`. Na versão do #390, `root_4096` e
+//! `root_4200` eram fixados como recusa (`Io(InvalidFilename)` pelo `check_target`); na Sessão
+//! 240 (P-45 (B), arca#879) essa recusa foi levantada e os dois passaram a esperar `Ok`. Essa
+//! expectativa nova não teve vermelho próprio: a rodada vermelha de `9ab61e8`, antes da
+//! implementação, morreu antes na asserção dos cenários novos (`a_missing_long_root_...`), e a
+//! reversão da raiz longa fica coberta pela tabela de mutações do PR. Qual chamada devolvia o
+//! erro em cada caso é LEITURA do código, não medida: nos casos de arquivo fundo e em
+//! `root_4095`, o `place`; em `root_4096` e `root_4200`, antes de tudo, o `check_target`
+//! (`fs::read_dir(root)`).
 //!
 //! Hoje o `place` e o desfazer descem por descritor (`Folder::create_beneath`,
-//! `Folder::write_atomic`, `undo_all`, como o `apply`): o que importa é o caminho RELATIVO do
-//! manifest (até 4096 bytes), não o absoluto. A RAIZ continua aberta por caminho
-//! (`check_target` e `Folder::open_beneath`, que abre a raiz de uma vez, usada por `lock_roots`
-//! e pelo `place`), então uma raiz com 4096 bytes ou mais de caminho absoluto é recusada com
-//! `Io(InvalidFilename)`, sem escrever nada. Isso é limite OBSERVADO, não decisão do dono.
+//! `Folder::write_atomic`, `undo_all`, como o `apply`), e a RAIZ também (no Linux/Android; nos
+//! demais Unix fica o caminho único de antes): `check_target` lista a pasta aberta,
+//! `create_root_dir`/`remove_root_dir` criam e removem a raiz componente a componente e
+//! `open_base` (`Folder::open_beneath`, usada por `lock_roots` e pelo `place`) anda os
+//! componentes da raiz com um `openat` cada, seguindo link em todo componente do caminho (inclusive
+//! o próprio nome da raiz; é o que o consumidor escolheu), como o caminho único de antes fazia.
+//! Os componentes intermediários usam `O_PATH` (só busca, sem exigir leitura do ancestral, como
+//! antes). Assim uma raiz com 4096 bytes ou mais de caminho absoluto também restaura, lê e
+//! desfaz.
 //!
-//! Três cenários a mais, sobre um armazém que embrulha o `DiskStore` (`Hooked`, só API
-//! pública: `BlobStore`) e roda um gancho na leitura de blobs; não são caracterização de uma
-//! falha medida antes da correção (a produção já estava corrigida quando eles foram escritos):
+//! Cenários à parte, sobre um armazém que embrulha o `DiskStore` (`Hooked`, só API pública:
+//! `BlobStore`) e roda um gancho na leitura de blobs:
 //! - `midway_failure_removes_the_deep_tree`: raiz curta que não existia, arquivo fundo (caminho
 //!   relativo de 4096 bytes, absoluto acima de 4096) gravado, o blob do arquivo seguinte falha:
 //!   o gancho confere que o arquivo fundo EXISTIA na hora da falha, e depois a raiz criada e
@@ -33,7 +40,22 @@
 //! - `a_link_or_a_file_where_a_folder_goes_is_refused`: depois do `check_target`, o gancho põe,
 //!   no lugar da pasta `a`, um link para fora da raiz ou um arquivo; o `restore` devolve
 //!   `LocalChanges`, nada é escrito através do link, e o link ou arquivo da pessoa fica. Cada
-//!   um parte de um `restore` válido (controle) no mesmo armazém.
+//!   um parte de um `restore` válido (controle) no mesmo armazém;
+//! - `a_missing_long_root_is_created_and_restored` e
+//!   `a_missing_long_root_is_removed_when_a_blob_fails`: uma raiz de 4098 bytes que não existe é
+//!   criada `0700` e restaura os dois arquivos; com o blob seguinte falhando, a raiz longa criada
+//!   some (é o `remove_root_dir` pelo pai, não `fs::remove_dir(root)`), com o pai e o sentinela
+//!   intactos;
+//! - `a_symlink_in_the_root_path_is_followed_as_before`: a raiz passa por um link (pasta real
+//!   noutro lugar), existente vazia ou a criar; o link é seguido como o caminho único de antes
+//!   fazia e os arquivos saem no destino real;
+//! - `a_root_under_an_ancestor_without_read_permission_works`: ancestral do caminho da raiz com
+//!   modo `0311` (escrita e busca, sem leitura); a raiz existente vazia e a raiz a criar
+//!   restauram como o caminho único de antes (`O_PATH` para busca nos intermediários e no pai
+//!   ao criar/remover). Entrou na revisão do PR (achado I-1), sem rodada vermelha própria: a
+//!   mutação que troca `O_PATH` por leitura (`WALK = DIR`) o derruba, junto do unitário
+//!   `root_helpers_work_under_a_parent_without_read_permission` (o lib roda antes e é o nome
+//!   que aparece no log). Só distingue fora de root (o CI é runner não-root).
 //!
 //! Cada caso: monta uma árvore de origem (`top` na raiz e `<pastas>/f`), faz o `snapshot` dela
 //! (que funciona, #374) e restaura o manifest numa raiz de destino que existe e está vazia. Dois
@@ -49,7 +71,7 @@
 //! numa thread própria com limite de tempo: se algo travar, o teste acusa em vez de pendurar o CI.
 //!
 //! Duas coisas são afirmadas em separado: (1) o desfecho esperado (`Ok` com os dois arquivos
-//! legíveis por descida, ou, na raiz de 4096 bytes ou mais, o erro acima) e (2) o que vale mesmo
+//! legíveis por descida, em todos os casos) e (2) o que vale mesmo
 //! quando o `restore` falha: a raiz de
 //! destino continua lá e vazia, e o arquivo-sentinela ao lado dela (que já existia) não foi
 //! apagado (P-43: o desfazer só apaga o que a própria restauração criou).
@@ -217,21 +239,9 @@ impl Row {
         self.premises_hold_before_snapshot() && self.snapshot_files == Some(2)
     }
 
-    /// A própria raiz de destino passa do que o kernel resolve por caminho (`PATH_MAX`, 4096
-    /// contando o NUL): nada abre essa pasta (nem o `check_target`, nem o `open_beneath`, que
-    /// abre a raiz de uma vez), então o `restore` recusa antes de escrever.
-    fn root_is_unreachable_by_path(&self) -> bool {
-        self.dest_root_len > 4095
-    }
-
-    /// O desfecho esperado: nas raízes que o kernel abre por caminho, restaura `top` e `f`
-    /// (lidos por descida); nas outras, recusa com o erro do kernel e não escreve nada.
+    /// O desfecho esperado: restaura `top` e `f` (lidos por descida), qualquer que seja o
+    /// comprimento do caminho absoluto da raiz (até 4200 bytes) e do arquivo.
     fn outcome_is_as_expected(&self) -> bool {
-        if self.root_is_unreachable_by_path() {
-            return self.outcome == Some(Err(EngineError::Io(io::ErrorKind::InvalidFilename)))
-                && self.top.is_none()
-                && self.leaf.is_none();
-        }
         self.outcome
             == Some(Ok(Restored {
                 files: 2,
@@ -610,12 +620,322 @@ async fn a_link_or_a_file_where_a_folder_goes_is_refused(
     problems
 }
 
+/// Monta a origem curta (`top` = `y`, `a/f` = `x`) e devolve o `id` do snapshot (2 arquivos),
+/// ou o problema que impediu montar.
+async fn short_source_vault(tmp: &Tmp) -> Result<ObjectId, String> {
+    let vault = tmp.0.join("vault");
+    let ok = (|| -> io::Result<()> {
+        fs::create_dir(&vault)?;
+        fs::create_dir_all(vault.join("a"))?;
+        fs::write(vault.join("a/f"), b"x")?;
+        fs::write(vault.join("top"), b"y")
+    })()
+    .is_ok();
+    if !ok {
+        return Err("a origem curta não montou".to_string());
+    }
+    let store = DiskStore::open(tmp.0.join("store")).unwrap();
+    let keys = EpochKeys::derive(&VaultKey::from_bytes([3u8; 32]), 1);
+    let engine = Engine::new(store, keys, "p").unwrap();
+    let source = Roots {
+        vault: Some(vault.clone()),
+        config: None,
+        secret: None,
+    };
+    match engine.snapshot(&source, 1).await {
+        Ok(Snapshot::Created { id, manifest, .. }) if manifest.files.len() == 2 => Ok(id),
+        other => Err(format!("snapshot da origem curta falhou: {other:?}")),
+    }
+}
+
+/// Raiz de 4098 bytes (pai de 4093 + `/dest`) que NÃO existe: o `restore` cria a raiz `0700`
+/// (e as pastas do caminho), grava os dois arquivos; a raiz e o arquivo são lidos por descida.
+async fn a_missing_long_root_is_created_and_restored() -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut problems = Vec::new();
+    let tmp = Tmp::new();
+    let tmp_len = tmp.0.as_os_str().len();
+    let parent_names = chain(4093 - tmp_len - 1, 100);
+    let parent_ok = make_chain(&tmp.0, &parent_names).is_ok() && fs::write("keep", b"k").is_ok();
+    let root = tmp.0.join(parent_names.join("/")).join("dest");
+    if !parent_ok || root.as_os_str().len() != 4098 {
+        let _ = std::env::set_current_dir(&tmp.0);
+        let _ = wipe_here();
+        return vec![format!(
+            "raiz longa ausente: pai não montou ou raiz tem {} bytes, esperado 4098",
+            root.as_os_str().len()
+        )];
+    }
+    let id = match short_source_vault(&tmp).await {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = std::env::set_current_dir(&tmp.0);
+            let _ = wipe_here();
+            return vec![format!("raiz longa ausente: {e}")];
+        }
+    };
+    let store = DiskStore::open(tmp.0.join("store")).unwrap();
+    let keys = EpochKeys::derive(&VaultKey::from_bytes([3u8; 32]), 1);
+    let engine = Engine::new(store, keys, "p").unwrap();
+    let outcome = engine.restore(&id, &only_vault(&root)).await;
+    if outcome
+        != Ok(Restored {
+            files: 2,
+            skipped: 0,
+        })
+    {
+        problems.push(format!("raiz longa ausente: desfecho {outcome:?}"));
+    }
+    let mut into_root = parent_names.clone();
+    into_root.push("dest".to_string());
+    if read_in(&tmp.0, &into_root, "top").ok().as_deref() != Some(b"y".as_slice()) {
+        problems.push("raiz longa ausente: `top` não foi lido `y`".to_string());
+    }
+    let mut into_a = into_root.clone();
+    into_a.push("a".to_string());
+    if read_in(&tmp.0, &into_a, "f").ok().as_deref() != Some(b"x".as_slice()) {
+        problems.push("raiz longa ausente: `a/f` não foi lido `x`".to_string());
+    }
+    let mode = enter(&tmp.0, &into_root)
+        .and_then(|()| fs::metadata("."))
+        .map(|meta| meta.permissions().mode() & 0o777)
+        .ok();
+    if mode != Some(0o700) {
+        problems.push(format!("raiz longa ausente: modo {mode:?}, esperado 0700"));
+    }
+    let entries = list_in(&tmp.0, &parent_names).unwrap_or_default();
+    if entries != ["dest", "keep"] {
+        problems.push(format!(
+            "raiz longa ausente: o pai tem {entries:?}, esperado [dest, keep]"
+        ));
+    }
+    let wiped = std::env::set_current_dir(&tmp.0)
+        .and_then(|()| wipe_here())
+        .is_ok();
+    if !wiped {
+        problems.push("raiz longa ausente: a limpeza falhou".to_string());
+    }
+    problems
+}
+
+/// Raiz longa (4098 bytes) que NÃO existia e o blob do segundo arquivo falha: o primeiro
+/// existia na hora da falha; depois a raiz longa criada some (o desfazer remove pelo pai, sem
+/// `fs::remove_dir` por caminho), e o pai e o sentinela ficam intactos.
+async fn a_missing_long_root_is_removed_when_a_blob_fails() -> Vec<String> {
+    let mut problems = Vec::new();
+    let tmp = Tmp::new();
+    let tmp_len = tmp.0.as_os_str().len();
+    let parent_names = chain(4093 - tmp_len - 1, 100);
+    let parent_ok = make_chain(&tmp.0, &parent_names).is_ok() && fs::write("keep", b"k").is_ok();
+    let root = tmp.0.join(parent_names.join("/")).join("dest");
+    if !parent_ok || root.as_os_str().len() != 4098 {
+        let _ = std::env::set_current_dir(&tmp.0);
+        let _ = wipe_here();
+        return vec![format!(
+            "raiz longa falha: pai não montou ou raiz tem {} bytes, esperado 4098",
+            root.as_os_str().len()
+        )];
+    }
+    let vault = tmp.0.join("vault");
+    let source_ok = (|| -> io::Result<()> {
+        fs::create_dir(&vault)?;
+        fs::create_dir_all(vault.join("a"))?;
+        fs::write(vault.join("a/f"), b"x")?;
+        fs::write(vault.join("top"), b"y")
+    })()
+    .is_ok();
+    let (engine, hook) = hooked_engine(&tmp);
+    let snapshot = if source_ok {
+        engine.snapshot(&only_vault(&vault), 1).await.ok()
+    } else {
+        None
+    };
+    let Some(Snapshot::Created { id, manifest, .. }) = snapshot else {
+        let _ = std::env::set_current_dir(&tmp.0);
+        let _ = wipe_here();
+        return vec!["raiz longa falha: origem não montou ou snapshot falhou".to_string()];
+    };
+    let order: Vec<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
+    if order != ["a/f", "top"] || manifest.files.len() != 2 {
+        let _ = std::env::set_current_dir(&tmp.0);
+        let _ = wipe_here();
+        return vec![format!("raiz longa falha: ordem inesperada {order:?}")];
+    }
+    let failing_blob = manifest.files[1].blob.0;
+    let base = tmp.0.clone();
+    let mut into_f = parent_names.clone();
+    into_f.extend(["dest".to_string(), "a".to_string()]);
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let seen_in_hook = Arc::clone(&seen);
+    let look_base = base.clone();
+    let look_f = into_f.clone();
+    *hook.lock().unwrap() = Some(Box::new(move |id: &ObjectId| {
+        if id.hash != failing_blob {
+            return None;
+        }
+        let leaf = read_in(&look_base, &look_f, "f").ok();
+        *seen_in_hook.lock().unwrap() = Some((leaf, None));
+        Some(StoreError::Unavailable(io::ErrorKind::Other))
+    }));
+
+    let outcome = engine.restore(&id, &only_vault(&root)).await;
+    let at_failure = seen.lock().unwrap().clone();
+    if at_failure != Some((Some(b"x".to_vec()), None)) {
+        problems.push(format!(
+            "raiz longa falha: na hora da falha o primeiro arquivo devia existir: {at_failure:?}"
+        ));
+    }
+    let expected = Err(EngineError::Store(StoreError::Unavailable(
+        io::ErrorKind::Other,
+    )));
+    if outcome != expected {
+        problems.push(format!(
+            "raiz longa falha: desfecho {outcome:?}, esperado {expected:?}"
+        ));
+    }
+    let entries = list_in(&tmp.0, &parent_names).unwrap_or_default();
+    if entries != ["keep"] {
+        problems.push(format!(
+            "raiz longa falha: o pai tem {entries:?}, esperado só [keep] (a raiz criada devia sumir)"
+        ));
+    }
+    if read_in(&tmp.0, &parent_names, "keep").ok().as_deref() != Some(b"k".as_slice()) {
+        problems.push("raiz longa falha: o sentinela mudou ou sumiu".to_string());
+    }
+    let wiped = std::env::set_current_dir(&tmp.0)
+        .and_then(|()| wipe_here())
+        .is_ok();
+    if !wiped {
+        problems.push("raiz longa falha: a limpeza falhou".to_string());
+    }
+    problems
+}
+
+/// O caminho da raiz pode passar por um link (como o caminho único de antes seguia): a raiz
+/// existente vazia e a raiz a criar, as duas por `tmp/link/...`, restauram no destino real.
+async fn a_symlink_in_the_root_path_is_followed_as_before() -> Vec<String> {
+    let mut problems = Vec::new();
+    let tmp = Tmp::new();
+    let real = tmp.0.join("real");
+    let link = tmp.0.join("link");
+    let setup_ok = fs::create_dir(&real).is_ok()
+        && fs::create_dir(real.join("existing")).is_ok()
+        && std::os::unix::fs::symlink(&real, &link).is_ok();
+    if !setup_ok {
+        return vec!["link na raiz: cenário não montou".to_string()];
+    }
+    let vault = tmp.0.join("vault");
+    let source_ok = (|| -> io::Result<()> {
+        fs::create_dir(&vault)?;
+        fs::create_dir_all(vault.join("a"))?;
+        fs::write(vault.join("a/f"), b"x")?;
+        fs::write(vault.join("top"), b"y")
+    })()
+    .is_ok();
+    let store = DiskStore::open(tmp.0.join("store")).unwrap();
+    let keys = EpochKeys::derive(&VaultKey::from_bytes([3u8; 32]), 1);
+    let engine = Engine::new(store, keys, "p").unwrap();
+    let snapshot = if source_ok {
+        engine.snapshot(&only_vault(&vault), 1).await.ok()
+    } else {
+        None
+    };
+    let Some(Snapshot::Created { id, .. }) = snapshot else {
+        return vec!["link na raiz: origem não montou ou snapshot falhou".to_string()];
+    };
+    for name in ["existing", "newroot"] {
+        let root = link.join(name);
+        let outcome = engine.restore(&id, &only_vault(&root)).await;
+        if outcome
+            != Ok(Restored {
+                files: 2,
+                skipped: 0,
+            })
+        {
+            problems.push(format!("link na raiz ({name}): desfecho {outcome:?}"));
+        }
+        let dest = real.join(name);
+        let top = fs::read(dest.join("top")).ok();
+        let leaf = fs::read(dest.join("a/f")).ok();
+        if top.as_deref() != Some(b"y".as_slice()) || leaf.as_deref() != Some(b"x".as_slice()) {
+            problems.push(format!(
+                "link na raiz ({name}): destino real tem top={top:?} a/f={leaf:?}"
+            ));
+        }
+    }
+    if fs::read_link(&link).ok().as_deref() != Some(real.as_path()) {
+        problems.push("link na raiz: o link da pessoa mudou".to_string());
+    }
+    problems
+}
+
+/// Ancestral do caminho da raiz sem permissão de leitura (0311: escrita e busca para o dono):
+/// como o caminho único de antes, abrir, criar e restaurar só exigem busca nos ancestrais; a
+/// raiz existente vazia e a raiz a criar restauram os dois arquivos. Só distingue fora de root
+/// (o CI é runner não-root).
+async fn a_root_under_an_ancestor_without_read_permission_works() -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut problems = Vec::new();
+    let tmp = Tmp::new();
+    let blocked = tmp.0.join("blocked");
+    let setup = (|| -> io::Result<()> {
+        fs::create_dir(&blocked)?;
+        fs::create_dir(blocked.join("existing"))?;
+        fs::write(blocked.join("keep"), b"k")?;
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o311))
+    })()
+    .is_ok();
+    if !setup {
+        return vec!["sem leitura: cenário não montou".to_string()];
+    }
+    let id = match short_source_vault(&tmp).await {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755));
+            return vec![format!("sem leitura: {e}")];
+        }
+    };
+    let store = DiskStore::open(tmp.0.join("store")).unwrap();
+    let keys = EpochKeys::derive(&VaultKey::from_bytes([3u8; 32]), 1);
+    let engine = Engine::new(store, keys, "p").unwrap();
+    for name in ["existing", "created"] {
+        let root = blocked.join(name);
+        let outcome = engine.restore(&id, &only_vault(&root)).await;
+        if outcome
+            != Ok(Restored {
+                files: 2,
+                skipped: 0,
+            })
+        {
+            problems.push(format!("sem leitura ({name}): desfecho {outcome:?}"));
+        }
+        let top = fs::read(blocked.join(name).join("top")).ok();
+        let leaf = fs::read(blocked.join(name).join("a/f")).ok();
+        if top.as_deref() != Some(b"y".as_slice()) || leaf.as_deref() != Some(b"x".as_slice()) {
+            problems.push(format!(
+                "sem leitura ({name}): destino tem top={top:?} a/f={leaf:?}"
+            ));
+        }
+    }
+    if fs::read(blocked.join("keep")).ok().as_deref() != Some(b"k".as_slice()) {
+        problems.push("sem leitura: o sentinela mudou".to_string());
+    }
+    let _ = fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755));
+    problems
+}
+
 async fn run_scenarios() -> Vec<String> {
     let mut problems = midway_failure_removes_the_deep_tree().await;
     problems.extend(a_link_or_a_file_where_a_folder_goes_is_refused("link", plant_link).await);
     problems.extend(a_link_or_a_file_where_a_folder_goes_is_refused("file", plant_file).await);
+    problems.extend(a_missing_long_root_is_created_and_restored().await);
+    problems.extend(a_missing_long_root_is_removed_when_a_blob_fails().await);
+    problems.extend(a_symlink_in_the_root_path_is_followed_as_before().await);
+    problems.extend(a_root_under_an_ancestor_without_read_permission_works().await);
     problems
 }
+
+// ---- placar das linhas (mantido abaixo de run_scenarios por ordem do arquivo) ----
 
 async fn run_all() -> Vec<Row> {
     let cases = [
@@ -759,8 +1079,8 @@ fn restore_into_a_long_destination_keeps_what_existed_and_restores_what_it_can()
          {lost:#?}"
     );
 
-    // o desfecho esperado: restaura os dois arquivos enquanto a raiz cabe num caminho (4095), por
-    // mais fundo que seja o arquivo; acima disso recusa com `Io(InvalidFilename)` e nada escreve
+    // o desfecho esperado: restaura os dois arquivos e os lê por descida em todos os casos,
+    // inclusive nas raízes de 4096 e 4200 bytes
     let wrong: Vec<&String> = rows
         .iter()
         .zip(&table)
@@ -770,8 +1090,8 @@ fn restore_into_a_long_destination_keeps_what_existed_and_restores_what_it_can()
     assert!(
         wrong.is_empty(),
         "P-45 (3): `restore` tem de restaurar `top` e `f` (2 arquivos) e lê-los por descida, \
-         qualquer que seja o comprimento do caminho absoluto do ARQUIVO (a raiz até 4095 bytes); \
-         raiz com 4096 ou mais recusa com `Io(InvalidFilename)`. Não use #[ignore]. \
+         qualquer que seja o comprimento do caminho absoluto do ARQUIVO ou da RAIZ (até 4200 \
+         bytes). Não use #[ignore]. \
          Resultado diferente do esperado: {wrong:#?}"
     );
 

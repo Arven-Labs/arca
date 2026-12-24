@@ -10,7 +10,7 @@ use crate::apply::{
     Item, Kind, Planned, Undo,
 };
 use crate::crypto::{open, seal, EpochKeys, VaultKey};
-use crate::dirfd::{Folder, FolderLock, OpenError};
+use crate::dirfd::{create_root_dir, remove_root_dir, Folder, FolderLock, OpenError};
 use crate::disk::{create_private_dir, write_atomic};
 use crate::envelope::Header;
 use crate::error::Error;
@@ -2320,7 +2320,7 @@ impl<S: BlobStore> Engine<S> {
                     created.roots.push(root.clone());
                 }
                 let root = root.clone();
-                run(move || create_private_dir(&root).map_err(io_error)).await?;
+                run(move || create_root_dir(&root).map_err(io_error)).await?;
             }
             let roots: Vec<PathBuf> = touched.iter().map(|(root, _)| root.clone()).collect();
             locks = run(move || lock_roots(&roots)).await?;
@@ -2820,7 +2820,28 @@ fn dedupe(mut candidates: Vec<Candidate>, skipped: &mut Vec<Skipped>) -> Vec<Can
     kept
 }
 
-/// A pasta de destino tem de não existir ou estar vazia. Devolve se ela já existia.
+/// A pasta de destino tem de não existir ou estar vazia. Devolve se ela já existia. No Unix
+/// abre a pasta como `Folder` (componente a componente, o caminho absoluto pode passar do
+/// `PATH_MAX`) e lê a listagem pelo descritor.
+#[cfg(unix)]
+fn check_target(root: &Path) -> Result<bool, EngineError> {
+    match Folder::open_beneath(root, Path::new("")) {
+        Ok(folder) => match folder.is_empty() {
+            Ok(true) => Ok(true),
+            // ocupada ou erro ao listar, como o `Some(_)` do `read_dir().next()` de antes
+            Ok(false) | Err(_) => Err(EngineError::TargetNotEmpty),
+        },
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotADirectory => {
+            Err(EngineError::TargetNotEmpty)
+        }
+        Err(OpenError::Io(e)) => Err(io_error(e)),
+        Err(OpenError::NotAFolder) => Err(EngineError::TargetNotEmpty),
+    }
+}
+
+/// Fora do Unix a pasta de destino continua aberta pelo caminho, como antes.
+#[cfg(not(unix))]
 fn check_target(root: &Path) -> Result<bool, EngineError> {
     match fs::read_dir(root) {
         Ok(mut entries) => match entries.next() {
@@ -2849,8 +2870,9 @@ struct Created {
 
 /// Desfaz uma restauração que falhou: o que há dentro das raízes, do último criado para o
 /// primeiro (`undo_all`: arquivo por `unlink`, pasta por `rmdir`, os dois pela pasta-pai aberta
-/// descendo da raiz sem seguir link), depois as raízes criadas por caminho (`remove_dir`). Só
-/// remove pasta **vazia**: se a pessoa pôs algo dentro, a pasta e o conteúdo ficam.
+/// descendo da raiz sem seguir link), depois as raízes criadas (`remove_root_dir`: abre a
+/// pasta-pai componente a componente e `unlinkat(AT_REMOVEDIR)` no nome da raiz). Só remove
+/// pasta **vazia**: se a pessoa pôs algo dentro, a pasta e o conteúdo ficam.
 ///
 /// Se a pasta-pai não abre (sumiu, virou link ou arquivo), o `undo_all` de `apply.rs` não apaga o
 /// arquivo (fica) e, para uma pasta, cai em `fs::remove_dir(path)` por caminho absoluto, que
@@ -2858,7 +2880,7 @@ struct Created {
 fn undo_restore(created: Created) {
     let _ = undo_all(created.steps);
     for root in &created.roots {
-        let _ = fs::remove_dir(root);
+        let _ = remove_root_dir(root);
     }
 }
 
