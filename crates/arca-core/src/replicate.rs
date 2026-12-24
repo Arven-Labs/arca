@@ -453,15 +453,9 @@ where
                 // rodada e não gasta (P-32)
                 Ok(Fetched::Corrupt { read }) => {
                     report.corrupt.push(id);
-                    if kind == ObjectKind::Blob {
-                        if !spend(&mut spent_bytes, read, max_bytes) {
-                            stop_at_limit(&mut report, kind, Limit::Bytes);
-                            break;
-                        }
-                        if !spend_object(&mut spent_objects, max_objects) {
-                            stop_at_limit(&mut report, kind, Limit::Objects);
-                            break;
-                        }
+                    if kind == ObjectKind::Blob && !spend(&mut spent_bytes, read, max_bytes) {
+                        stop_at_limit(&mut report, kind, Limit::Bytes);
+                        break;
                     }
                 }
                 // inalcançável com os backends do repo (disco, S3, `HubStore`: nenhum devolve
