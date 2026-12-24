@@ -126,10 +126,11 @@ pub(crate) enum Origin {
     /// retém os manifests; um manifest sem permissão fica `unreadable` e não retém os outros,
     /// como diz `ReplicateReport::unreadable`.
     Local,
-    /// Origem remota (`Engine::pull`, para qualquer `R: BlobStore`): `PermissionDenied` é a
-    /// recusa de autenticação do hub (`401` depois do refresh, `403`, `410`) e recusa a rodada
-    /// inteira. Vale também para `S3Store` (um `403` de um objeto aborta) e para um `pull` com
-    /// `DiskStore` (um arquivo sem permissão aborta): limite registrado no P-53 (d).
+    /// Origem remota (`Engine::pull` e `Engine::verify`, para qualquer `R: BlobStore`):
+    /// `PermissionDenied` é a recusa de autenticação do hub (`401` depois do refresh, `403`,
+    /// `410`) e recusa a rodada inteira. Vale também para `S3Store` (um `403` de um objeto
+    /// aborta) e para um `pull` ou `verify` com `DiskStore` (um arquivo sem permissão aborta):
+    /// limite registrado no P-53 (d).
     Remote,
 }
 
@@ -139,8 +140,9 @@ pub(crate) enum Origin {
 /// `Retry-After` ≤ 60 s; qualquer backend que devolva esse kind também aborta) em qualquer
 /// origem; e `PermissionDenied` só quando a origem é remota (recusa de autenticação do hub:
 /// `401` depois do refresh, `403`, `410`). Os demais `Unavailable` são falha daquele objeto e
-/// seguem por objeto (P-32: um objeto ilegível não trava o lote; P-53 (d)).
-fn refusal_aborts(error: &StoreError, origin: Origin) -> bool {
+/// seguem por objeto (P-32: um objeto ilegível não trava o lote; P-53 (d)). `Engine::pull` e
+/// `Engine::verify` usam `Origin::Remote`.
+pub(crate) fn refusal_aborts(error: &StoreError, origin: Origin) -> bool {
     match error {
         StoreError::Unavailable(io::ErrorKind::WouldBlock) => true,
         StoreError::Unavailable(io::ErrorKind::PermissionDenied) => origin == Origin::Remote,
