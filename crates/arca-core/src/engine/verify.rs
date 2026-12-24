@@ -125,7 +125,7 @@ impl<S: BlobStore> Engine<S> {
                         Ok(None) => report.missing.push(*id),
                         Err(StoreError::Corrupt) => report.corrupt.push(*id),
                         Err(e @ StoreError::Unavailable(_))
-                            if refusal_aborts(&e, Origin::Remote) =>
+                            if refusal_aborts(&e, Origin::Local) =>
                         {
                             return Err(e.into());
                         }
