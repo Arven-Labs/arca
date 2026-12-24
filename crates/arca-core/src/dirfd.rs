@@ -215,7 +215,7 @@ mod imp {
     /// `/` (absoluto) ou do diretório atual (relativo): o caminho absoluto pode passar do
     /// `PATH_MAX`. Componente que já existe segue link, como o `create_dir_all` de antes; o que
     /// falta nasce com `mkdirat` (`Mode::RWXU`). Pasta que já existe fica como está.
-    pub(super) fn create_root_dir(path: &Path) -> io::Result<()> {
+    pub(crate) fn create_root_dir(path: &Path) -> io::Result<()> {
         let mut fd: Option<OwnedFd> = None;
         for part in path.components() {
             match part {
@@ -252,7 +252,7 @@ mod imp {
 
     /// Remove a pasta vazia `path` pelo nome, abrindo o pai componente a componente (o caminho
     /// pode passar do `PATH_MAX`): `unlinkat(AT_REMOVEDIR)`, que não segue link no último nome.
-    pub(super) fn remove_root_dir(path: &Path) -> io::Result<()> {
+    pub(crate) fn remove_root_dir(path: &Path) -> io::Result<()> {
         let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
             return std::fs::remove_dir(path);
         };
@@ -580,12 +580,12 @@ mod imp {
 
     /// Fora do Unix o caminho continua aberto de uma vez (sem o limite de componentes do
     /// Linux tratado aqui).
-    pub(super) fn create_root_dir(path: &Path) -> io::Result<()> {
+    pub(crate) fn create_root_dir(path: &Path) -> io::Result<()> {
         create_private_dir(path)
     }
 
     /// Fora do Unix remove pelo caminho, como antes.
-    pub(super) fn remove_root_dir(path: &Path) -> io::Result<()> {
+    pub(crate) fn remove_root_dir(path: &Path) -> io::Result<()> {
         fs::remove_dir(path)
     }
 
