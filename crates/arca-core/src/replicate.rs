@@ -424,6 +424,10 @@ where
                             }
                             Verdict::Foreign(epoch) => {
                                 report.foreign_epochs.push(ForeignEpoch { epoch, id });
+                                if !spend_object(&mut spent_objects, max_objects) {
+                                    stop_at_limit(&mut report, kind, Limit::Objects);
+                                    break;
+                                }
                                 continue;
                             }
                         }
