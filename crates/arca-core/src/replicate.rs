@@ -441,7 +441,13 @@ where
                 }
                 // listado e não entregue: um blob assim pode ser citado por algum manifest, e
                 // `blob_gap` o lê na volta dos manifests
-                Ok(Fetched::Absent) if kind == ObjectKind::Blob => report.missing.push(id),
+                Ok(Fetched::Absent) if kind == ObjectKind::Blob => {
+                    report.missing.push(id);
+                    if !spend_object(&mut spent_objects, max_objects) {
+                        stop_at_limit(&mut report, kind, Limit::Objects);
+                        break;
+                    }
+                }
                 // manifest que sumiu entre o `list` e o `get` (ou que a origem só listou): fica
                 // acusado em `missing`, sem reter os outros nem ligar `manifests_withheld`; a
                 // próxima rodada só o pega se a ausência for transitória (origem que lista e
