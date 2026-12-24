@@ -216,34 +216,7 @@ mod imp {
     /// componente segue link como o caminho único de antes seguia.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn open_base(base: &Path) -> Result<OwnedFd, OpenError> {
-        let parts: Vec<Component> = base
-            .components()
-            .filter(|p| !matches!(p, Component::CurDir))
-            .collect();
-        let err = |e: Errno| OpenError::Io(e.into());
-        let Some((last, heads)) = parts.split_last() else {
-            // vazio (`""`) ou `.`: mantém o erro/abertura de antes
-            return openat(CWD, base, DIR, Mode::empty()).map_err(err);
-        };
-        let mut fd: Option<OwnedFd> = None;
-        for part in heads {
-            fd = Some(match part {
-                Component::RootDir => openat(CWD, "/", WALK, Mode::empty()).map_err(err)?,
-                Component::ParentDir => at(&fd, OsStr::new(".."), WALK).map_err(err)?,
-                Component::Normal(name) => at(&fd, name, WALK).map_err(err)?,
-                Component::CurDir => continue,
-                Component::Prefix(_) => {
-                    return Err(OpenError::Io(io::ErrorKind::InvalidInput.into()))
-                }
-            });
-        }
-        match last {
-            Component::RootDir => openat(CWD, "/", DIR, Mode::empty()).map_err(err),
-            Component::ParentDir => at(&fd, OsStr::new(".."), DIR).map_err(err),
-            Component::Normal(name) => at(&fd, name, DIR).map_err(err),
-            Component::CurDir => openat(CWD, base, DIR, Mode::empty()).map_err(err),
-            Component::Prefix(_) => Err(OpenError::Io(io::ErrorKind::InvalidInput.into())),
-        }
+        openat(CWD, base, DIR, Mode::empty()).map_err(|e| OpenError::Io(e.into()))
     }
 
     /// Fora do Linux/Android: caminho único, como antes.
