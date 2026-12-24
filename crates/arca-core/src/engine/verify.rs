@@ -11,6 +11,7 @@
 
 use super::{Engine, EngineError, Loaded};
 use crate::object::{ObjectId, ObjectKind};
+use crate::replicate::{refusal_aborts, Origin};
 use crate::store::{verified_get, BlobStore, StoreError};
 use std::collections::{BTreeSet, HashSet};
 
@@ -42,6 +43,8 @@ pub struct VerifyReport {
     /// Blobs lidos na amostra cujos bytes não têm o hash do id.
     pub corrupt: Vec<ObjectId>,
     /// Blobs cuja checagem falhou por erro de armazenamento (rede, quota): tentar de novo.
+    /// Recusa sistêmica (`WouldBlock`, ou `PermissionDenied`, tratado como origem remota como no
+    /// `pull`) não vira `unreadable`: a rodada devolve `Err` (P-53 (d)).
     pub unreadable: Vec<ObjectId>,
     /// Quantos blobs a janela da amostra tentou ler (0 em `Presence`).
     pub sampled: usize,
@@ -62,7 +65,9 @@ pub struct RestoreCheck {
 
 impl<S: BlobStore> Engine<S> {
     /// Ver `VerifyMode`. `Unavailable` ao listar ou abrir os manifests é `Err` (tentar de
-    /// novo); numa checagem de blob vira `unreadable` e a rodada segue.
+    /// novo); numa checagem de blob vira `unreadable` e a rodada segue, exceto a recusa sistêmica
+    /// (`refusal_aborts` com `Origin::Remote`: `WouldBlock` em qualquer store e `PermissionDenied`
+    /// tratado como origem remota, como no `pull`), que aborta a rodada com `Err` (P-53 (d)).
     pub async fn verify(&self, mode: VerifyMode) -> Result<VerifyReport, EngineError> {
         let Loaded {
             readable, rejected, ..
@@ -94,6 +99,9 @@ impl<S: BlobStore> Engine<S> {
                     present.insert(*id);
                 }
                 Ok(false) => report.missing.push(*id),
+                Err(e @ StoreError::Unavailable(_)) if refusal_aborts(&e, Origin::Remote) => {
+                    return Err(e.into());
+                }
                 Err(StoreError::Unavailable(_)) => report.unreadable.push(*id),
                 Err(e) => return Err(e.into()),
             }
@@ -114,6 +122,11 @@ impl<S: BlobStore> Engine<S> {
                         Ok(Some(_)) => {}
                         Ok(None) => report.missing.push(*id),
                         Err(StoreError::Corrupt) => report.corrupt.push(*id),
+                        Err(e @ StoreError::Unavailable(_))
+                            if refusal_aborts(&e, Origin::Remote) =>
+                        {
+                            return Err(e.into());
+                        }
                         Err(StoreError::Unavailable(_)) => report.unreadable.push(*id),
                         Err(e) => return Err(e.into()),
                     }

@@ -140,7 +140,7 @@ pub(crate) enum Origin {
 /// origem; e `PermissionDenied` só quando a origem é remota (recusa de autenticação do hub:
 /// `401` depois do refresh, `403`, `410`). Os demais `Unavailable` são falha daquele objeto e
 /// seguem por objeto (P-32: um objeto ilegível não trava o lote; P-53 (d)).
-fn refusal_aborts(error: &StoreError, origin: Origin) -> bool {
+pub(crate) fn refusal_aborts(error: &StoreError, origin: Origin) -> bool {
     match error {
         StoreError::Unavailable(io::ErrorKind::WouldBlock) => true,
         StoreError::Unavailable(io::ErrorKind::PermissionDenied) => origin == Origin::Remote,
