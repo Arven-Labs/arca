@@ -307,9 +307,8 @@ mod imp {
         let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
             return std::fs::remove_dir(path);
         };
-        let dir = open_path_walking(parent)?;
-        unlinkat(&dir, name, AtFlags::REMOVEDIR)?;
-        Ok(())
+        let _ = (name, open_path_walking(parent)?);
+        std::fs::remove_dir(path)
     }
 
     /// Fora do Linux/Android: remove pelo caminho, como antes.
