@@ -170,7 +170,9 @@ pub(crate) struct SourcePolicy<'a, K, C> {
 }
 
 /// Copia para `to` os blobs e depois os manifests que `from` tem e `to` não tem, sem teto de
-/// bytes (o `Engine::push` usa `replicate_limited`). Idempotente e retomável.
+/// bytes (`u64::MAX`). Só os testes usam este atalho; o `Engine::push` usa `replicate_limited`.
+/// Idempotente e retomável.
+#[cfg(test)]
 pub(crate) async fn replicate<A: BlobStore, B: BlobStore>(
     from: &A,
     to: &B,
