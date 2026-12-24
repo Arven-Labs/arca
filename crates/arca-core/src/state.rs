@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const STATE_VERSION: u8 = 1;
 /// O arquivo tem uns 120 bytes; acima disto não é nosso.
@@ -105,16 +106,16 @@ pub(crate) fn lock(state: &Path) -> Result<FolderLock, EngineError> {
 /// um armazenamento que perdeu tudo é exatamente o que a proteção existe para pegar.
 pub(crate) fn satisfied(
     state: &DeviceState,
-    graph: &[(ObjectId, Manifest)],
+    graph: &[(ObjectId, Arc<Manifest>)],
     tips: &[ObjectId],
 ) -> bool {
     let index = index_of(graph);
     tips.iter().any(|tip| descends_in(state, &index, tip))
 }
 
-type Index<'a> = HashMap<[u8; 32], &'a (ObjectId, Manifest)>;
+type Index<'a> = HashMap<[u8; 32], &'a (ObjectId, Arc<Manifest>)>;
 
-fn index_of(graph: &[(ObjectId, Manifest)]) -> Index<'_> {
+fn index_of(graph: &[(ObjectId, Arc<Manifest>)]) -> Index<'_> {
     graph.iter().map(|entry| (entry.0.hash, entry)).collect()
 }
 
@@ -126,7 +127,11 @@ fn index_of(graph: &[(ObjectId, Manifest)]) -> Index<'_> {
 /// - o último aceito é uma fusão **equivalente** (ADR 0014) a um manifest que `id` alcança:
 ///   a regra de colapso escolhe a gêmea de menor hash como ponta, e o dispositivo pode ter
 ///   aceito a de maior hash.
-pub(crate) fn descends(state: &DeviceState, graph: &[(ObjectId, Manifest)], id: &ObjectId) -> bool {
+pub(crate) fn descends(
+    state: &DeviceState,
+    graph: &[(ObjectId, Arc<Manifest>)],
+    id: &ObjectId,
+) -> bool {
     descends_in(state, &index_of(graph), id)
 }
 

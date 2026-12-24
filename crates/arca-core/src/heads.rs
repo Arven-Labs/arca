@@ -5,6 +5,7 @@
 use crate::manifest::Manifest;
 use crate::object::ObjectId;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// Um manifest já verificado e decifrado, com o id que ele tem no armazenamento.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,34 +24,79 @@ pub struct Head {
 /// enquanto nenhum membro for citado; se alguém construir sobre **qualquer** membro, o grupo
 /// inteiro fica coberto. Só vale para manifests com `merged_from`; dois snapshots comuns
 /// iguais seguem como duas pontas (divergência real).
-pub fn tips(mut manifests: Vec<(ObjectId, Manifest)>) -> Vec<Head> {
-    let cited: HashSet<[u8; 32]> = manifests
-        .iter()
-        .flat_map(|(_, m)| m.base_version.iter().chain(&m.merged_from))
-        .map(|hash| hash.0)
-        .collect();
-    // por hash crescente: o primeiro de cada grupo é o de menor hash
-    manifests.sort_by_key(|(id, _)| id.hash);
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    for (i, (_, manifest)) in manifests.iter().enumerate() {
-        let twin = groups
-            .iter_mut()
-            .find(|group| equivalent_merges(&manifests[group[0]].1, manifest));
-        match twin {
-            Some(group) => group.push(i),
-            None => groups.push(vec![i]),
-        }
-    }
-    let mut heads: Vec<Head> = groups
+pub fn tips(manifests: Vec<(ObjectId, Manifest)>) -> Vec<Head> {
+    let indices = head_indices(&manifests);
+    let mut heads: Vec<Head> = indices
         .into_iter()
-        .filter(|group| !group.iter().any(|i| cited.contains(&manifests[*i].0.hash)))
-        .map(|group| {
-            let (id, manifest) = manifests[group[0]].clone();
+        .map(|i| {
+            let (id, manifest) = manifests[i].clone();
             Head { id, manifest }
         })
         .collect();
     heads.sort_by_key(|h| (h.manifest.counter, h.id.hash));
     heads
+}
+
+/// Como `tips`, mas sobre o grafo de manifests já abertos compartilhados (`Arc`, P-45 (1b)):
+/// clona só os manifests das pontas, nunca o grafo inteiro.
+pub(crate) fn tips_ref(manifests: &[(ObjectId, Arc<Manifest>)]) -> Vec<Head> {
+    let indices = head_indices(manifests);
+    let mut heads: Vec<Head> = indices
+        .into_iter()
+        .map(|i| Head {
+            id: manifests[i].0,
+            manifest: (*manifests[i].1).clone(),
+        })
+        .collect();
+    heads.sort_by_key(|h| (h.manifest.counter, h.id.hash));
+    heads
+}
+
+trait AsManifest {
+    fn as_manifest(&self) -> &Manifest;
+}
+
+impl AsManifest for Manifest {
+    fn as_manifest(&self) -> &Manifest {
+        self
+    }
+}
+
+impl AsManifest for Arc<Manifest> {
+    fn as_manifest(&self) -> &Manifest {
+        &**self
+    }
+}
+
+/// Índices (em `manifests`) das pontas, sem clonar manifest nenhum.
+fn head_indices<M: AsManifest>(manifests: &[(ObjectId, M)]) -> Vec<usize> {
+    let cited: HashSet<[u8; 32]> = manifests
+        .iter()
+        .flat_map(|(_, m)| {
+            let m = m.as_manifest();
+            m.base_version.iter().chain(&m.merged_from)
+        })
+        .map(|hash| hash.0)
+        .collect();
+    // por hash crescente: o primeiro de cada grupo é o de menor hash
+    let mut order: Vec<usize> = (0..manifests.len()).collect();
+    order.sort_by_key(|&i| manifests[i].0.hash);
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for &i in &order {
+        let manifest = manifests[i].1.as_manifest();
+        let twin = groups
+            .iter_mut()
+            .find(|group| equivalent_merges(manifests[group[0]].1.as_manifest(), manifest));
+        match twin {
+            Some(group) => group.push(i),
+            None => groups.push(vec![i]),
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|group| !group.iter().any(|i| cited.contains(&manifests[*i].0.hash)))
+        .map(|group| group[0])
+        .collect()
 }
 
 /// Mesmos pais (`base_version` e o conjunto de `merged_from`), mesma época e mesmos `files`,
