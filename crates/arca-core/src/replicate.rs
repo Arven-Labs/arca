@@ -1702,9 +1702,12 @@ mod tests {
         let from = disk(&tmp, "origem");
         put_all(&from, &[blob.clone(), manifest.clone()]).await;
 
-        // blob: os dois tetos impedem o único blob; o de bytes é conferido primeiro
+        // blob: os dois tetos impedem o único blob; o de bytes é conferido primeiro (origem só
+        // com o blob, para a classificação de manifests não ter nada por ler)
+        let only_blob = disk(&tmp, "origem-so-blob");
+        only_blob.put(&blob.0, &blob.1).await.unwrap();
         let to = disk(&tmp, "destino-blob");
-        let report = budgeted_with(&from, &to, blob_len - 1, 0).await;
+        let report = budgeted_with(&only_blob, &to, blob_len - 1, 0).await;
         assert_eq!(
             (
                 report.copied,
@@ -1715,7 +1718,7 @@ mod tests {
             (0, true, false, true)
         );
         let to = disk(&tmp, "destino-blob-objetos");
-        let report = budgeted_with(&from, &to, u64::MAX, 0).await;
+        let report = budgeted_with(&only_blob, &to, u64::MAX, 0).await;
         assert_eq!(
             (
                 report.copied,
