@@ -922,7 +922,7 @@ impl<S: BlobStore> Engine<S> {
             known: &known,
             classify: &classify,
             origin: Origin::Remote,
-            classify_foreign: true,
+            classify_foreign: false,
         };
         let report = replicate_budgeted(
             remote,
