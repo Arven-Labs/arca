@@ -476,7 +476,7 @@ where
                         stop_at_limit(&mut report, kind, Limit::Bytes);
                         break;
                     }
-                    if kind == ObjectKind::Blob && !spend_object(&mut spent_objects, max_objects) {
+                    if !spend_object(&mut spent_objects, max_objects) {
                         stop_at_limit(&mut report, kind, Limit::Objects);
                         break;
                     }
