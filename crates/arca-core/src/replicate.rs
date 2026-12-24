@@ -336,9 +336,7 @@ where
         if kind == ObjectKind::Manifest && blob_gap {
             report.manifests_withheld = true;
             // nada é gravado, mas uma rotação não pode ficar escondida atrás de um blob ruim
-            if policy.classify_foreign {
-                classify_foreign(from, ids, &have, policy, budget, &mut report).await?;
-            }
+            classify_foreign(from, ids, &have, policy, budget, &mut report).await?;
             break;
         }
         let mut seen = HashSet::new();
