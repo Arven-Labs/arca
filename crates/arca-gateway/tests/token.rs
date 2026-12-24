@@ -791,8 +791,19 @@ fn gateway_config_rejects_small_order_public_key() {
         ENV_S3_ACCESS_KEY_ID, ENV_S3_BUCKET, ENV_S3_ENDPOINT, ENV_S3_REGION,
         ENV_S3_SECRET_ACCESS_KEY, ENV_TOKEN_AUD, ENV_TOKEN_ISS, ENV_TOKEN_KEYS,
     };
-    // Par válido de `config.rs` (aceito pela config, fora da denylist de PUB1/PUB2).
-    const VALID_PUB_HEX: &str = "3f8664789b21e5d54cab1433dbaa008fa6e92489023ae27db3b3b878a124c239";
+    // Pública efêmera (sem privada conhecida no histórico): a config a aceita, fora da denylist
+    // de PUB1/PUB2. Não é o antigo par fixo de `config.rs` (P-54, Sessão 233).
+    let valid_pub: String = {
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        pair.public_key()
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
     let parse = |entries: String| -> Result<GatewayConfig, GatewayConfigError> {
         let map: HashMap<&'static str, String> = [
             (ENV_LISTEN, "127.0.0.1:8443".to_string()),
@@ -819,7 +830,7 @@ fn gateway_config_rejects_small_order_public_key() {
     let mut wrong = Vec::new();
     // Controle positivo: o mesmo caminho aceita uma chave válida, então a recusa abaixo não é
     // "qualquer entrada vira InvalidTokenConfig".
-    if let Err(err) = parse(format!("[{}]", entry("k1", VALID_PUB_HEX))) {
+    if let Err(err) = parse(format!("[{}]", entry("k1", &valid_pub))) {
         wrong.push(format!("controle válido: {err:?}"));
     }
     for hex in SMALL_ORDER_KEYS {
@@ -828,8 +839,8 @@ fn gateway_config_rejects_small_order_public_key() {
             other => wrong.push(format!("{hex}: {other:?}")),
         }
         for entries in [
-            format!("[{},{}]", entry("k1", VALID_PUB_HEX), entry("k2", hex)),
-            format!("[{},{}]", entry("k1", hex), entry("k2", VALID_PUB_HEX)),
+            format!("[{},{}]", entry("k1", &valid_pub), entry("k2", hex)),
+            format!("[{},{}]", entry("k1", hex), entry("k2", &valid_pub)),
         ] {
             match parse(entries) {
                 Err(GatewayConfigError::InvalidTokenConfig) => {}

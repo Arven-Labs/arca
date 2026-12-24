@@ -268,12 +268,30 @@ mod tests {
 
     const PUB1_HEX: &str = "a1037dc94fb551c60fe40fb77c4b8f92c554f952026e9339094c5819024c3192";
     const PUB2_HEX: &str = "e2c75b9e22b7fee576b30b93572deb302e1a10573aaf5b72e5baa83f045697d1";
-    /// Par Ed25519 próprio destes testes (gerado com `openssl`), fora das duas chaves
-    /// públicas de teste que a configuração recusa (P-54). Também é público: o limite está no
-    /// P-54 (não usar em configuração real).
-    const TEST_PUB_HEX: &str = "3f8664789b21e5d54cab1433dbaa008fa6e92489023ae27db3b3b878a124c239";
-    const TEST_PRIV: &str = "302e020100300506032b657004220420652057941e4f447cfcb93e5c5345ca539f4663bd02b8ace69366b6f57a26aad9";
     const SUB: &str = "0190f3a2-7c1b-7d2e-8a3f-4b5c6d7e8f90";
+
+    /// Par Ed25519 efêmero dos testes: a privada só existe em memória (PKCS#8 DER) e nunca vai
+    /// para o repo (P-54). A pública sai em hex minúsculo (64 caracteres).
+    struct TestKey {
+        pkcs8: Vec<u8>,
+        pub_hex: String,
+    }
+
+    fn ephemeral_test_key() -> TestKey {
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).expect("gerar par");
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("abrir par");
+        TestKey {
+            pkcs8: pkcs8.as_ref().to_vec(),
+            pub_hex: pair
+                .public_key()
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        }
+    }
 
     fn unhex(text: &str) -> Vec<u8> {
         let digit = |c: u8| match c {
@@ -305,16 +323,13 @@ mod tests {
         None
     }
 
-    fn valid_map() -> HashMap<&'static str, String> {
+    fn valid_map(pub_hex: &str) -> HashMap<&'static str, String> {
         [
             (ENV_LISTEN, "127.0.0.1:8443".to_string()),
             (ENV_LEDGER_PATH, "/tmp/arca-ledger.sqlite".to_string()),
             (ENV_TOKEN_ISS, "https://arven.example".to_string()),
             (ENV_TOKEN_AUD, "arca-backup-staging".to_string()),
-            (
-                ENV_TOKEN_KEYS,
-                format!("[{}]", key_entry("k1", TEST_PUB_HEX)),
-            ),
+            (ENV_TOKEN_KEYS, format!("[{}]", key_entry("k1", pub_hex))),
             (ENV_S3_ENDPOINT, "https://s3.example".to_string()),
             (ENV_S3_REGION, "us-west-004".to_string()),
             (ENV_S3_BUCKET, "arca-backup".to_string()),
@@ -334,7 +349,8 @@ mod tests {
 
     #[test]
     fn config_parses_valid_env_and_redacts_secrets() {
-        let map = valid_map();
+        let pair = ephemeral_test_key();
+        let map = valid_map(&pair.pub_hex);
         let cfg = parse(&map).expect("config válida");
         assert_eq!(cfg.listen, "127.0.0.1:8443".parse().unwrap());
         assert_eq!(cfg.ledger_path, PathBuf::from("/tmp/arca-ledger.sqlite"));
@@ -346,11 +362,11 @@ mod tests {
         assert!(!debug.contains("segredo-super-secreto"));
         assert!(!debug.contains("access"));
         // A chave privada não vive na config; o verificador aceita um token assinado com ela.
-        let token = sign(TEST_PRIV);
+        let token = sign(&pair.pkcs8);
         assert!(cfg.verifier.verify(&token, 1_800_000_000).is_ok());
     }
 
-    fn sign(priv_hex: &str) -> String {
+    fn sign(pkcs8: &[u8]) -> String {
         use jsonwebtoken::{Algorithm, EncodingKey};
         use serde_json::json;
         let header = json!({"alg":"EdDSA","typ":TOKEN_TYP,"kid":"k1"});
@@ -367,13 +383,14 @@ mod tests {
         let h = URL_SAFE_NO_PAD.encode(header.to_string().as_bytes());
         let p = URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
         let input = format!("{h}.{p}");
-        let key = EncodingKey::from_ed_der(&unhex(priv_hex));
+        let key = EncodingKey::from_ed_der(pkcs8);
         let sig = jsonwebtoken::crypto::sign(input.as_bytes(), &key, Algorithm::EdDSA).unwrap();
         format!("{input}.{sig}")
     }
 
     #[test]
     fn config_rejects_missing_or_invalid_settings_without_echoing_values() {
+        let pair = ephemeral_test_key();
         let mut missing = Vec::new();
         for key in [
             ENV_LISTEN,
@@ -387,7 +404,7 @@ mod tests {
             ENV_S3_ACCESS_KEY_ID,
             ENV_S3_SECRET_ACCESS_KEY,
         ] {
-            let mut map = valid_map();
+            let mut map = valid_map(&pair.pub_hex);
             map.remove(key);
             if parse(&map).is_err() {
                 missing.push(key);
@@ -426,8 +443,8 @@ mod tests {
                 ENV_TOKEN_KEYS,
                 format!(
                     "[{},{}]",
-                    key_entry("k1", TEST_PUB_HEX),
-                    key_entry("k1", TEST_PUB_HEX)
+                    key_entry("k1", &pair.pub_hex),
+                    key_entry("k1", &pair.pub_hex)
                 ),
                 ConfigError::InvalidTokenConfig,
             ),
@@ -437,7 +454,7 @@ mod tests {
                 ConfigError::InvalidTokenConfig,
             ),
         ] {
-            let mut map = valid_map();
+            let mut map = valid_map(&pair.pub_hex);
             map.insert(key, value);
             match parse(&map) {
                 Err(err) if err == expected => {}
@@ -445,7 +462,7 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "casos ruins: {bad:#?}");
-        let mut map = valid_map();
+        let mut map = valid_map(&pair.pub_hex);
         map.insert(
             ENV_S3_SECRET_ACCESS_KEY,
             "segredo-que-nao-pode-vazar".to_string(),
@@ -482,10 +499,11 @@ mod tests {
 
     #[test]
     fn config_rejects_the_published_test_public_keys() {
+        let pair = ephemeral_test_key();
         let mut accepted = Vec::new();
         for pub_hex in [PUB1_HEX, PUB2_HEX] {
             for kid in ["k1", "prod"] {
-                let mut map = valid_map();
+                let mut map = valid_map(&pair.pub_hex);
                 map.insert(ENV_TOKEN_KEYS, format!("[{}]", key_entry(kid, pub_hex)));
                 match parse(&map) {
                     Err(err) if err == ConfigError::InvalidTokenConfig => {
@@ -496,8 +514,11 @@ mod tests {
                     other => accepted.push(format!("{pub_hex} kid={kid}: {other:?}")),
                 }
             }
-            for (first, second) in [(TEST_PUB_HEX, pub_hex), (pub_hex, TEST_PUB_HEX)] {
-                let mut map = valid_map();
+            for (first, second) in [
+                (pair.pub_hex.as_str(), pub_hex),
+                (pub_hex, pair.pub_hex.as_str()),
+            ] {
+                let mut map = valid_map(&pair.pub_hex);
                 map.insert(
                     ENV_TOKEN_KEYS,
                     format!("[{},{}]", key_entry("k1", first), key_entry("k2", second)),
@@ -523,13 +544,14 @@ mod tests {
         // A config só decodifica a chave; não valida que os 32 bytes são um ponto Ed25519 (os
         // bytes mutados podem não ser, e isso não muda o que este teste prova). Cada posição é
         // trocada para provar que a comparação é dos 32 bytes inteiros, não de um prefixo.
+        let pair = ephemeral_test_key();
         let mut refused = Vec::new();
         for (name, published) in [("PUB1", PUB1_HEX), ("PUB2", PUB2_HEX)] {
             for position in 0..32 {
                 let mut bytes = unhex(published);
                 bytes[position] ^= 0x01;
                 let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-                let mut map = valid_map();
+                let mut map = valid_map(&pair.pub_hex);
                 map.insert(ENV_TOKEN_KEYS, format!("[{}]", key_entry("k1", &hex)));
                 if let Err(err) = parse(&map) {
                     refused.push(format!("{name} byte {position}: {err:?}"));

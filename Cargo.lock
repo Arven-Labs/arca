@@ -48,6 +48,7 @@ name = "arca-gateway"
 version = "0.0.0"
 dependencies = [
  "arca-core",
+ "aws-lc-rs",
  "base64",
  "futures-util",
  "getrandom 0.4.3",
