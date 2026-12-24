@@ -26,8 +26,8 @@ use crate::manifest::{
 use crate::merge::{common_ancestor, fit_copy_name, merge_files, reachable, Conflict, Side};
 use crate::object::{ObjectId, ObjectKind};
 use crate::replicate::{
-    replicate, replicate_budgeted, Budget, Origin, ReplicateReport, SourcePolicy, StartAt, Verdict,
-    MAX_PULL_BYTES, MAX_PUSH_BYTES,
+    replicate_budgeted, replicate_limited, Budget, Origin, ReplicateReport, SourcePolicy, StartAt,
+    Verdict, MAX_PULL_BYTES, MAX_PUSH_BYTES,
 };
 use crate::scan::{scan_class_with, Candidate, ScanFilter, Skipped, MAX_FILE_BYTES};
 use crate::seen::{Seen, MAX_SEEN};
@@ -922,6 +922,7 @@ impl<S: BlobStore> Engine<S> {
             known: &known,
             classify: &classify,
             origin: Origin::Remote,
+            classify_foreign: true,
         };
         let report = replicate_budgeted(
             remote,
@@ -970,9 +971,15 @@ impl<S: BlobStore> Engine<S> {
     /// `Origin::Local`, e segue como `unreadable`), e
     /// um manifest local listado e não entregue só aparece em `ReplicateReport::missing`, sem
     /// ligar a flag. O caminho inverso é `pull`.
+    ///
+    /// **Teto de bytes da rodada (`MAX_PUSH_BYTES`, P-45):** conta o que é **gravado** no remoto
+    /// mais os bytes de **blob corrompido** lido da origem; ao estourar, `byte_limit_reached` e
+    /// `manifests_withheld` ligam (`Ok` não é sucesso) e a próxima chamada continua do que o
+    /// remoto ainda não tem (idempotente). O objeto que não coube já foi lido e volta na rodada
+    /// seguinte. Sem teto de banda para `malformed` e `unreadable`. O push não classifica época
+    /// (`classify_foreign` não roda): os manifests retidos não são lidos só para isso.
     pub async fn push<R: BlobStore>(&self, remote: &R) -> Result<ReplicateReport, StoreError> {
-        let _ = self.push_max_bytes;
-        replicate(&self.store, remote).await
+        replicate_limited(&self.store, remote, self.push_max_bytes).await
     }
 
     /// Os conflitos das fusões que `to` alcança e `from` (o manifest que a pasta reflete; `None`

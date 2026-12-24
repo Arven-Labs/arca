@@ -56,9 +56,10 @@ pub struct ReplicateReport {
     /// ligado não é sucesso**: a rodada ficou incompleta e o consumidor não deve marcar
     /// "replicado".
     pub manifests_withheld: bool,
-    /// `true` se a rodada parou por causa do teto de bytes (`MAX_PULL_BYTES` no `Engine::pull`),
-    /// em um de dois pontos: o próximo objeto a gravar, ou um blob corrompido, não cabia no que
-    /// sobrou do teto (`manifests_withheld` liga, como descrito lá), ou a leitura de manifests
+    /// `true` se a rodada parou por causa do teto de bytes (`MAX_PULL_BYTES` no `Engine::pull`,
+    /// `MAX_PUSH_BYTES` no `Engine::push`), em um de dois pontos: o próximo objeto a gravar, ou
+    /// um blob corrompido, não cabia no que sobrou do teto (`manifests_withheld` liga, como
+    /// descrito lá), ou (só no `pull`: o `push` não classifica época) a leitura de manifests
     /// só para classificar épocas (com os manifests retidos) chegou ao orçamento e sobraram
     /// manifests por ler: a época nova entre eles pode não aparecer em `foreign_epochs` nesta
     /// rodada, e uma rodada seguinte **pode** trazê-la, sem garantia. A gravação recomeça, na
@@ -161,21 +162,34 @@ pub(crate) struct SourcePolicy<'a, K, C> {
     pub(crate) classify: &'a C,
     /// Local no `push`, remota no `pull` (ver `refusal_aborts`).
     pub(crate) origin: Origin,
+    /// `true` no `Engine::pull`: classifica os manifests retidos (`classify_foreign`). No push
+    /// (`Engine::push`/`replicate`) é `false`: não há época a classificar (o push aceita tudo) e
+    /// ler os manifests retidos só para um veredito que ninguém usa gastaria orçamento e poderia
+    /// ligar `byte_limit_reached` numa rodada que parou por blob, não pelo teto.
+    pub(crate) classify_foreign: bool,
 }
 
-/// Copia para `to` os blobs e depois os manifests que `from` tem e `to` não tem.
-/// Idempotente e retomável.
+/// Copia para `to` os blobs e depois os manifests que `from` tem e `to` não tem, sem teto de
+/// bytes (o `Engine::push` usa `replicate_limited`). Idempotente e retomável.
 pub(crate) async fn replicate<A: BlobStore, B: BlobStore>(
     from: &A,
     to: &B,
 ) -> Result<ReplicateReport, StoreError> {
-    // o push não tem teto de bytes por rodada: a origem é o disco local, já limitado por objeto.
-    // Um blob local corrompido ainda retém os manifests, e `classify_foreign` roda: sem
-    // `classify` nada é estrangeiro e sem teto nem cache nada muda, só lê os manifests à toa
-    // (o `Seen::new(0)` não guarda nada)
+    replicate_limited(from, to, u64::MAX).await
+}
+
+/// `replicate` com o teto de bytes da rodada (`Engine::push` usa `MAX_PUSH_BYTES`): a origem é
+/// local e não tem classificação de época (`classify_foreign` não roda). O teto conta o que é
+/// gravado mais os bytes de blob corrompido lido; ao estourar, `ReplicateReport::byte_limit_reached`
+/// fica ligado e a rodada seguinte continua do que falta.
+pub(crate) async fn replicate_limited<A: BlobStore, B: BlobStore>(
+    from: &A,
+    to: &B,
+    max_bytes: u64,
+) -> Result<ReplicateReport, StoreError> {
     let judged = Mutex::new(Seen::new(0));
     let budget = Budget {
-        max_bytes: u64::MAX,
+        max_bytes,
         judged: &judged,
         start: StartAt::Zero,
     };
@@ -185,6 +199,7 @@ pub(crate) async fn replicate<A: BlobStore, B: BlobStore>(
         known: &known,
         classify: &classify,
         origin: Origin::Local,
+        classify_foreign: false,
     };
     replicate_budgeted(from, to, &policy, &budget).await
 }
@@ -256,8 +271,11 @@ pub(crate) enum Verdict {
 
 /// Como `replicate`, mas só grava um manifest que `classify` aceitar. `known(id)` diz que o id
 /// já foi classificado antes como de outra época (cache negativo): nem é baixado de novo.
-/// `Engine::pull` usa isto com a chave do dispositivo (P-32, P-47b) e com o teto de bytes da
-/// rodada (`budget.max_bytes`, `MAX_PULL_BYTES`; os testes usam um teto pequeno).
+/// `Engine::pull` usa isto com a chave do dispositivo (P-32, P-47b), com a classificação de
+/// épocas e com o teto de bytes da rodada (`budget.max_bytes`, `MAX_PULL_BYTES`); o
+/// `Engine::push` (`replicate_limited`) usa a mesma função com `Origin::Local`, sem classificação
+/// (`SourcePolicy::classify_foreign`) e com o teto dele (`MAX_PUSH_BYTES`). Os testes usam um
+/// teto pequeno.
 ///
 /// O teto conta os bytes dos objetos **gravados** no destino (blobs e manifests) e os dos
 /// **blobs corrompidos** (o hash não bate; os bytes vieram da origem): o que o destino já tinha,
@@ -268,11 +286,11 @@ pub(crate) enum Verdict {
 /// nenhum manifest é gravado, pelo mesmo caminho de um blob pulado, **e os blobs bons listados
 /// depois dele também não** (custo aceito do blob corrompido que gasta o teto); se foi um
 /// manifest, os que faltam ficam para a próxima rodada. Com os manifests
-/// retidos, os que o destino não tem são lidos só para classificar épocas
-/// (`classify_foreign`), com um orçamento de leitura próprio, também de `max_bytes`, e
-/// o que já foi julgado não é lido de novo (`Budget::judged`). O objeto que não coube já foi
-/// lido da origem: a próxima rodada o lê de novo. Os outros limites conhecidos estão em
-/// `ReplicateReport::byte_limit_reached`.
+/// retidos e `classify_foreign` ligado (`Engine::pull`), os que o destino não tem são lidos só
+/// para classificar épocas (`classify_foreign`), com um orçamento de leitura próprio, também de
+/// `max_bytes`, e o que já foi julgado não é lido de novo (`Budget::judged`). O objeto que não
+/// coube já foi lido da origem: a próxima rodada o lê de novo. Os outros limites conhecidos
+/// estão em `ReplicateReport::byte_limit_reached`.
 ///
 /// Recusa sistêmica da origem (`refusal_aborts`: `Unavailable(WouldBlock)` em qualquer origem e
 /// `Unavailable(PermissionDenied)` com `Origin::Remote`) aborta a rodada com `Err`, em vez de
@@ -308,7 +326,9 @@ where
         if kind == ObjectKind::Manifest && blob_gap {
             report.manifests_withheld = true;
             // nada é gravado, mas uma rotação não pode ficar escondida atrás de um blob ruim
-            classify_foreign(from, ids, &have, policy, budget, &mut report).await?;
+            if policy.classify_foreign {
+                classify_foreign(from, ids, &have, policy, budget, &mut report).await?;
+            }
             break;
         }
         let mut seen = HashSet::new();
@@ -1164,6 +1184,7 @@ mod tests {
                 known: &|_: &ObjectId| false,
                 classify: &|_: &[u8]| Verdict::Accept,
                 origin: Origin::Remote,
+                classify_foreign: true,
             },
             &budget,
         )
