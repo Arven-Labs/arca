@@ -101,9 +101,6 @@ impl<S: BlobStore> Engine<S> {
                     present.insert(*id);
                 }
                 Ok(false) => report.missing.push(*id),
-                Err(e @ StoreError::Unavailable(_)) if refusal_aborts(&e, Origin::Remote) => {
-                    return Err(e.into());
-                }
                 Err(StoreError::Unavailable(_)) => report.unreadable.push(*id),
                 Err(e) => return Err(e.into()),
             }
