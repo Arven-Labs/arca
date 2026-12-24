@@ -880,9 +880,6 @@ impl<S: BlobStore> Engine<S> {
     /// sequencial (o do `Engine`); duas chamadas concorrentes com cache frio podem abrir o mesmo
     /// manifest duas vezes, e o último `insert` vence.
     fn open_manifest(&self, id: &ObjectId, bytes: &[u8]) -> Result<Arc<Manifest>, Error> {
-        if let Some(manifest) = self.opened.lock().unwrap().get(id) {
-            return Ok(Arc::clone(manifest));
-        }
         let manifest = Arc::new(Manifest::open(&self.keys, bytes)?);
         self.opened
             .lock()
