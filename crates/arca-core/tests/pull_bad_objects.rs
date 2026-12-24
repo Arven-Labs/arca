@@ -10,9 +10,11 @@
 //! enquanto o hub o servir assim; os manifests já estavam retidos por qualquer blob pulado ou
 //! pelo próprio teto.
 //!
-//! O que o teto **não** cobre: `missing` e `unreadable` (não há contagem de bytes), o objeto que
-//! não coube (já foi lido; fica no máximo um objeto acima do teto) e a repetição entre rodadas
-//! (a seguinte lê de novo o mesmo lixo).
+//! O que o teto **não** cobre: `missing` e `unreadable` (não há contagem de bytes, inclusive
+//! quando o erro vem depois de leitura parcial), `Err(StoreError::Corrupt)` de backend de
+//! terceiros, o objeto que não coube (já foi lido; cada fase passa do seu orçamento por no máximo
+//! um objeto, e a rodada com os manifests retidos tem gravação e classificação com um orçamento
+//! de `max_bytes` cada) e a repetição entre rodadas (a seguinte lê de novo o mesmo lixo).
 
 use arca_core::backend::Backend;
 use arca_core::disk::DiskStore;
