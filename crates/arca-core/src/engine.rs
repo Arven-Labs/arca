@@ -871,7 +871,7 @@ impl<S: BlobStore> Engine<S> {
         let bytes = verified_get(&self.store, id)
             .await?
             .ok_or(EngineError::MissingObject)?;
-        Ok(self.open_manifest(id, &bytes)?)
+        Ok(Arc::new(Manifest::open(&self.keys, &bytes)?))
     }
 
     /// Abre (ou reaproveita do cache) um manifest da época das chaves cujos bytes já passaram por
