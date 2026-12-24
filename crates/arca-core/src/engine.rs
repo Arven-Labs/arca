@@ -868,6 +868,9 @@ impl<S: BlobStore> Engine<S> {
 
     /// Abre o manifest com as chaves do dispositivo (erro se for de outra época).
     async fn read_manifest(&self, id: &ObjectId) -> Result<Arc<Manifest>, EngineError> {
+        if let Some(manifest) = self.opened.lock().unwrap().get(id) {
+            return Ok(Arc::clone(manifest));
+        }
         let bytes = verified_get(&self.store, id)
             .await?
             .ok_or(EngineError::MissingObject)?;
