@@ -1673,7 +1673,7 @@ impl<S: BlobStore> Engine<S> {
             pull_max_objects: self.pull_max_objects,
             pull_start: self.pull_start,
             push_max_bytes: self.push_max_bytes,
-            opened: Mutex::new(HashMap::new()),
+            opened: Mutex::new(self.opened.lock().unwrap().clone()),
         };
         // uma trava só: pedi-la de novo (pelo `snapshot` do `next`) daria `Busy` contra mim mesmo
         let _state_lock = self.lock_state().await?;
