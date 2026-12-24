@@ -209,7 +209,7 @@ pub(crate) async fn replicate_limited<A: BlobStore, B: BlobStore>(
         known: &known,
         classify: &classify,
         origin: Origin::Local,
-        classify_foreign: false,
+        classify_foreign: true,
     };
     replicate_budgeted(from, to, &policy, &budget).await
 }
