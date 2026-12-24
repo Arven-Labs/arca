@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use std::io::{self, Read};
 use std::time::SystemTime;
 
-pub(crate) use imp::{Folder, FolderLock};
+pub(crate) use imp::{create_root_dir, remove_root_dir, Folder, FolderLock};
 
 /// Conta os `Folder::sync` desta thread, só nos testes: queda de energia não é testável, mas
 /// "o `commit` sincronizou cada pasta" é.
@@ -173,9 +173,99 @@ mod imp {
         }
     }
 
-    /// A pasta de partida: segue links (é o que o consumidor escolheu).
+    /// Abre `name` (ou `..`) relativo a `fd`, ou ao diretório atual se ainda não há descritor:
+    /// é o passo de `open_base`/`create_root_dir`, um componente por chamada.
+    fn at(fd: &Option<OwnedFd>, name: &OsStr, flags: OFlags) -> Result<OwnedFd, Errno> {
+        match fd {
+            Some(f) => openat(f, name, flags, Mode::empty()),
+            None => openat(CWD, name, flags, Mode::empty()),
+        }
+    }
+
+    /// A pasta de partida: segue links (é o que o consumidor escolheu). Abre um componente por
+    /// vez com `openat`, então o caminho absoluto de `base` pode passar do `PATH_MAX`; cada
+    /// componente segue link como o caminho único de antes seguia.
     fn open_base(base: &Path) -> Result<OwnedFd, OpenError> {
-        openat(CWD, base, DIR, Mode::empty()).map_err(|e| OpenError::Io(e.into()))
+        let mut fd: Option<OwnedFd> = None;
+        for part in base.components() {
+            fd = Some(match part {
+                Component::RootDir => {
+                    openat(CWD, "/", DIR, Mode::empty()).map_err(|e| OpenError::Io(e.into()))?
+                }
+                Component::CurDir => continue,
+                Component::ParentDir => {
+                    at(&fd, OsStr::new(".."), DIR).map_err(|e| OpenError::Io(e.into()))?
+                }
+                Component::Normal(name) => {
+                    at(&fd, name, DIR).map_err(|e| OpenError::Io(e.into()))?
+                }
+                Component::Prefix(_) => {
+                    return Err(OpenError::Io(io::ErrorKind::InvalidInput.into()))
+                }
+            });
+        }
+        match fd {
+            Some(fd) => Ok(fd),
+            // vazio (`""`) ou `.`: mantém o erro/abertura de antes
+            None => openat(CWD, base, DIR, Mode::empty()).map_err(|e| OpenError::Io(e.into())),
+        }
+    }
+
+    /// Cria `path` (e as pastas que faltarem) com `0o700`, componente a componente a partir de
+    /// `/` (absoluto) ou do diretório atual (relativo): o caminho absoluto pode passar do
+    /// `PATH_MAX`. Componente que já existe segue link, como o `create_dir_all` de antes; o que
+    /// falta nasce com `mkdirat` (`Mode::RWXU`). Pasta que já existe fica como está.
+    pub(super) fn create_root_dir(path: &Path) -> io::Result<()> {
+        let mut fd: Option<OwnedFd> = None;
+        for part in path.components() {
+            match part {
+                Component::RootDir => fd = Some(openat(CWD, "/", DIR, Mode::empty())?),
+                Component::CurDir => continue,
+                Component::ParentDir => fd = Some(at(&fd, OsStr::new(".."), DIR)?),
+                Component::Normal(name) => {
+                    let next = match at(&fd, name, DIR) {
+                        Ok(next) => next,
+                        Err(Errno::NOENT) => {
+                            let made = match &fd {
+                                Some(f) => mkdirat(f, name, Mode::RWXU),
+                                None => mkdirat(CWD, name, Mode::RWXU),
+                            };
+                            match made {
+                                Ok(()) | Err(Errno::EXIST) => {}
+                                Err(e) => return Err(e.into()),
+                            }
+                            at(&fd, name, DIR)?
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    fd = Some(next);
+                }
+                Component::Prefix(_) => return Err(io::ErrorKind::InvalidInput.into()),
+            }
+        }
+        if fd.is_none() {
+            // `""` ou `.`: não há componente a criar
+            return std::fs::create_dir_all(path);
+        }
+        Ok(())
+    }
+
+    /// Remove a pasta vazia `path` pelo nome, abrindo o pai componente a componente (o caminho
+    /// pode passar do `PATH_MAX`): `unlinkat(AT_REMOVEDIR)`, que não segue link no último nome.
+    pub(super) fn remove_root_dir(path: &Path) -> io::Result<()> {
+        let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
+            return std::fs::remove_dir(path);
+        };
+        let dir = if parent.as_os_str().is_empty() {
+            openat(CWD, ".", DIR, Mode::empty())?
+        } else {
+            open_base(parent).map_err(|e| match e {
+                OpenError::Io(e) => e,
+                OpenError::NotAFolder => io::ErrorKind::NotADirectory.into(),
+            })?
+        };
+        unlinkat(&dir, name, AtFlags::REMOVEDIR)?;
+        Ok(())
     }
 
     /// Uma subpasta de `fd`, sem seguir link.
@@ -211,6 +301,18 @@ mod imp {
             Ok(Folder {
                 fd: open_subfolder(&self.fd, name)?,
             })
+        }
+
+        /// A pasta não tem nenhuma entrada além de `.` e `..`? Não faz `stat` em nada (como o
+        /// `read_dir().next()` ser `None`); erro na leitura da listagem sobe.
+        pub(crate) fn is_empty(&self) -> io::Result<bool> {
+            for entry in Dir::read_from(&self.fd)? {
+                let entry = entry?;
+                if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
 
         /// Como `open_beneath`, mas cria o que falta (`mkdirat`, `0o700`). `base` tem de existir.
@@ -476,6 +578,17 @@ mod imp {
     #[derive(Debug)]
     pub(crate) struct FolderLock;
 
+    /// Fora do Unix o caminho continua aberto de uma vez (sem o limite de componentes do
+    /// Linux tratado aqui).
+    pub(super) fn create_root_dir(path: &Path) -> io::Result<()> {
+        create_private_dir(path)
+    }
+
+    /// Fora do Unix remove pelo caminho, como antes.
+    pub(super) fn remove_root_dir(path: &Path) -> io::Result<()> {
+        fs::remove_dir(path)
+    }
+
     impl FolderLock {
         pub(crate) fn on_file(_path: &Path) -> io::Result<FolderLock> {
             Ok(FolderLock)
@@ -729,6 +842,64 @@ mod tests {
         let tmp = TempDir::new();
         let r = Folder::open_beneath(tmp.path(), Path::new("secret"));
         assert!(matches!(r, Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound));
+    }
+
+    /// O prefixo de `base` segue link (é o caminho que o consumidor escolheu) e `.`/`..` no meio
+    /// resolvem como num caminho único de antes; os componentes de `base` agora são um `openat`
+    /// cada, então o caminho absoluto pode passar do `PATH_MAX`.
+    #[test]
+    fn open_beneath_follows_links_in_the_base_and_resolves_dots_inside_it() {
+        let tmp = TempDir::new();
+        let real = TempDir::new();
+        fs::create_dir_all(real.path().join("sub")).unwrap();
+        fs::write(real.path().join("sub/a"), b"x").unwrap();
+        symlink(real.path(), tmp.path().join("link")).unwrap();
+        let via_link = Folder::open_beneath(&tmp.path().join("link"), Path::new("sub")).unwrap();
+        assert_eq!(via_link.sha256("a").unwrap(), sha(b"x"));
+        let dotted = tmp.path().join("link").join("sub/../sub");
+        let folder = Folder::open_beneath(&dotted, Path::new("")).unwrap();
+        assert_eq!(folder.sha256("a").unwrap(), sha(b"x"));
+    }
+
+    #[test]
+    fn create_root_dir_creates_missing_folders_0700_and_keeps_existing() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new();
+        let existing = tmp.path().join("ja");
+        fs::create_dir(&existing).unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+        let nested = existing.join("a/b");
+        create_root_dir(&nested).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&existing), 0o755);
+        assert_eq!(mode(&existing.join("a")), 0o700);
+        assert_eq!(mode(&nested), 0o700);
+        create_root_dir(&nested).unwrap();
+        fs::write(tmp.path().join("f"), b"x").unwrap();
+        let blocked = tmp.path().join("f/x/y");
+        assert!(create_root_dir(&blocked).is_err());
+        assert!(!blocked.exists());
+    }
+
+    #[test]
+    fn remove_root_dir_removes_only_an_empty_folder() {
+        let tmp = TempDir::new();
+        create_root_dir(&tmp.path().join("a/b")).unwrap();
+        remove_root_dir(&tmp.path().join("a/b")).unwrap();
+        assert!(fs::symlink_metadata(tmp.path().join("a/b")).is_err());
+        fs::write(tmp.path().join("a/keep"), b"x").unwrap();
+        assert!(remove_root_dir(&tmp.path().join("a")).is_err());
+        assert!(tmp.path().join("a/keep").exists());
+    }
+
+    #[test]
+    fn is_empty_ignores_dot_entries_and_sees_any_entry() {
+        let tmp = TempDir::new();
+        create_root_dir(&tmp.path().join("vazia")).unwrap();
+        let empty = Folder::open_beneath(&tmp.path().join("vazia"), Path::new("")).unwrap();
+        assert!(empty.is_empty().unwrap());
+        fs::write(tmp.path().join("vazia/x"), b"x").unwrap();
+        assert!(!empty.is_empty().unwrap());
     }
 
     /// A propriedade que fecha o TOCTOU: depois de aberta, a pasta é a mesma mesmo que o caminho
