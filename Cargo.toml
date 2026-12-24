@@ -13,3 +13,8 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# MEDIÇÃO DESCARTÁVEL (P-45 (1b), PR `mut/medicao-p45-load`): perfil de teste otimizado para
+# medir `heads()` perto de release. NÃO MESCLAR.
+[profile.test]
+opt-level = 3
