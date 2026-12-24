@@ -894,6 +894,9 @@ impl<S: BlobStore> Engine<S> {
     /// Para `heads`: abre o manifest se ele é da época das chaves; senão devolve só a época
     /// do cabeçalho.
     async fn classify_manifest(&self, id: &ObjectId) -> Result<Read, EngineError> {
+        if let Some(manifest) = self.opened.lock().unwrap().get(id) {
+            return Ok(Read::Opened(Arc::clone(manifest)));
+        }
         let bytes = verified_get(&self.store, id)
             .await?
             .ok_or(EngineError::MissingObject)?;
