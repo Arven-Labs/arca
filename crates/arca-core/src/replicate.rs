@@ -518,7 +518,7 @@ fn stop_at_limit(report: &mut ReplicateReport, kind: ObjectKind, limit: Limit) {
         Limit::Bytes => report.byte_limit_reached = true,
         Limit::Objects => report.object_limit_reached = true,
     }
-    if kind == ObjectKind::Manifest {
+    if kind == ObjectKind::Manifest && limit == Limit::Bytes {
         report.manifests_withheld = true;
     }
 }
