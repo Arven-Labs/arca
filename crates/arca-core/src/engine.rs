@@ -27,7 +27,7 @@ use crate::merge::{common_ancestor, fit_copy_name, merge_files, reachable, Confl
 use crate::object::{ObjectId, ObjectKind};
 use crate::replicate::{
     replicate, replicate_budgeted, Budget, Origin, ReplicateReport, SourcePolicy, StartAt, Verdict,
-    MAX_PULL_BYTES,
+    MAX_PULL_BYTES, MAX_PUSH_BYTES,
 };
 use crate::scan::{scan_class_with, Candidate, ScanFilter, Skipped, MAX_FILE_BYTES};
 use crate::seen::{Seen, MAX_SEEN};
@@ -487,6 +487,8 @@ pub struct Engine<S> {
     pub(crate) pull_max_bytes: u64,
     /// Por onde a classificação do `pull` começa na lista (aleatório; só os testes o fixam).
     pull_start: StartAt,
+    /// Teto de bytes de uma rodada de `push` (`MAX_PUSH_BYTES`); só os testes o baixam.
+    pub(crate) push_max_bytes: u64,
 }
 
 impl<S: BlobStore> Engine<S> {
@@ -510,6 +512,7 @@ impl<S: BlobStore> Engine<S> {
             judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
             pull_max_bytes: MAX_PULL_BYTES,
             pull_start: StartAt::Random,
+            push_max_bytes: MAX_PUSH_BYTES,
         })
     }
 
@@ -531,6 +534,19 @@ impl<S: BlobStore> Engine<S> {
     /// `byte_limit_reached`): o primeiro objeto só cabe sempre com o teto padrão.
     pub fn with_pull_limit(mut self, max_bytes: u64) -> Engine<S> {
         self.pull_max_bytes = max_bytes;
+        self
+    }
+
+    /// Troca o teto de bytes que uma rodada de `push` grava, contados com os bytes lidos de blob
+    /// corrompido (padrão: `MAX_PUSH_BYTES`, 1 GiB, valor de palpite). Os testes não podem alocar
+    /// 1 GiB, e quem repete o `push` até acabar precisa prová-lo com um teto baixo.
+    ///
+    /// Baixar o teto só traz mais rodadas incompletas (`ReplicateReport::byte_limit_reached`): `Ok`
+    /// com o teto atingido continua sendo rodada incompleta, nunca um sucesso a mais. **Um teto menor
+    /// que o maior objeto da lista pode não copiar nem o primeiro** (`copied == 0` com
+    /// `byte_limit_reached`): o primeiro objeto só cabe sempre com o teto padrão.
+    pub fn with_push_limit(mut self, max_bytes: u64) -> Engine<S> {
+        self.push_max_bytes = max_bytes;
         self
     }
 
@@ -955,6 +971,7 @@ impl<S: BlobStore> Engine<S> {
     /// um manifest local listado e não entregue só aparece em `ReplicateReport::missing`, sem
     /// ligar a flag. O caminho inverso é `pull`.
     pub async fn push<R: BlobStore>(&self, remote: &R) -> Result<ReplicateReport, StoreError> {
+        let _ = self.push_max_bytes;
         replicate(&self.store, remote).await
     }
 
@@ -1578,6 +1595,7 @@ impl<S: BlobStore> Engine<S> {
             judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
             pull_max_bytes: self.pull_max_bytes,
             pull_start: self.pull_start,
+            push_max_bytes: self.push_max_bytes,
         };
         // uma trava só: pedi-la de novo (pelo `snapshot` do `next`) daria `Busy` contra mim mesmo
         let _state_lock = self.lock_state().await?;
@@ -10130,6 +10148,19 @@ mod tests {
             rig.count(ObjectKind::Blob).await,
             rig.count(ObjectKind::Manifest).await,
         )
+    }
+
+    #[tokio::test]
+    async fn a_new_engine_has_the_default_push_limit_and_begin_epoch_inherits_a_lowered_one() {
+        let rig = Rig::new();
+        assert_eq!(rig.engine("pc").push_max_bytes, MAX_PUSH_BYTES);
+        let (vault, _) = old_vault(&rig).await;
+        let engine = rig.engine("pc").with_pull_limit(7).with_push_limit(11);
+        let (next, _) = engine
+            .begin_epoch(&new_key(), &vault_only(&vault), 5)
+            .await
+            .unwrap();
+        assert_eq!((next.pull_max_bytes, next.push_max_bytes), (7, 11));
     }
 
     #[tokio::test]

@@ -226,11 +226,19 @@ pub(crate) enum StartAt {
 /// não cobre está nesse campo.
 pub(crate) const MAX_PULL_BYTES: u64 = 1024 * 1024 * 1024;
 
-// O primeiro objeto de uma rodada tem de caber, ou o `pull` nunca sai do lugar: vale para os dois
-// tetos de objeto, o do blob e o do manifest.
+/// Teto de bytes de uma rodada de `Engine::push` (1 GiB, o mesmo palpite do `MAX_PULL_BYTES`,
+/// não medido): conta os bytes **gravados** no destino mais os de **blob corrompido** lido da
+/// origem. Ao estourar, a rodada para (`ReplicateReport::byte_limit_reached`) e a seguinte
+/// continua do que falta; o que o teto não cobre está em `ReplicateReport::byte_limit_reached`.
+pub(crate) const MAX_PUSH_BYTES: u64 = 1024 * 1024 * 1024;
+
+// O primeiro objeto de uma rodada tem de caber, ou o `pull`/`push` nunca sai do lugar: vale para
+// os dois tetos de objeto, o do blob e o do manifest.
 const _: () = assert!(
     MAX_PULL_BYTES >= crate::server::MAX_BLOB_OBJECT_BYTES
         && MAX_PULL_BYTES >= crate::server::MAX_MANIFEST_OBJECT_BYTES
+        && MAX_PUSH_BYTES >= crate::server::MAX_BLOB_OBJECT_BYTES
+        && MAX_PUSH_BYTES >= crate::server::MAX_MANIFEST_OBJECT_BYTES
 );
 
 /// O que `Engine::pull` decide de um manifest de `from` (os bytes já são um envelope de manifest
@@ -2980,6 +2988,180 @@ mod tests {
         assert_eq!(report.corrupt, vec![blob]);
         assert!(report.manifests_withheld);
         assert_eq!(remote.has(&base).await, Ok(false));
+    }
+
+    // ---------- teto de bytes por rodada, pelo `Engine::push` (P-45) ----------
+
+    /// Mede `s` (blob) e `m` (manifest) de dois blobs iguais e confere cada borda do teto do
+    /// `push` pelo engine: o que não cabe não é gravado (nem manifest enquanto um blob ficou de
+    /// fora), e o relatório diz que a rodada está incompleta.
+    #[tokio::test]
+    async fn push_stops_at_the_engines_byte_limit_and_keeps_the_manifests() {
+        let tmp = TempDir::new();
+        let (s, m) = {
+            let local = disk(&tmp, "cal-store");
+            let vault = tmp.path().join("cal-vault");
+            fs::create_dir_all(&vault).unwrap();
+            write(&vault, "x.md", &[b'x'; 400]);
+            write(&vault, "y.md", &[b'y'; 400]);
+            let roots = Roots {
+                vault: Some(vault),
+                config: None,
+                secret: None,
+            };
+            let engine = Engine::new(local.clone(), keys(), "a").unwrap();
+            let Snapshot::Created { .. } = engine.snapshot(&roots, 1).await.unwrap() else {
+                panic!("esperava Created");
+            };
+            let blobs = local.list(ObjectKind::Blob).await.unwrap();
+            let manifests = local.list(ObjectKind::Manifest).await.unwrap();
+            assert_eq!((blobs.len(), manifests.len()), (2, 1));
+            let s = stored_len(&local, &blobs[0]).await;
+            let m = stored_len(&local, &manifests[0]).await;
+            assert!(s > 0 && m > 0, "{s} {m}");
+            assert_eq!(stored_len(&local, &blobs[1]).await, s);
+            (s, m)
+        };
+
+        // (teto, (copiados, byte_limit_reached, manifests_withheld, blobs, manifests no destino))
+        let cases = [
+            (2 * s + m, (3, false, false, 2, 1)), // cabe tudo, no byte exato
+            (2 * s + m - 1, (2, true, true, 2, 0)), // falta 1 byte para o manifest
+            (2 * s, (2, true, true, 2, 0)),       // os blobs cabem; o manifest não
+            (2 * s - 1, (1, true, true, 1, 0)),   // falta 1 byte para o 2º blob
+            (s, (1, true, true, 1, 0)),
+            (s - 1, (0, true, true, 0, 0)), // nem o 1º blob cabe
+            (0, (0, true, true, 0, 0)),
+        ];
+        let mut wrong = Vec::new();
+        for (n, (limit, expected)) in cases.into_iter().enumerate() {
+            let local = disk(&tmp, &format!("store-{n}"));
+            let remote = disk(&tmp, &format!("remoto-{n}"));
+            let vault = tmp.path().join(format!("vault-{n}"));
+            fs::create_dir_all(&vault).unwrap();
+            write(&vault, "x.md", &[b'x'; 400]);
+            write(&vault, "y.md", &[b'y'; 400]);
+            let roots = Roots {
+                vault: Some(vault),
+                config: None,
+                secret: None,
+            };
+            let engine = Engine::new(local, keys(), "a")
+                .unwrap()
+                .with_push_limit(limit);
+            let Snapshot::Created { .. } = engine.snapshot(&roots, 1).await.unwrap() else {
+                panic!("esperava Created");
+            };
+            let report = engine.push(&remote).await.unwrap();
+            let got = (
+                report.copied,
+                report.byte_limit_reached,
+                report.manifests_withheld,
+                count(&remote, ObjectKind::Blob).await,
+                count(&remote, ObjectKind::Manifest).await,
+            );
+            if got != expected {
+                wrong.push(format!("teto {limit}: veio {got:?}, esperado {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[tokio::test]
+    async fn push_stops_before_the_first_blob_and_a_round_with_room_finishes() {
+        let tmp = TempDir::new();
+        let local = disk(&tmp, "a-store");
+        let vault = tmp.path().join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        write(&vault, "x.md", &[b'x'; 300]);
+        let roots = Roots {
+            vault: Some(vault),
+            config: None,
+            secret: None,
+        };
+        let mut engine = Engine::new(local.clone(), keys(), "a").unwrap();
+        assert_eq!(engine.push_max_bytes, MAX_PUSH_BYTES);
+        let Snapshot::Created { .. } = engine.snapshot(&roots, 1).await.unwrap() else {
+            panic!("esperava Created");
+        };
+        let blob = local.list(ObjectKind::Blob).await.unwrap()[0];
+        let manifest = local.list(ObjectKind::Manifest).await.unwrap()[0];
+        let (s, m) = (
+            stored_len(&local, &blob).await,
+            stored_len(&local, &manifest).await,
+        );
+        assert!(s > 1, "{s}");
+        let remote = disk(&tmp, "remoto");
+
+        engine = engine.with_push_limit(s - 1); // nem o único blob cabe
+        let first = engine.push(&remote).await.unwrap();
+        assert_eq!(
+            (
+                first.copied,
+                first.byte_limit_reached,
+                first.manifests_withheld
+            ),
+            (0, true, true)
+        );
+        assert_eq!(remote.has(&blob).await, Ok(false));
+        assert_eq!(remote.has(&manifest).await, Ok(false));
+
+        engine = engine.with_push_limit(s + m); // os dois cabem, no byte exato
+        let second = engine.push(&remote).await.unwrap();
+        assert_eq!(
+            (
+                second.copied,
+                second.byte_limit_reached,
+                second.manifests_withheld
+            ),
+            (2, false, false)
+        );
+        assert_eq!(remote.has(&blob).await, Ok(true));
+        assert_eq!(remote.has(&manifest).await, Ok(true));
+
+        let third = engine.push(&remote).await.unwrap();
+        assert_eq!(
+            (third.copied, third.already, third.byte_limit_reached),
+            (0, 2, false)
+        );
+    }
+
+    /// O push não classifica época: com um blob local corrompido os manifests ficam retidos e
+    /// **não** são lidos só para "classificar" (o `classify_foreign` do pull não roda aqui), e
+    /// `byte_limit_reached` fica falso porque o teto de bytes não foi atingido.
+    #[tokio::test]
+    async fn push_with_a_corrupt_local_blob_does_not_read_the_manifests_to_classify_them() {
+        let tmp = TempDir::new();
+        let probe = Probe::new(disk(&tmp, "a-store"));
+        let vault = tmp.path().join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        write(&vault, "x.md", b"conteudo");
+        let roots = Roots {
+            vault: Some(vault),
+            config: None,
+            secret: None,
+        };
+        let engine = Engine::new(probe.clone(), keys(), "a").unwrap();
+        let Snapshot::Created { id: manifest, .. } = engine.snapshot(&roots, 1).await.unwrap()
+        else {
+            panic!("esperava Created");
+        };
+        let blob = probe.list(ObjectKind::Blob).await.unwrap()[0];
+        corrupt_on_disk(&tmp, "a-store", &blob);
+        probe.gets.lock().unwrap().clear();
+        let remote = disk(&tmp, "remoto");
+
+        let report = engine.push(&remote).await.unwrap();
+        assert_eq!(report.corrupt, vec![blob]);
+        assert!(report.manifests_withheld);
+        assert!(!report.byte_limit_reached);
+        let gets = probe.gets.lock().unwrap().clone();
+        assert!(gets.contains(&blob), "premissa: o blob foi lido: {gets:?}");
+        assert!(
+            gets.iter().all(|id| id.kind != ObjectKind::Manifest),
+            "o push leu manifest só para classificar: {gets:?}"
+        );
+        assert_eq!(remote.has(&manifest).await, Ok(false));
     }
 
     /// Auditoria do P-32: um manifest cifrado com a chave certa (tag válida) mas cujo conteúdo o
