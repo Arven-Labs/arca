@@ -964,7 +964,7 @@ impl<S: BlobStore> Engine<S> {
             &policy,
             &Budget {
                 max_bytes: self.pull_max_bytes,
-                max_objects: self.pull_max_objects,
+                max_objects: usize::MAX,
                 judged: &self.judged_seen,
                 start: self.pull_start,
             },
