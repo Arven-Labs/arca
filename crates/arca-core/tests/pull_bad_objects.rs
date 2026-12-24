@@ -1,23 +1,20 @@
-//! O teto de bytes de uma rodada de `Engine::pull` conta também os bytes lidos de **blob
-//! corrompido** (o hash não bate). Antes, só os bytes gravados gastavam o teto, e o hub podia
-//! fazer cada rodada baixar uma lista inteira de blobs corrompidos sem que `byte_limit_reached`
-//! ligasse.
+//! O teto de bytes de uma rodada de `Engine::pull` conta os bytes **lidos** da origem, inclusive
+//! os descartados sem gravar: blob ou manifest malformado, manifest forjado, manifest de outra
+//! época e manifest corrompido (o hash não bate). O blob corrompido já gastava desde o arca#392.
+//! Antes, só os bytes gravados (mais o blob corrompido) gastavam o teto, e o hub podia fazer
+//! cada rodada baixar lixo sem teto agregado (P-45).
 //!
-//! **Custo aceito** (fixado por `a_corrupt_blob_prefix_over_the_limit_keeps_good_blobs_out`): um
-//! blob corrompido persistente cuja soma passa do teto impede a gravação dos blobs bons listados
-//! depois dele, em toda rodada enquanto o hub o servir assim; os manifests já estavam retidos.
+//! **Custo aceito** (fixado por `a_corrupt_blob_prefix_over_the_limit_keeps_good_blobs_out` e
+//! `discarded_objects_spend_the_round_byte_limit_and_end_the_round`): um lixo persistente cuja
+//! soma passa do teto impede a gravação dos objetos bons listados depois dele, em toda rodada
+//! enquanto o hub o servir assim; os manifests já estavam retidos por qualquer blob pulado ou
+//! pelo próprio teto.
 //!
-//! O contrário também é contrato (testes de **liveness**, que passam antes e depois): objeto
-//! malformado, manifest forjado, manifest de outra época e manifest corrompido **não** gastam o
-//! teto nem encerram a rodada, porque nunca retiveram a rodada (P-32). Se gastassem, quem
-//! controla a origem travaria a gravação dos bons listando lixo antes deles.
-//!
-//! Só usa a API pública, com um hub falso que o teste controla: ele serve o que lhe mandam
-//! (inclusive bytes que não têm o hash do id), lista numa ordem fixa e conta quantas vezes cada id
-//! foi lido (`get`). A premissa de cada teste é o número exato de leituras por id, e não só o flag.
-//!
-//! O que o teto **não** cobre: a banda dos objetos que não gastam (acima), e a repetição entre
-//! rodadas (a seguinte lê de novo o mesmo lixo).
+//! O que o teto **não** cobre: `missing` e `unreadable` (não há contagem de bytes, inclusive
+//! quando o erro vem depois de leitura parcial), `Err(StoreError::Corrupt)` de backend de
+//! terceiros, o objeto que não coube (já foi lido; cada fase passa do seu orçamento por no máximo
+//! um objeto, e a rodada com os manifests retidos tem gravação e classificação com um orçamento
+//! de `max_bytes` cada) e a repetição entre rodadas (a seguinte lê de novo o mesmo lixo).
 
 use arca_core::backend::Backend;
 use arca_core::disk::DiskStore;
@@ -189,8 +186,8 @@ enum Class {
     Foreign,
 }
 
-/// As classes que não gastam o teto nem encerram a rodada.
-const FREE: [Class; 4] = [
+/// As classes que gastam o teto de bytes como qualquer objeto lido e descartado.
+const DISCARDED: [Class; 4] = [
     Class::CorruptManifest,
     Class::Malformed,
     Class::Forged,
@@ -432,15 +429,16 @@ async fn the_limit_still_holds_for_good_objects() {
     assert_eq!(stored(&dest).await, 2);
 }
 
-/// Liveness: seis objetos ruins de 100 bytes (600, bem mais que o teto) listados ANTES dos bons.
-/// O teto é exatamente o que os bons ocupam, então qualquer gasto do lixo o estouraria. A rodada
-/// tem de ler tudo uma vez, gravar os bons e **não** ligar `byte_limit_reached` nem reter nada.
+/// Custo aceito do teto de bytes que paga o descartado: seis objetos ruins de 100 bytes (600,
+/// bem mais que o teto) listados ANTES dos bons gastam o teto; a rodada lê até o primeiro que
+/// não cabe e para ali, sem copiar os bons. Antes do P-45 o lixo não gastava nada e os bons eram
+/// copiados no byte exato.
 #[tokio::test]
-async fn bad_objects_that_never_held_the_round_do_not_spend_the_limit_nor_end_the_round() {
+async fn discarded_objects_spend_the_round_byte_limit_and_end_the_round() {
     const BAD_TOTAL: usize = 100;
     let tmp = Tmp::new();
     let mut wrong = Vec::new();
-    for (n, class) in FREE.into_iter().enumerate() {
+    for (n, class) in DISCARDED.into_iter().enumerate() {
         let bads: Vec<Obj> = (1..=6u8).map(|i| bad(class, i, BAD_TOTAL)).collect();
         // os bons do mesmo tipo do lixo, listados depois dele
         let goods: Vec<Obj> = match class {
@@ -448,8 +446,10 @@ async fn bad_objects_that_never_held_the_round_do_not_spend_the_limit_nor_end_th
             _ => vec![good_manifest(1)],
         };
         let limit: u64 = goods.iter().map(Obj::len).sum();
-        // premissa: o lixo sozinho passa do teto, e os bons cabem nele no byte exato
+        // premissa: o lixo sozinho passa do teto, e entre 1 e 5 objetos de lixo cabem nele
         assert!(bads.iter().map(Obj::len).sum::<u64>() > limit, "{class:?}");
+        let fits = (limit / BAD_TOTAL as u64) as usize;
+        assert!((1..6).contains(&fits), "{class:?}: cabem {fits}");
         let objects: Vec<Obj> = bads.iter().chain(&goods).cloned().collect();
 
         let hub = Hub::new(&objects);
@@ -459,6 +459,10 @@ async fn bad_objects_that_never_held_the_round_do_not_spend_the_limit_nor_end_th
             .with_pull_limit(limit);
         let report = engine.pull(&hub).await.unwrap();
 
+        // os `fits` primeiros gastam dentro do teto; o seguinte é lido, reportado e encerra
+        let read = fits + 1;
+        let mut expected_reads = vec![0usize; objects.len()];
+        expected_reads[..read].fill(1);
         let got = (
             hub.reads_of(&objects),
             report.byte_limit_reached,
@@ -467,14 +471,7 @@ async fn bad_objects_that_never_held_the_round_do_not_spend_the_limit_nor_end_th
             stored(&dest).await,
             reported(class, &report),
         );
-        let expected = (
-            vec![1; objects.len()],
-            false,
-            false,
-            goods.len(),
-            goods.len(),
-            bads.len(),
-        );
+        let expected = (expected_reads, true, true, 0, 0, read);
         if got != expected {
             wrong.push(format!("{class:?}: veio {got:?}, esperado {expected:?}"));
         }

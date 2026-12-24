@@ -12,7 +12,7 @@ use crate::engine::ForeignEpoch;
 use crate::envelope::Header;
 use crate::object::{ObjectId, ObjectKind};
 use crate::seen::Seen;
-use crate::store::{verified_fetch, verified_get, BlobStore, Fetched, StoreError};
+use crate::store::{verified_fetch, BlobStore, Fetched, StoreError};
 use std::collections::HashSet;
 use std::io;
 use std::sync::Mutex;
@@ -43,13 +43,15 @@ pub struct ReplicateReport {
     /// (`refusal_aborts`) não vira `unreadable`; a rodada inteira devolve `Err`.
     pub unreadable: Vec<ObjectId>,
     /// Objetos que não começam com um envelope válido do tipo do id (lixo, truncado, tipo
-    /// trocado): nunca gravados, e não retêm os manifests (nenhum manifest legítimo cita lixo).
-    /// **Não detecta** cabeçalho forjado com corpo aleatório: isso é do `Engine::pull` (P-32).
+    /// trocado): nunca gravados. Não retêm os manifests por si (nenhum manifest legítimo cita
+    /// lixo), mas os bytes lidos gastam o teto de bytes da rodada (`byte_limit_reached`), como
+    /// qualquer objeto descartado (P-45). **Não detecta** cabeçalho forjado com corpo aleatório:
+    /// isso é do `Engine::pull` (P-32).
     pub malformed: Vec<ObjectId>,
     /// Manifests com envelope válido que o filtro da chamada recusou (em `Engine::pull`: não
     /// abrem com a chave da época do dispositivo, ou seja, forjados ou de outro Vault): nunca
-    /// gravados, e não retêm os demais manifests. O `replicate` cru e o `Engine::push` não
-    /// filtram e deixam isto vazio.
+    /// gravados, e não retêm os demais manifests por si; os bytes lidos gastam o teto de bytes
+    /// da rodada (P-45). O `replicate` cru e o `Engine::push` não filtram e deixam isto vazio.
     pub forged: Vec<ObjectId>,
     /// `true` se algum manifest deixou de ser gravado por causa de blob ou de teto de bytes ou
     /// de objetos. **Não** liga para o manifest que a origem listou e não entregou: esse só entra
@@ -63,8 +65,9 @@ pub struct ReplicateReport {
     pub manifests_withheld: bool,
     /// `true` se a rodada parou por causa do teto de bytes (`MAX_PULL_BYTES` no `Engine::pull`,
     /// `MAX_PUSH_BYTES` no `Engine::push`), em um de dois pontos: o próximo objeto a gravar, ou
-    /// um blob corrompido, não cabia no que sobrou do teto (`manifests_withheld` liga, como
-    /// descrito lá), ou (só no `pull`: o `push` não classifica época) a leitura de manifests
+    /// um objeto lido e descartado (blob corrompido, malformado, manifest forjado, de outra época
+    /// ou corrompido), não cabia no que sobrou do teto (`manifests_withheld` liga, como descrito
+    /// lá), ou (só no `pull`: o `push` não classifica época) a leitura de manifests
     /// só para classificar épocas (com os manifests retidos) chegou ao orçamento e sobraram
     /// manifests por ler: a época nova entre eles pode não aparecer em `foreign_epochs` nesta
     /// rodada, e uma rodada seguinte **pode** trazê-la, sem garantia. A gravação recomeça, na
@@ -78,28 +81,27 @@ pub struct ReplicateReport {
     /// avança: o que já foi julgado sai da lista (`foreign_seen` e `Budget::judged`, com teto
     /// cada um). **`Ok` com isto ligado não é sucesso**, como em `manifests_withheld`.
     ///
-    /// O teto limita o que é **gravado**, mais os bytes de **blob corrompido** (hash que não
-    /// bate), e, em separado (um orçamento de leitura do mesmo tamanho), o que é **lido para
-    /// classificar**.
-    /// O blob corrompido que estoura o que sobrou do teto entra em `corrupt` e encerra a rodada,
-    /// como o objeto a gravar que não cabe (este não entra em relatório nenhum). **Custo
-    /// aceito:** um blob corrompido persistente, ou vários cuja soma passa do teto, encerra a
-    /// fase dos blobs, e os blobs **bons** listados depois deles deixam de ser copiados na
-    /// rodada (e nas seguintes, enquanto a origem os servir assim); os manifests já ficavam
-    /// retidos por ele (`blob_gap`).
-    /// Limites conhecidos, que ele **não** cobre: o objeto que não coube (já foi lido, e a
-    /// rodada seguinte o lê de novo) e os objetos lidos e descartados na fase de gravação que
-    /// **não retêm a rodada**: `malformed`, `forged`, `foreign_epochs`, manifest corrompido e
-    /// `unreadable` (erro de leitura: mesmo que parte dos bytes tenha chegado, nada é contado).
-    /// Eles são baixados sem contar e, exceto os de outra época já cacheados, de novo a cada
-    /// rodada: contá-los e encerrar a rodada deixaria quem controla a origem travar a gravação
-    /// dos bons com lixo listado antes (nunca retiveram a rodada, P-32). **Não há teto de
-    /// banda para eles.** Uma época estrangeira só
+    /// O teto limita o que é **lido** da origem: o gravado no destino, o **blob corrompido** e
+    /// os objetos **lidos e descartados** na fase de gravação (`malformed`, manifest forjado,
+    /// de outra época e corrompido; P-45). E, em separado (um orçamento de leitura do mesmo
+    /// tamanho), o que é **lido para classificar**.
+    /// O objeto (bom ou descartado) que estoura o que sobrou do teto é reportado quando é
+    /// descartado, e encerra a rodada: se foi um blob, nenhum manifest é gravado, e os blobs
+    /// bons listados depois dele também não. **Custo aceito:** um lixo persistente, ou vários
+    /// cuja soma passa do teto, encerra a fase dos blobs e adia os bons (como já valia para o
+    /// blob corrompido; P-32/P-45).
+    /// Limites conhecidos, que ele **não** cobre: `missing` e `unreadable` (não há contagem dos
+    /// bytes, inclusive quando o erro vem depois de leitura parcial), `StoreError::Corrupt` de
+    /// backend de terceiros que o `get` devolve direto, o objeto que não coube (já foi lido; cada
+    /// fase passa do seu orçamento por no máximo um objeto, e a rodada com os manifests retidos
+    /// tem dois orçamentos de `max_bytes`, um na gravação e um na classificação) e o erro de
+    /// leitura na classificação (o manifest cujo hash não bate conta os bytes lidos nessa fase).
+    /// Uma época estrangeira só
     /// entra no cache negativo (`known`) se `epoch <= mine`, ou se já foi reconhecida, ou se
     /// coube nas 256 pendências: fora disso é lida de novo, e gasta orçamento, a cada rodada.
     /// A leitura para classificar passa do orçamento por no máximo um manifest **que conte**
-    /// (até `MAX_MANIFEST_OBJECT_BYTES`): um manifest ilegível ou que falha no hash não conta
-    /// nessa fase, então ela também não tem teto de banda para eles.
+    /// (até `MAX_MANIFEST_OBJECT_BYTES`): um manifest ilegível (erro de leitura) não conta nessa
+    /// fase.
     /// A memória do que já foi julgado tem teto (`MAX_SEEN` ids por cache; passou dele, esquece
     /// o mais antigo).
     pub byte_limit_reached: bool,
@@ -110,15 +112,16 @@ pub struct ReplicateReport {
     /// - **Gravação (`replicate_budgeted`):** cada objeto **gravado** (blob ou manifest) e cada
     ///   **blob corrompido** lido, o mesmo critério do teto de bytes. Não contam `already`, o que
     ///   o `known` pula, `malformed`, forjado, de outra época, `missing`, `unreadable` nem
-    ///   manifest corrompido (o teto de bytes também não os conta; lixo listado antes não pode
-    ///   travar a gravação dos bons). O objeto que não coube **já foi lido** da origem e volta na
-    ///   rodada seguinte.
+    ///   manifest corrompido (lixo listado antes não gasta o teto de **objetos**; o teto de
+    ///   **bytes** conta os bytes lidos desses descartados e pode encerrar a rodada, P-45). O
+    ///   objeto que não coube **já foi lido** da origem e volta na rodada seguinte.
     /// - **Classificação de época (`classify_foreign`), só com os manifests retidos:** cada
     ///   manifest cuja leitura devolve bytes, **inclusive** forjado, de outra época e malformado
-    ///   com hash válido (o teto de bytes da classificação também conta esses). Não contam o que
-    ///   o filtro tira antes (`have`/`already`, `known`, `judged`) nem os que não devolvem bytes
-    ///   (`missing`, `unreadable`, hash que não bate). O orçamento é conferido **antes** da
-    ///   leitura: o próximo que não coube **nem foi lido**.
+    ///   com hash válido (o teto de bytes da classificação também conta esses). Não contam objeto
+    ///   o que o filtro tira antes (`have`/`already`, `known`, `judged`), `missing`, `unreadable`
+    ///   nem o hash que não bate (nesse último os bytes lidos contam no teto de bytes da
+    ///   classificação). O orçamento é conferido **antes** da leitura: o próximo que não coube
+    ///   **nem foi lido**.
     ///
     /// Em qualquer fase o teto de bytes é conferido antes do de objetos: quando os dois impedem
     /// o mesmo objeto, só `byte_limit_reached` liga. `Ok` com isto ligado não é sucesso, como em
@@ -129,8 +132,9 @@ pub struct ReplicateReport {
     /// Manifests de **outra época** (maior ou menor) que o dispositivo não abre, classificados
     /// pelo cabeçalho em claro nesta rodada: **nunca gravados** (ADR 0018, item 2) e, mesmo com
     /// blobs retidos, ainda classificados. O cabeçalho não é autenticado: é dica, não fato.
-    /// Em ordem `(época, hash)`. O `replicate` cru e o `Engine::push` não classificam
-    /// (`classify_foreign` é falso no push) e deixam isto vazio.
+    /// Em ordem `(época, hash)`. Os bytes lidos na fase de gravação gastam o teto de bytes da
+    /// rodada (P-45). O `replicate` cru e o `Engine::push` não classificam (`classify_foreign` é
+    /// falso no push) e deixam isto vazio.
     pub foreign_epochs: Vec<ForeignEpoch>,
 }
 
@@ -212,8 +216,9 @@ pub(crate) async fn replicate<A: BlobStore, B: BlobStore>(
 }
 
 /// `replicate` com o teto de bytes da rodada (`Engine::push` usa `MAX_PUSH_BYTES`): a origem é
-/// local e não tem classificação de época (`classify_foreign` não roda). O teto conta o que é
-/// gravado mais os bytes de blob corrompido lido; ao estourar, `ReplicateReport::byte_limit_reached`
+/// local e não tem classificação de época (`classify_foreign` não roda). O teto conta os bytes
+/// lidos da origem, gravados no destino ou descartados (blob corrompido, malformado, manifest
+/// corrompido); ao estourar, `ReplicateReport::byte_limit_reached`
 /// fica ligado e a rodada seguinte continua do que falta.
 pub(crate) async fn replicate_limited<A: BlobStore, B: BlobStore>(
     from: &A,
@@ -241,8 +246,9 @@ pub(crate) async fn replicate_limited<A: BlobStore, B: BlobStore>(
 /// O teto de bytes de uma rodada de `replicate_budgeted` e a memória do que a leitura para
 /// classificar já julgou.
 pub(crate) struct Budget<'a> {
-    /// Teto de bytes gravados (mais os de blob corrompido) e, em separado, de bytes lidos para
-    /// classificar.
+    /// Teto de bytes lidos da origem (gravados no destino, mais os descartados: blob corrompido,
+    /// malformado, manifest forjado, de outra época ou corrompido) e, em separado, de bytes lidos
+    /// para classificar.
     pub(crate) max_bytes: u64,
     /// Teto de objetos: cada objeto gravado (mais cada blob corrompido) e, em separado, cada
     /// manifest lido para classificar (`classify_foreign`). `usize::MAX` desliga (o `push`).
@@ -271,8 +277,9 @@ pub(crate) enum StartAt {
 }
 
 /// Teto de bytes de uma rodada de `Engine::pull` (1 GiB). **Valor de palpite, não medido**: não
-/// vem de medição de Vault real. Vale para os bytes **gravados** no destino mais os de **blob
-/// corrompido** lido da origem e, com o mesmo tamanho e em separado, para os bytes de manifests
+/// vem de medição de Vault real. Vale para os bytes **lidos** da origem: os **gravados** no
+/// destino, os **descartados** na gravação (blob corrompido, malformado, manifest forjado, de
+/// outra época ou corrompido; P-45) e, com o mesmo tamanho e em separado, os bytes de manifests
 /// **lidos só para classificar épocas** quando os manifests estão retidos. Ao estourar, a rodada
 /// para (`ReplicateReport::byte_limit_reached`) e a seguinte continua do que falta; o que o teto
 /// não cobre está nesse campo.
@@ -280,12 +287,12 @@ pub(crate) const MAX_PULL_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Teto de objetos de uma rodada de `Engine::pull` (`MAX_FILES` = 100 000, o teto de arquivos do
 /// manifest). **Valor de palpite, não medido.** Gravação: conta cada objeto gravado no destino
-/// (blob ou manifest) e cada blob corrompido lido, o mesmo critério de `MAX_PULL_BYTES`;
-/// `already`, o que o `known` pula, malformado, forjado, de outra época, manifest corrompido,
-/// `missing` e `unreadable` não contam (lixo listado antes não trava a gravação dos bons).
-/// Classificação de época (`classify_foreign`), em orçamento separado do mesmo tamanho: conta
-/// cada manifest cuja leitura devolve bytes, inclusive forjado, de outra época e malformado com
-/// hash válido; não contam `have`/`already`, `known`, `judged` nem os que não devolvem bytes.
+/// (blob ou manifest) e cada blob corrompido lido; `already`, o que o `known` pula, malformado,
+/// forjado, de outra época, manifest corrompido, `missing` e `unreadable` não contam (lixo
+/// listado antes não gasta o teto de objetos; o de bytes conta os bytes lidos desses descartados,
+/// P-45). Classificação de época (`classify_foreign`), em orçamento separado do mesmo tamanho:
+/// conta cada manifest cuja leitura devolve bytes, inclusive forjado, de outra época e malformado
+/// com hash válido; não contam `have`/`already`, `known`, `judged` nem os que não devolvem bytes.
 /// Como o padrão é `MAX_FILES`, um snapshot cheio (`MAX_FILES` blobs mais ao menos 1 manifest)
 /// precisa de ao menos duas rodadas com o teto padrão. O `push` não tem teto de contagem
 /// (`usize::MAX`). Ao estourar, a rodada para (`ReplicateReport::object_limit_reached`) e a
@@ -296,9 +303,11 @@ pub(crate) const MAX_PULL_OBJECTS: usize = crate::manifest::MAX_FILES;
 const _: () = assert!(MAX_PULL_OBJECTS >= 1);
 
 /// Teto de bytes de uma rodada de `Engine::push` (1 GiB, o mesmo palpite do `MAX_PULL_BYTES`,
-/// não medido): conta os bytes **gravados** no destino mais os de **blob corrompido** lido da
-/// origem. Ao estourar, a rodada para (`ReplicateReport::byte_limit_reached`) e a seguinte
-/// continua do que falta; o que o teto não cobre está em `ReplicateReport::byte_limit_reached`.
+/// não medido): conta os bytes **lidos** da origem local: os **gravados** no destino e os
+/// **descartados** na gravação (blob corrompido, malformado, manifest corrompido; o push não
+/// classifica época). Ao estourar, a rodada para (`ReplicateReport::byte_limit_reached`) e a
+/// seguinte continua do que falta; o que o teto não cobre está em
+/// `ReplicateReport::byte_limit_reached`.
 pub(crate) const MAX_PUSH_BYTES: u64 = 1024 * 1024 * 1024;
 
 // O primeiro objeto de uma rodada tem de caber, ou o `pull`/`push` nunca sai do lugar: vale para
@@ -316,7 +325,8 @@ pub(crate) enum Verdict {
     /// Abre com as chaves do dispositivo: é gravado.
     Accept,
     /// Da época do dispositivo e não abre (forjado, corrompido, de outro Vault): não é gravado e
-    /// vai para `forged`; não retém os demais (P-32).
+    /// vai para `forged`; não retém os demais por si (os bytes lidos gastam o teto de bytes da
+    /// rodada, P-45).
     Forged,
     /// De outra época (a do cabeçalho): não dá para verificar, nunca é gravado e vai para
     /// `foreign_epochs` (ADR 0018, item 2).
@@ -331,15 +341,16 @@ pub(crate) enum Verdict {
 /// (`SourcePolicy::classify_foreign`) e com o teto dele (`MAX_PUSH_BYTES`). Os testes usam um
 /// teto pequeno.
 ///
-/// O teto conta os bytes dos objetos **gravados** no destino (blobs e manifests) e os dos
-/// **blobs corrompidos** (o hash não bate; os bytes vieram da origem): o que o destino já tinha,
-/// o que foi pulado por outro motivo (sem envelope do tipo, recusado pelo `classify`, de outra
-/// época, manifest corrompido) e o erro de leitura não contam. O objeto que não cabe no que
-/// sobrou do teto não é gravado e **encerra** a rodada (um objeto menor, mais adiante na lista,
-/// não é lido no lugar dele): se foi um blob (bom, ou corrompido, que entra em `corrupt`),
-/// nenhum manifest é gravado, pelo mesmo caminho de um blob pulado, **e os blobs bons listados
-/// depois dele também não** (custo aceito do blob corrompido que gasta o teto); se foi um
-/// manifest, os que faltam ficam para a próxima rodada. Com os manifests
+/// O teto conta os bytes **lidos** da origem: os dos objetos **gravados** no destino (blobs e
+/// manifests) e os dos **descartados** na gravação (P-45): blob com o hash errado, objeto sem
+/// envelope do tipo (malformado), manifest recusado pelo `classify` (forjado) ou de outra época,
+/// e manifest com o hash errado. O que o destino já tinha, o que foi pulado antes de ler (`known`)
+/// e o erro de leitura (`missing`/`unreadable`; os bytes não são contados) não gastam. O objeto
+/// que não cabe no que sobrou do teto não é gravado (ou é descartado) e **encerra** a rodada (um
+/// objeto menor, mais adiante na lista, não é lido no lugar dele): se foi um blob (bom ou
+/// corrompido, que entra em `corrupt`), nenhum manifest é gravado, pelo mesmo caminho de um blob
+/// pulado, **e os blobs bons listados depois dele também não**; se foi um manifest, os que faltam
+/// ficam para a próxima rodada. Com os manifests
 /// retidos e `classify_foreign` ligado (`Engine::pull`), os que o destino não tem são lidos só
 /// para classificar épocas (`classify_foreign`), com um orçamento de leitura próprio, também de
 /// `max_bytes`, e o que já foi julgado não é lido de novo (`Budget::judged`). O objeto que não
@@ -347,10 +358,10 @@ pub(crate) enum Verdict {
 /// estão em `ReplicateReport::byte_limit_reached`.
 ///
 /// O teto de objetos (`budget.max_objects`) gasta **um por objeto gravado** (blob ou manifest) e
-/// **um por blob corrompido** lido, o mesmo critério do teto de bytes; o que o destino já tinha,
-/// o que foi pulado e o erro de leitura não gastam. O de bytes é conferido antes, então com os
-/// dois estourados para o mesmo objeto vale `byte_limit_reached`. Os limites conhecidos estão em
-/// `ReplicateReport::object_limit_reached`.
+/// **um por blob corrompido** lido, independente do teto de bytes: o que o destino já tinha, o
+/// que foi descartado e o erro de leitura não gastam objeto. O de bytes é conferido antes, então
+/// com os dois estourados para o mesmo objeto vale `byte_limit_reached`. Os limites conhecidos
+/// estão em `ReplicateReport::object_limit_reached`.
 ///
 /// Recusa sistêmica da origem (`refusal_aborts`: `Unavailable(WouldBlock)` em qualquer origem e
 /// `Unavailable(PermissionDenied)` com `Origin::Remote`) aborta a rodada com `Err`, em vez de
@@ -409,28 +420,36 @@ where
             }
             match verified_fetch(from, &id).await {
                 Ok(Fetched::Bytes(bytes)) => {
+                    let len = bytes.len() as u64;
                     // o cabeçalho é em claro: dá para barrar lixo sem chave. Um cabeçalho
                     // forjado com corpo aleatório só o `classify` (com chave) barra.
-                    if !is_envelope_of(kind, &bytes) {
+                    let discarded = if !is_envelope_of(kind, &bytes) {
                         report.malformed.push(id);
-                        continue;
-                    }
-                    if kind == ObjectKind::Manifest {
+                        true
+                    } else if kind == ObjectKind::Manifest {
                         match (policy.classify)(&bytes) {
-                            Verdict::Accept => {}
+                            Verdict::Accept => false,
                             Verdict::Forged => {
                                 report.forged.push(id);
-                                continue;
+                                true
                             }
                             Verdict::Foreign(epoch) => {
                                 report.foreign_epochs.push(ForeignEpoch { epoch, id });
-                                continue;
+                                true
                             }
                         }
-                    }
-                    if !spend(&mut spent_bytes, bytes.len() as u64, max_bytes) {
+                    } else {
+                        false
+                    };
+                    // Todo objeto que a origem entregou gasta o teto de bytes, gravado ou
+                    // descartado: um hub hostil não faz cada rodada baixar lixo sem teto (P-45).
+                    // O descartado não gasta objeto nem ocupa o lugar do bom.
+                    if !spend(&mut spent_bytes, len, max_bytes) {
                         stop_at_limit(&mut report, kind, Limit::Bytes);
                         break;
+                    }
+                    if discarded {
+                        continue;
                     }
                     if !spend_object(&mut spent_objects, max_objects) {
                         stop_at_limit(&mut report, kind, Limit::Objects);
@@ -447,21 +466,19 @@ where
                 // próxima rodada só o pega se a ausência for transitória (origem que lista e
                 // nunca entrega o acusa em toda rodada)
                 Ok(Fetched::Absent) => report.missing.push(id),
-                // o hash não bate. Só o blob gasta o teto, e estourá-lo encerra a fase dos blobs:
-                // os blobs bons listados depois dele não são copiados (custo aceito; os manifests
-                // já ficavam retidos por ele, `blob_gap`). Um manifest corrompido nunca reteve a
-                // rodada e não gasta (P-32)
+                // o hash não bate. O objeto lido gasta o teto de bytes (blob ou manifest) e,
+                // só se for blob, o de objetos: estourar encerra a fase e os blobs bons listados
+                // depois dele não são copiados (custo aceito; os manifests já ficavam retidos
+                // por ele, `blob_gap`)
                 Ok(Fetched::Corrupt { read }) => {
                     report.corrupt.push(id);
-                    if kind == ObjectKind::Blob {
-                        if !spend(&mut spent_bytes, read, max_bytes) {
-                            stop_at_limit(&mut report, kind, Limit::Bytes);
-                            break;
-                        }
-                        if !spend_object(&mut spent_objects, max_objects) {
-                            stop_at_limit(&mut report, kind, Limit::Objects);
-                            break;
-                        }
+                    if !spend(&mut spent_bytes, read, max_bytes) {
+                        stop_at_limit(&mut report, kind, Limit::Bytes);
+                        break;
+                    }
+                    if kind == ObjectKind::Blob && !spend_object(&mut spent_objects, max_objects) {
+                        stop_at_limit(&mut report, kind, Limit::Objects);
+                        break;
                     }
                 }
                 // inalcançável com os backends do repo (disco, S3, `HubStore`: nenhum devolve
@@ -526,19 +543,20 @@ fn stop_at_limit(report: &mut ReplicateReport, kind: ObjectKind, limit: Limit) {
 /// Com os manifests retidos (blob pulado), só lê os que o destino não tem e anota os de outra
 /// época. Falha de leitura de um manifest é ignorada: aqui nada é gravado nem acusado.
 ///
-/// Lê no máximo `budget.max_bytes` de manifests **que contam** (manifest ilegível ou que falha no
-/// hash não conta, então não há teto de banda para eles). É um orçamento só desta fase, que não
+/// Lê no máximo `budget.max_bytes` de manifests (os bytes que a origem entregou contam, inclusive
+/// quando o hash não bate; só o erro de leitura não conta). É um orçamento só desta fase, que não
 /// desconta o que a fase de gravação já gastou: uma rotação não pode ficar escondida por o teto
-/// da gravação ter acabado. O orçamento é conferido **antes** de cada leitura, então o primeiro
-/// manifest sempre é lido e a rodada passa do orçamento em no máximo um manifest (até
-/// `MAX_MANIFEST_OBJECT_BYTES`). Ao chegar ao orçamento com manifests ainda por ler, liga
-/// `byte_limit_reached` e para: a época nova entre os que ficaram sem ler só aparece numa rodada
-/// seguinte.
+/// da gravação ter acabado. O orçamento é conferido **antes** de cada leitura, então com
+/// `max_bytes >= 1` o primeiro manifest é lido (com 0, nenhum) e a fase passa do orçamento em no
+/// máximo um manifest (até `MAX_MANIFEST_OBJECT_BYTES`). Ao chegar ao orçamento com manifests
+/// ainda por ler, liga `byte_limit_reached` e para: a época nova entre os que ficaram sem ler só
+/// aparece numa rodada seguinte.
 ///
 /// O teto de objetos (`budget.max_objects`) é outro orçamento próprio: conta cada manifest cuja
 /// leitura devolve bytes, **inclusive** forjado, de outra época e malformado com hash válido (o
 /// teto de bytes daqui também conta esses); não contam o que os pulos filtram (`have`/`already`,
-/// `known`, `judged`) nem os que não devolvem bytes (`missing`, `unreadable`, hash que não bate).
+/// `known`, `judged`), `missing`, `unreadable` nem o hash que não bate (nesse último os bytes
+/// lidos contam no teto de bytes, não o objeto).
 /// A conferência é **antes** da leitura: ao chegar nele com manifests ainda por ler, liga
 /// `object_limit_reached` e para (com `max_objects >= 1` o primeiro é lido; com 0, nenhum); o
 /// que não coube nem foi lido. O teto de bytes é conferido antes do de objetos: com os dois
@@ -565,7 +583,8 @@ fn stop_at_limit(report: &mut ReplicateReport, kind: ObjectKind, limit: Limit) {
 /// O `known` do `Engine::pull` só recebe uma época estrangeira se `epoch <= mine`, ou se já foi
 /// reconhecida, ou se coube nas 256 pendências; fora disso ela é lida de novo, e gasta orçamento,
 /// a cada rodada. Malformado e próprio (aceito ou forjado) vão para `budget.judged`. Objeto que
-/// falha na leitura ou no hash não entra em nenhum e não gasta orçamento. Recusa sistêmica da
+/// falha na leitura não entra em nenhum e não conta bytes; o que falha no hash conta os bytes
+/// lidos e não entra em nenhum. Recusa sistêmica da
 /// origem (`refusal_aborts`) devolve `Err` e encerra a rodada; os demais erros de leitura seguem
 /// pulando o manifest.
 async fn classify_foreign<A: BlobStore, K, C>(
@@ -602,8 +621,8 @@ where
             report.object_limit_reached = true;
             break;
         }
-        match verified_get(from, &id).await {
-            Ok(Some(bytes)) => {
+        match verified_fetch(from, &id).await {
+            Ok(Fetched::Bytes(bytes)) => {
                 read_bytes = read_bytes.saturating_add(bytes.len() as u64);
                 read_objects = read_objects.saturating_add(1);
                 if is_envelope_of(ObjectKind::Manifest, &bytes) {
@@ -614,7 +633,12 @@ where
                 }
                 budget.judged.lock().unwrap().insert(id);
             }
-            Ok(None) => {}
+            // bytes que a origem entregou sem o hash do id: gastam o orçamento de leitura (não
+            // contam objeto nem entram no cache de julgados: uma leitura futura pode ser válida)
+            Ok(Fetched::Corrupt { read }) => {
+                read_bytes = read_bytes.saturating_add(read);
+            }
+            Ok(Fetched::Absent) => {}
             Err(e) if refusal_aborts(&e, policy.origin) => return Err(e),
             Err(_) => {}
         }
@@ -1599,8 +1623,8 @@ mod tests {
             order: vec![good_blob.0, bad_manifest.0, good_manifest.0],
         };
 
-        // teto 2: o blob bom gasta um, o manifest ruim não gasta (o teto de bytes também não o
-        // conta) e o manifest bom gasta o outro
+        // teto 2: o blob bom gasta um, o manifest ruim não gasta objeto (os bytes lidos dele
+        // gastam o teto de bytes, que aqui é u64::MAX) e o manifest bom gasta o outro
         let to = disk(&tmp, "destino");
         let report = budgeted_with(&from, &to, u64::MAX, 2).await;
         assert_eq!(report.corrupt, vec![bad_manifest.0]);
@@ -1790,6 +1814,404 @@ mod tests {
             ),
             (0, false, true)
         );
+    }
+
+    // ---------- o teto de bytes também paga o objeto lido e descartado (P-45) ----------
+
+    #[tokio::test]
+    async fn malformed_blobs_spend_the_round_byte_limit_and_end_the_round() {
+        let tmp = TempDir::new();
+        // quatro blobs malformados de 40 bytes (hash certo, sem envelope); teto para dois e meio
+        let bads: Vec<_> = (1..=4u8)
+            .map(|n| junk(ObjectKind::Blob, &[n; 40]))
+            .collect();
+        let from = disk(&tmp, "origem");
+        put_all(&from, &bads).await;
+        let order: Vec<ObjectId> = bads.iter().map(|(id, _)| *id).collect();
+        let source = Refuser::new(from, order.clone(), None);
+        let to = disk(&tmp, "destino");
+
+        let report = budgeted_with(&source, &to, 100, usize::MAX).await;
+
+        // lê 3 (40 + 40 + 40 passa de 100 no 3º, que é reportado); o 4º nem é lido
+        let read = order[..3].to_vec();
+        assert_eq!(source.gets(), read, "{report:?}");
+        assert_eq!(report.malformed, read, "{report:?}");
+        assert!(
+            report.byte_limit_reached && report.manifests_withheld,
+            "{report:?}"
+        );
+        assert!(!report.object_limit_reached, "{report:?}");
+        assert_eq!(report.copied, 0, "{report:?}");
+        assert_eq!(count(&to, ObjectKind::Blob).await, 0);
+    }
+
+    #[tokio::test]
+    async fn malformed_objects_that_fit_exactly_do_not_flag_and_one_byte_over_does() {
+        let tmp = TempDir::new();
+        // 50 + 50 = 100, exatamente o teto: lê os dois e não liga nada
+        let exact: Vec<_> = (1..=2u8)
+            .map(|n| junk(ObjectKind::Blob, &[n; 50]))
+            .collect();
+        let from = disk(&tmp, "origem-exato");
+        put_all(&from, &exact).await;
+        let order: Vec<ObjectId> = exact.iter().map(|(id, _)| *id).collect();
+        let source = Refuser::new(from, order.clone(), None);
+        let to = disk(&tmp, "destino-exato");
+        let report = budgeted_with(&source, &to, 100, usize::MAX).await;
+        assert_eq!(source.gets(), order, "{report:?}");
+        assert_eq!(report.malformed, order, "{report:?}");
+        assert!(
+            !report.byte_limit_reached && !report.manifests_withheld,
+            "{report:?}"
+        );
+
+        // mais um malformado de 1 byte: o terceiro passa do teto e encerra a rodada
+        let one_more = junk(ObjectKind::Blob, &[0xFF]);
+        let mut all = exact.clone();
+        all.push(one_more);
+        let from = disk(&tmp, "origem-excedeu");
+        put_all(&from, &all).await;
+        let order: Vec<ObjectId> = all.iter().map(|(id, _)| *id).collect();
+        let source = Refuser::new(from, order.clone(), None);
+        let to = disk(&tmp, "destino-excedeu");
+        let report = budgeted_with(&source, &to, 100, usize::MAX).await;
+        assert_eq!(source.gets(), order, "{report:?}");
+        assert_eq!(report.malformed, order, "{report:?}");
+        assert!(
+            report.byte_limit_reached && report.manifests_withheld,
+            "{report:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn forged_manifests_spend_the_round_byte_limit_and_end_the_round() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let base = publish_base(&a, &remote).await;
+        // três forjados do mesmo tamanho; o teto cabe dois
+        let forged: Vec<_> = (1..=3u8)
+            .map(|n| object(ObjectKind::Manifest, &[n; 60]))
+            .collect();
+        put_all(&remote, &forged).await;
+        let per = len_of(&forged[0]);
+        assert!(forged.iter().all(|o| len_of(o) == per));
+        let mut order: Vec<ObjectId> = forged.iter().map(|(id, _)| *id).collect();
+        order.push(base);
+        let source = Refuser::new(remote, order.clone(), None);
+
+        let report = b
+            .engine
+            .with_pull_limit(2 * per)
+            .pull(&source)
+            .await
+            .unwrap();
+
+        // lê os 3 forjados (2 per cabem; o 3º passa) e não chega ao manifest legítimo
+        assert_eq!(source.gets(), order[..3].to_vec(), "{report:?}");
+        assert_eq!(report.forged, order[..3].to_vec(), "{report:?}");
+        assert!(
+            report.byte_limit_reached && report.manifests_withheld,
+            "{report:?}"
+        );
+        assert_eq!(report.copied, 0, "{report:?}");
+        assert_eq!(b.local.has(&base).await, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn foreign_manifests_spend_the_round_byte_limit_and_end_the_round() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let base = publish_base(&a, &remote).await;
+        let foreign = [
+            header_of_epoch(2, b"a"),
+            header_of_epoch(2, b"b"),
+            header_of_epoch(2, b"c"),
+        ];
+        put_all(&remote, &foreign).await;
+        let per = len_of(&foreign[0]);
+        assert!(foreign.iter().all(|o| len_of(o) == per));
+        let mut order: Vec<ObjectId> = foreign.iter().map(|(id, _)| *id).collect();
+        order.push(base);
+        let source = Refuser::new(remote, order.clone(), None);
+
+        let report = b
+            .engine
+            .with_pull_limit(2 * per)
+            .pull(&source)
+            .await
+            .unwrap();
+
+        assert_eq!(source.gets(), order[..3].to_vec(), "{report:?}");
+        let mut expected: Vec<ForeignEpoch> = foreign.iter().map(|o| at(2, o)).collect();
+        expected.sort_by_key(|f| (f.epoch, f.id.hash));
+        assert_eq!(report.foreign_epochs, expected, "{report:?}");
+        assert!(
+            report.byte_limit_reached && report.manifests_withheld,
+            "{report:?}"
+        );
+        assert_eq!(report.copied, 0, "{report:?}");
+        assert_eq!(b.local.has(&base).await, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn corrupt_manifests_spend_the_round_byte_limit_and_end_the_round() {
+        let tmp = TempDir::new();
+        let from = disk(&tmp, "origem");
+        let good = object(ObjectKind::Manifest, b"bom");
+        let bads: Vec<_> = (1..=3u8)
+            .map(|n| object(ObjectKind::Manifest, &[n; 60]))
+            .collect();
+        let mut all = bads.clone();
+        all.push(good.clone());
+        put_all(&from, &all).await;
+        for (id, _) in &bads {
+            corrupt_on_disk(&tmp, "origem", id);
+        }
+        // `corrupt_on_disk` grava o texto adulterado: o tamanho lido vem da fonte
+        let read = std::fs::metadata(tmp.path().join("origem").join(bads[0].0.to_string()))
+            .unwrap()
+            .len();
+        let mut order: Vec<ObjectId> = bads.iter().map(|(id, _)| *id).collect();
+        order.push(good.0);
+        let source = Refuser::new(from, order.clone(), None);
+        let to = disk(&tmp, "destino");
+
+        let report = budgeted_with(&source, &to, 2 * read, usize::MAX).await;
+
+        // dois adulterados cabem no teto; o 3º passa e o manifest legítimo depois nem é lido
+        assert_eq!(source.gets(), order[..3].to_vec(), "{report:?}");
+        assert_eq!(report.corrupt.len(), 3, "{report:?}");
+        assert!(
+            report.byte_limit_reached && report.manifests_withheld,
+            "{report:?}"
+        );
+        assert_eq!(report.copied, 0, "{report:?}");
+        assert_eq!(count(&to, ObjectKind::Manifest).await, 0);
+    }
+
+    #[tokio::test]
+    async fn classify_foreign_counts_corrupt_manifest_reads_in_the_read_budget() {
+        let tmp = TempDir::new();
+        // blob fantasma (ausente, não gasta) segura os manifests; na classificação, os manifests
+        // servidos com o hash errado também gastam os bytes que a origem entregou
+        let ghost = ObjectId::of(ObjectKind::Blob, b"fantasma");
+        // caso 1: 3 adulterados de 60 bytes, teto 100 -> lê 2 e para antes do 3º
+        let bads: Vec<_> = (1..=3u8)
+            .map(|n| object(ObjectKind::Manifest, &[n; 60]))
+            .collect();
+        let remote = disk(&tmp, "remoto-3");
+        put_all(&remote, &bads).await;
+        for (n, (id, _)) in bads.iter().enumerate() {
+            fs::write(
+                tmp.path().join("remoto-3").join(id.to_string()),
+                vec![0xA0 + n as u8; 60],
+            )
+            .unwrap();
+        }
+        let mut order = vec![ghost];
+        order.extend(bads.iter().map(|(id, _)| *id));
+        let source = Refuser::new(remote, order, None);
+        let to = disk(&tmp, "destino-3");
+        let report = budgeted_with(&source, &to, 100, usize::MAX).await;
+        assert_eq!(
+            source.gets(),
+            vec![ghost, bads[0].0, bads[1].0],
+            "{report:?}"
+        );
+        assert_eq!(report.missing, vec![ghost], "{report:?}");
+        assert!(report.manifests_withheld, "{report:?}");
+        assert!(report.byte_limit_reached, "{report:?}");
+        assert_eq!(report.copied, 0, "{report:?}");
+
+        // controle: 2 adulterados de 60 bytes e teto 120: lê os dois, nada sobra, sem flag
+        let bads: Vec<_> = (1..=2u8)
+            .map(|n| object(ObjectKind::Manifest, &[n; 60]))
+            .collect();
+        let remote = disk(&tmp, "remoto-2");
+        put_all(&remote, &bads).await;
+        for (n, (id, _)) in bads.iter().enumerate() {
+            fs::write(
+                tmp.path().join("remoto-2").join(id.to_string()),
+                vec![0xA0 + n as u8; 60],
+            )
+            .unwrap();
+        }
+        let mut order = vec![ghost];
+        order.extend(bads.iter().map(|(id, _)| *id));
+        let source = Refuser::new(remote, order.clone(), None);
+        let to = disk(&tmp, "destino-2");
+        let report = budgeted_with(&source, &to, 120, usize::MAX).await;
+        assert_eq!(source.gets(), order, "{report:?}");
+        assert!(
+            !report.byte_limit_reached && report.manifests_withheld,
+            "{report:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_and_missing_objects_do_not_spend_the_round_byte_limit() {
+        let tmp = TempDir::new();
+        let from = disk(&tmp, "origem");
+        let ghost = ObjectId::of(ObjectKind::Blob, b"fantasma");
+        let bad = object(ObjectKind::Blob, b"ilegivel");
+        let good = object(ObjectKind::Blob, &[7u8; 60]);
+        put_all(&from, &[bad.clone(), good.clone()]).await;
+        let source = Refuser::new(
+            from,
+            vec![ghost, bad.0, good.0],
+            Some((bad.0, StoreError::Unavailable(io::ErrorKind::TimedOut))),
+        );
+        let to = disk(&tmp, "destino");
+
+        let report = budgeted_with(&source, &to, len_of(&good), usize::MAX).await;
+
+        assert_eq!(source.gets(), vec![ghost, bad.0, good.0], "{report:?}");
+        assert_eq!(report.missing, vec![ghost], "{report:?}");
+        assert_eq!(report.unreadable, vec![bad.0], "{report:?}");
+        assert_eq!(report.copied, 1, "{report:?}");
+        assert!(!report.byte_limit_reached, "{report:?}");
+        assert!(report.manifests_withheld, "{report:?}");
+        assert_eq!(to.has(&good.0).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn malformed_manifests_spend_the_round_byte_limit_and_withhold_the_rest() {
+        let tmp = TempDir::new();
+        // três manifests sem envelope de 60 bytes; o teto cabe um e o segundo já passa
+        let bads: Vec<_> = (1..=3u8)
+            .map(|n| junk(ObjectKind::Manifest, &[n; 60]))
+            .collect();
+        let from = disk(&tmp, "origem");
+        put_all(&from, &bads).await;
+        let order: Vec<ObjectId> = bads.iter().map(|(id, _)| *id).collect();
+        let source = Refuser::new(from, order.clone(), None);
+        let to = disk(&tmp, "destino");
+
+        let report = budgeted_with(&source, &to, 100, usize::MAX).await;
+
+        assert_eq!(source.gets(), order[..2].to_vec(), "{report:?}");
+        assert_eq!(report.malformed, order[..2].to_vec(), "{report:?}");
+        assert!(
+            report.byte_limit_reached && report.manifests_withheld,
+            "{report:?}"
+        );
+        assert_eq!(report.copied, 0, "{report:?}");
+        assert_eq!(count(&to, ObjectKind::Manifest).await, 0);
+    }
+
+    /// `Err(StoreError::Corrupt)` devolvido direto pelo `get` de um backend de terceiros é
+    /// acusado sem gastar bytes nem encerrar a rodada (os backends do repo não o produzem).
+    #[tokio::test]
+    async fn a_third_party_corrupt_error_is_reported_without_spending_the_limit() {
+        let tmp = TempDir::new();
+        let from = disk(&tmp, "origem");
+        let bad = object(ObjectKind::Blob, b"ilegivel");
+        let good = object(ObjectKind::Blob, &[7u8; 60]);
+        put_all(&from, &[bad.clone(), good.clone()]).await;
+        let source = Refuser::new(
+            from,
+            vec![bad.0, good.0],
+            Some((bad.0, StoreError::Corrupt)),
+        );
+        let to = disk(&tmp, "destino");
+
+        let report = budgeted_with(&source, &to, len_of(&good), usize::MAX).await;
+
+        assert_eq!(source.gets(), vec![bad.0, good.0], "{report:?}");
+        assert_eq!(report.corrupt, vec![bad.0], "{report:?}");
+        assert_eq!(report.copied, 1, "{report:?}");
+        assert!(!report.byte_limit_reached, "{report:?}");
+        assert!(report.manifests_withheld, "{report:?}");
+        assert_eq!(to.has(&good.0).await, Ok(true));
+    }
+
+    /// `replicate_limited` (o caminho do `Engine::push`) paga o objeto local malformado no teto
+    /// de bytes, como o `pull`.
+    #[tokio::test]
+    async fn push_spends_the_round_byte_limit_on_malformed_objects() {
+        let tmp = TempDir::new();
+        let from = disk(&tmp, "origem");
+        let junk_blob = junk(ObjectKind::Blob, &[3u8; 60]);
+        // 36 bytes de cabeçalho + 14 de corpo = 50 bytes
+        let good = object(ObjectKind::Blob, &[4u8; 14]);
+        put_all(&from, &[junk_blob.clone(), good.clone()]).await;
+        let source = Ordered {
+            inner: from,
+            order: vec![junk_blob.0, good.0],
+        };
+        let to = disk(&tmp, "destino");
+
+        let report = replicate_limited(&source, &to, 100).await.unwrap();
+
+        // 60 do lixo cabe; o bom de 50 levaria a 110 e encerra a rodada antes de gravar
+        assert_eq!(report.malformed, vec![junk_blob.0], "{report:?}");
+        assert!(report.byte_limit_reached, "{report:?}");
+        assert_eq!(report.copied, 0, "{report:?}");
+        assert_eq!(count(&to, ObjectKind::Blob).await, 0);
+    }
+
+    #[tokio::test]
+    async fn classify_foreign_corrupt_manifests_do_not_count_the_object_budget() {
+        let tmp = TempDir::new();
+        let ghost = ObjectId::of(ObjectKind::Blob, b"fantasma");
+        let corrupt: Vec<_> = (1..=2u8)
+            .map(|n| object(ObjectKind::Manifest, &[n; 60]))
+            .collect();
+        let remote = disk(&tmp, "remoto");
+        put_all(&remote, &corrupt).await;
+        for (n, (id, _)) in corrupt.iter().enumerate() {
+            fs::write(
+                tmp.path().join("remoto").join(id.to_string()),
+                vec![0xA0 + n as u8; 60],
+            )
+            .unwrap();
+        }
+        let mut order = vec![ghost];
+        order.extend(corrupt.iter().map(|(id, _)| *id));
+        let source = Refuser::new(remote, order.clone(), None);
+        let to = disk(&tmp, "destino");
+
+        // orçamento de objetos 1: os dois corruptos são lidos e nenhum conta objeto
+        let report = budgeted_with(&source, &to, u64::MAX, 1).await;
+
+        assert_eq!(source.gets(), order, "{report:?}");
+        assert_eq!(report.missing, vec![ghost], "{report:?}");
+        assert!(report.manifests_withheld, "{report:?}");
+        assert!(
+            !report.object_limit_reached && !report.byte_limit_reached,
+            "{report:?}"
+        );
+    }
+
+    /// O manifest de outra época cujo hash não bate na classificação não entra no `judged`: quando
+    /// o hub o corrige, a rodada seguinte no mesmo `Engine` o classifica.
+    #[tokio::test]
+    async fn a_corrupt_manifest_in_the_classification_is_read_again_when_the_hub_fixes_it() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let b = Device::new(&tmp, "b", false);
+        let bad_blob = object(ObjectKind::Blob, b"ruim");
+        let foreign = header_of_epoch(2, b"rotacao");
+        put_all(&remote, &[bad_blob.clone(), foreign.clone()]).await;
+        corrupt_on_disk(&tmp, "remoto", &bad_blob.0);
+        corrupt_on_disk(&tmp, "remoto", &foreign.0);
+
+        // 1ª rodada: o blob continua ruim, e o manifest de época 2 é servido com o hash errado
+        let first = b.engine.pull(&remote).await.unwrap();
+        assert_eq!(first.corrupt, vec![bad_blob.0], "{first:?}");
+        assert!(first.manifests_withheld, "{first:?}");
+        assert!(first.foreign_epochs.is_empty(), "{first:?}");
+        assert_eq!(first.copied, 0, "{first:?}");
+
+        // o hub conserta os bytes do manifest (o blob ruim continua ruim)
+        remote.put(&foreign.0, &foreign.1).await.unwrap();
+        let second = b.engine.pull(&remote).await.unwrap();
+        assert_eq!(second.corrupt, vec![bad_blob.0], "{second:?}");
+        assert_eq!(second.foreign_epochs, vec![at(2, &foreign)], "{second:?}");
+        assert_eq!(b.engine.foreign_epochs().await, Ok(vec![at(2, &foreign)]));
     }
 
     /// Origem cuja `list` devolve uma ordem fixa: a do disco (`read_dir`) não é especificada.

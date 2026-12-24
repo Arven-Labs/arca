@@ -540,8 +540,9 @@ impl<S: BlobStore> Engine<S> {
         self
     }
 
-    /// Troca o teto de bytes que uma rodada de `pull` grava, contados com os bytes lidos de blob
-    /// corrompido (padrão: `MAX_PULL_BYTES`, 1 GiB, valor de palpite). Os testes não podem alocar
+    /// Troca o teto de bytes que uma rodada de `pull` lê da origem, contados os bytes gravados e
+    /// os descartados (blob corrompido, malformado, manifest forjado, de outra época ou
+    /// corrompido; padrão: `MAX_PULL_BYTES`, 1 GiB, valor de palpite). Os testes não podem alocar
     /// 1 GiB, e quem repete o `pull` até acabar (o Warden, na troca de chave) precisa prová-lo
     /// com um teto baixo.
     ///
@@ -568,8 +569,9 @@ impl<S: BlobStore> Engine<S> {
         self
     }
 
-    /// Troca o teto de bytes que uma rodada de `push` grava, contados com os bytes lidos de blob
-    /// corrompido (padrão: `MAX_PUSH_BYTES`, 1 GiB, valor de palpite). Os testes não podem alocar
+    /// Troca o teto de bytes que uma rodada de `push` lê da origem, contados os bytes gravados e
+    /// os descartados (blob corrompido, malformado, manifest corrompido; padrão:
+    /// `MAX_PUSH_BYTES`, 1 GiB, valor de palpite). Os testes não podem alocar
     /// 1 GiB, e quem repete o `push` até acabar precisa prová-lo com um teto baixo.
     ///
     /// Baixar o teto só traz mais rodadas incompletas (`ReplicateReport::byte_limit_reached`): `Ok`
@@ -918,29 +920,32 @@ impl<S: BlobStore> Engine<S> {
     /// na memória deste `Engine`). Toma a trava do estado: ocupado é `Busy`. É o único caminho
     /// público para trazer objetos de fora; o inverso é `push`.
     ///
-    /// O teto da rodada (`MAX_PULL_BYTES`, 1 GiB, valor de palpite) conta os bytes gravados e os
-    /// de blob corrompido lido. **Sem teto de banda:** malformado, manifest forjado, manifest de
-    /// outra época, manifest corrompido e `unreadable` são lidos e descartados sem gastar o teto
-    /// (o `read_capped` do `HubStore` lê até o teto do tipo, até 256 MiB por blob, e devolve
-    /// `Unavailable(InvalidData)`, que cai em `unreadable`; lido em `hub.rs`). Um blob corrompido
-    /// persistente cuja soma passa do teto encerra a fase dos blobs: os blobs bons listados
-    /// depois dele não são copiados, e os manifests já ficavam retidos. Com
+    /// O teto da rodada (`MAX_PULL_BYTES`, 1 GiB, valor de palpite) conta os bytes **lidos** da
+    /// origem: os gravados e os descartados na gravação (blob corrompido, malformado, manifest
+    /// forjado, de outra época ou corrompido; P-45). Um lixo persistente cuja soma passa do teto
+    /// encerra a rodada, como o blob corrompido já fazia: os objetos bons listados depois dele
+    /// ficam para a rodada seguinte (custo aceito). `missing` e `unreadable` não têm bytes
+    /// contados (o `read_capped` do `HubStore` lê até o teto do tipo, até 256 MiB por blob, e
+    /// devolve `Unavailable(InvalidData)`, que cai em `unreadable`; lido em `hub.rs`). Com
     /// os manifests retidos, lê manifests só para classificar épocas até o mesmo orçamento:
     /// este passa dele por no máximo um manifest que conte (até `MAX_MANIFEST_OBJECT_BYTES`);
-    /// manifest ilegível ou que falha no hash não conta nessa fase (`classify_foreign`). Ver
+    /// no `classify_foreign` o erro de leitura não conta, e o manifest cujo hash não bate conta
+    /// os bytes lidos. Ver
     /// `ReplicateReport::byte_limit_reached` para o que o teto não cobre. **`Ok` com
     /// `byte_limit_reached`, `object_limit_reached` ou `manifests_withheld` ligado é rodada
     /// incompleta**: nenhum manifest foi gravado sem os blobs que ele cita. **O teto de objetos
     /// (`MAX_PULL_OBJECTS` = `MAX_FILES` = 100 000, palpite não medido)** tem dois orçamentos
     /// separados do mesmo tamanho. Na gravação gasta um por objeto gravado (blob ou manifest) e
-    /// um por blob corrompido lido, o mesmo critério do teto de bytes: `already`, o que o
+    /// um por blob corrompido lido: `already`, o que o
     /// `known` pula, `malformed`, forjado, de outra época, manifest corrompido, `missing` e
-    /// `unreadable` não gastam (lixo listado antes não pode travar a gravação dos bons); o
+    /// `unreadable` não gastam objeto (lixo listado antes não gasta o teto de objetos; o de
+    /// bytes conta os bytes lidos desses descartados e pode encerrar a rodada); o
     /// objeto que não coube já foi lido e volta na rodada seguinte. Na classificação de época
     /// (`classify_foreign`), gasta um por manifest cuja leitura devolve bytes, **inclusive**
     /// forjado, de outra época e malformado com hash válido; não gastam o que os pulos filtram
     /// (`have`/`already`, `known`, `judged`) nem os que não devolvem bytes (`missing`,
-    /// `unreadable`, hash que não bate); a conferência é antes da leitura, então o próximo que
+    /// `unreadable`, hash que não bate; nesse último os bytes contam no teto de bytes, não o
+    /// objeto); a conferência é antes da leitura, então o próximo que
     /// não coube nem foi lido. Ao estourar em qualquer fase, liga `object_limit_reached` e para
     /// a rodada (a seguinte continua); `manifests_withheld` liga como no teto de bytes. Quando
     /// os dois tetos impedem o mesmo objeto, só `byte_limit_reached` liga (o de bytes é
@@ -1039,12 +1044,14 @@ impl<S: BlobStore> Engine<S> {
     /// um manifest local listado e não entregue só aparece em `ReplicateReport::missing`, sem
     /// ligar a flag. O caminho inverso é `pull`.
     ///
-    /// **Teto de bytes da rodada (`MAX_PUSH_BYTES`, P-45):** conta o que é **gravado** no remoto
-    /// mais os bytes de **blob corrompido** lido da origem; ao estourar, `byte_limit_reached` e
+    /// **Teto de bytes da rodada (`MAX_PUSH_BYTES`, P-45):** conta o que é lido da origem local,
+    /// gravado no remoto ou descartado (blob corrompido, malformado, manifest corrompido); ao
+    /// estourar, `byte_limit_reached` e
     /// `manifests_withheld` ligam (`Ok` não é sucesso) e a próxima chamada continua do que o
     /// remoto ainda não tem (idempotente). O objeto que não coube já foi lido e volta na rodada
-    /// seguinte. Sem teto de banda para `malformed`, manifest corrompido, `missing` e
-    /// `unreadable`. O push não classifica época (`classify_foreign` não roda): os manifests
+    /// seguinte. Sem contagem de bytes para `missing` e `unreadable` (o que não gastou o teto
+    /// está em `ReplicateReport::byte_limit_reached`). O push não classifica época
+    /// (`classify_foreign` não roda): os manifests
     /// retidos não são lidos só para isso, e um `Unavailable(WouldBlock)` de um deles não aborta
     /// o push (limite no P-45).
     pub async fn push<R: BlobStore>(&self, remote: &R) -> Result<ReplicateReport, StoreError> {
