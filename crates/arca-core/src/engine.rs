@@ -492,6 +492,10 @@ pub struct Engine<S> {
     pull_start: StartAt,
     /// Teto de bytes de uma rodada de `push` (`MAX_PUSH_BYTES`); só os testes o baixam.
     pub(crate) push_max_bytes: u64,
+    /// Quantas vezes `Manifest::open` rodou neste `Engine` (contador só de teste, P-45 (1b)):
+    /// prova que o mesmo manifest não é reaberto no mesmo `Engine`.
+    #[cfg(test)]
+    opened_count: std::sync::atomic::AtomicUsize,
 }
 
 impl<S: BlobStore> Engine<S> {
@@ -517,6 +521,8 @@ impl<S: BlobStore> Engine<S> {
             pull_max_objects: MAX_PULL_OBJECTS,
             pull_start: StartAt::Random,
             push_max_bytes: MAX_PUSH_BYTES,
+            #[cfg(test)]
+            opened_count: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -856,6 +862,9 @@ impl<S: BlobStore> Engine<S> {
         let bytes = verified_get(&self.store, id)
             .await?
             .ok_or(EngineError::MissingObject)?;
+        #[cfg(test)]
+        self.opened_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Manifest::open(&self.keys, &bytes)?)
     }
 
@@ -869,6 +878,9 @@ impl<S: BlobStore> Engine<S> {
         if header.key_epoch != self.keys.epoch() {
             return Ok(Read::OtherEpoch(header.key_epoch));
         }
+        #[cfg(test)]
+        self.opened_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(match Manifest::open(&self.keys, &bytes) {
             Ok(manifest) => Read::Opened(manifest),
             Err(e) => Read::Unreadable(e.into()),
@@ -1641,6 +1653,8 @@ impl<S: BlobStore> Engine<S> {
             pull_max_objects: self.pull_max_objects,
             pull_start: self.pull_start,
             push_max_bytes: self.push_max_bytes,
+            #[cfg(test)]
+            opened_count: std::sync::atomic::AtomicUsize::new(0),
         };
         // uma trava só: pedi-la de novo (pelo `snapshot` do `next`) daria `Busy` contra mim mesmo
         let _state_lock = self.lock_state().await?;
@@ -11010,5 +11024,154 @@ mod tests {
             tree(&fresh),
             contents(&[("a.md", b"1".as_slice()), ("b.md", b"2".as_slice())])
         );
+    }
+
+    // ---------- P-45 (1b): o mesmo Engine não reabre manifest ----------
+
+    /// Quantas vezes este `Engine` chamou `Manifest::open` (contador só de teste).
+    fn opens(eng: &Engine<impl BlobStore>) -> usize {
+        eng.opened_count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Dois snapshots (s1, s2) no mesmo `DiskStore`, feitos por um `Engine` do `Rig`.
+    async fn two_manifests(rig: &Rig, vault: &Path) -> (ObjectId, ObjectId) {
+        let eng = rig.engine("pc");
+        write(vault, "a.md", b"1");
+        let (s1, ..) = created(eng.snapshot(&vault_only(vault), 1).await.unwrap());
+        write(vault, "b.md", b"2");
+        let (s2, ..) = created(eng.snapshot(&vault_only(vault), 2).await.unwrap());
+        (s1, s2)
+    }
+
+    #[tokio::test]
+    async fn heads_in_the_same_engine_opens_each_manifest_once() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        let (_s1, s2) = two_manifests(&rig, &vault).await;
+        let eng = rig.engine("pc");
+        assert_eq!(opens(&eng), 0);
+        let first = eng.heads().await.unwrap();
+        assert_eq!(opens(&eng), 2, "a 1ª chamada abre os dois manifests");
+        assert_eq!(first.tips.len(), 1);
+        assert_eq!(first.tips[0].id, s2);
+        let second = eng.heads().await.unwrap();
+        assert_eq!(first, second);
+        assert_eq!(opens(&eng), 2, "a 2ª chamada no mesmo Engine não reabre");
+    }
+
+    #[tokio::test]
+    async fn a_new_manifest_is_opened_once_and_the_old_ones_are_not_reopened() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        let (_s1, s2) = two_manifests(&rig, &vault).await;
+        let eng = rig.engine("pc");
+        let before = eng.heads().await.unwrap();
+        assert_eq!(before.tips[0].id, s2);
+        assert_eq!(opens(&eng), 2);
+        // outro dispositivo grava um manifest novo no mesmo store
+        let other = rig.engine("portatil");
+        write(&vault, "c.md", b"3");
+        let (s3, ..) = created(other.snapshot(&vault_only(&vault), 3).await.unwrap());
+        let after = eng.heads().await.unwrap();
+        assert_eq!(after.tips.len(), 1);
+        assert_eq!(after.tips[0].id, s3);
+        assert_eq!(opens(&eng), 3, "só o manifest novo foi aberto");
+    }
+
+    #[tokio::test]
+    async fn merge_and_conflicts_between_after_heads_do_not_reopen_manifests() {
+        let h = hist().await;
+        let eng = h.rig.engine("pc");
+        let _ = eng.heads().await.unwrap();
+        assert_eq!(opens(&eng), 2);
+        assert_eq!(
+            eng.merge(3).await,
+            Ok(MergeOutcome::Nothing { head: Some(h.v2) })
+        );
+        assert_eq!(opens(&eng), 2, "merge não reabre");
+        assert!(eng
+            .conflicts_between(Some(&h.v1), &h.v2)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(opens(&eng), 2, "conflicts_between não reabre");
+    }
+
+    #[tokio::test]
+    async fn apply_after_heads_does_not_reopen_from_or_to() {
+        let h = hist().await;
+        let eng = h.rig.engine("pc");
+        let _ = eng.heads().await.unwrap();
+        assert_eq!(opens(&eng), 2);
+        let applied = eng
+            .apply(Some(&h.v1), &h.v2, &vault_only(&h.target))
+            .await
+            .unwrap();
+        assert_eq!(
+            applied,
+            Applied {
+                created: 2,
+                updated: 1,
+                removed: 3,
+                unchanged: 2,
+                skipped: 0
+            }
+        );
+        assert_eq!(opens(&eng), 2, "apply não reabre from/to nem o grafo");
+    }
+
+    #[tokio::test]
+    async fn a_store_failure_between_heads_is_not_masked_by_the_cache() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        let (_s1, s2) = two_manifests(&rig, &vault).await;
+        let lag = LaggedList::new(&rig.store);
+        let eng = lagged(&lag, &state_path(&rig));
+        let _ = eng.heads().await.unwrap();
+        assert_eq!(opens(&eng), 2);
+        lag.fail_get(&s2);
+        assert_eq!(
+            eng.heads().await,
+            Err(EngineError::Store(StoreError::Unavailable(
+                std::io::ErrorKind::Other
+            )))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_manifest_gone_from_the_store_after_heads_is_rejected_not_a_tip() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        let (s1, s2) = two_manifests(&rig, &vault).await;
+        let lag = LaggedList::new(&rig.store);
+        let eng = lagged(&lag, &state_path(&rig));
+        let warm = eng.heads().await.unwrap();
+        assert_eq!(warm.tips[0].id, s2);
+        assert_eq!(opens(&eng), 2);
+        lag.lose(&s2);
+        let heads = eng.heads().await.unwrap();
+        assert_eq!(heads.tips.iter().map(|h| h.id).collect::<Vec<_>>(), [s1]);
+        assert_eq!(heads.rejected.len(), 1);
+        assert_eq!(heads.rejected[0].id, s2);
+        assert_eq!(heads.rejected[0].error, EngineError::MissingObject);
+    }
+
+    #[tokio::test]
+    async fn begin_epoch_does_not_reopen_and_starts_with_an_empty_cache() {
+        let h = hist().await;
+        let eng = h.rig.engine("pc");
+        let heads = eng.heads().await.unwrap();
+        assert_eq!(heads.tips.len(), 1);
+        assert_eq!(opens(&eng), 2);
+        let (next, _) = eng
+            .begin_epoch(&new_key(), &vault_only(&h.target), 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            opens(&eng),
+            2,
+            "begin_epoch não reabre os manifests do velho"
+        );
+        assert_eq!(opens(&next), 0, "o Engine novo da época não abriu o antigo");
     }
 }
