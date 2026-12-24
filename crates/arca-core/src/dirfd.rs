@@ -259,38 +259,7 @@ mod imp {
     /// segue link, como o `create_dir_all` de antes, e pasta que já existe fica como está.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn create_root_dir(path: &Path) -> io::Result<()> {
-        let mut fd: Option<OwnedFd> = None;
-        for part in path.components() {
-            match part {
-                Component::RootDir => fd = Some(openat(CWD, "/", WALK, Mode::empty())?),
-                Component::CurDir => continue,
-                Component::ParentDir => fd = Some(at(&fd, OsStr::new(".."), WALK)?),
-                Component::Normal(name) => {
-                    let next = match at(&fd, name, WALK) {
-                        Ok(next) => next,
-                        Err(Errno::NOENT) => {
-                            let made = match &fd {
-                                Some(f) => mkdirat(f, name, Mode::RWXU),
-                                None => mkdirat(CWD, name, Mode::RWXU),
-                            };
-                            match made {
-                                Ok(()) | Err(Errno::EXIST) => {}
-                                Err(e) => return Err(e.into()),
-                            }
-                            at(&fd, name, WALK)?
-                        }
-                        Err(e) => return Err(e.into()),
-                    };
-                    fd = Some(next);
-                }
-                Component::Prefix(_) => return Err(io::ErrorKind::InvalidInput.into()),
-            }
-        }
-        if fd.is_none() {
-            // `""` ou `.`: não há componente a criar
-            return std::fs::create_dir_all(path);
-        }
-        Ok(())
+        crate::disk::create_private_dir(path)
     }
 
     /// Fora do Linux/Android: o `create_dir_all` por caminho, como antes.
