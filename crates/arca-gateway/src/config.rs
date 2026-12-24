@@ -268,6 +268,9 @@ mod tests {
 
     const PUB1_HEX: &str = "a1037dc94fb551c60fe40fb77c4b8f92c554f952026e9339094c5819024c3192";
     const PUB2_HEX: &str = "e2c75b9e22b7fee576b30b93572deb302e1a10573aaf5b72e5baa83f045697d1";
+    /// Pública do antigo `TEST_PUB_HEX` de `config.rs` (o par saiu na Sessão 233, #827), ainda
+    /// no histórico do git (P-54).
+    const PUB_OLD_HEX: &str = "3f8664789b21e5d54cab1433dbaa008fa6e92489023ae27db3b3b878a124c239";
     const SUB: &str = "0190f3a2-7c1b-7d2e-8a3f-4b5c6d7e8f90";
 
     /// Par Ed25519 efêmero dos testes: a privada só existe em memória (PKCS#8 DER) e nunca vai
@@ -501,7 +504,7 @@ mod tests {
     fn config_rejects_the_published_test_public_keys() {
         let pair = ephemeral_test_key();
         let mut accepted = Vec::new();
-        for pub_hex in [PUB1_HEX, PUB2_HEX] {
+        for pub_hex in [PUB1_HEX, PUB2_HEX, PUB_OLD_HEX] {
             for kid in ["k1", "prod"] {
                 let mut map = valid_map(&pair.pub_hex);
                 map.insert(ENV_TOKEN_KEYS, format!("[{}]", key_entry(kid, pub_hex)));
@@ -546,7 +549,11 @@ mod tests {
         // trocada para provar que a comparação é dos 32 bytes inteiros, não de um prefixo.
         let pair = ephemeral_test_key();
         let mut refused = Vec::new();
-        for (name, published) in [("PUB1", PUB1_HEX), ("PUB2", PUB2_HEX)] {
+        for (name, published) in [
+            ("PUB1", PUB1_HEX),
+            ("PUB2", PUB2_HEX),
+            ("antigo", PUB_OLD_HEX),
+        ] {
             for position in 0..32 {
                 let mut bytes = unhex(published);
                 bytes[position] ^= 0x01;
