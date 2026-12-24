@@ -11162,6 +11162,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_store_failure_between_read_manifest_calls_is_not_masked_by_the_cache() {
+        let h = hist().await;
+        let lag = LaggedList::new(&h.rig.store);
+        let eng = lagged(&lag, &state_path(&h.rig));
+        let _ = eng.heads().await.unwrap();
+        assert_eq!(opens(&eng), 2);
+        lag.fail_get(&h.v2);
+        assert_eq!(
+            eng.verify_restore(&h.v2).await,
+            Err(EngineError::Store(StoreError::Unavailable(
+                std::io::ErrorKind::Other
+            )))
+        );
+    }
+
+    #[tokio::test]
     async fn a_manifest_gone_from_the_store_after_heads_is_rejected_not_a_tip() {
         let rig = Rig::new();
         let vault = rig.dir("vault");
