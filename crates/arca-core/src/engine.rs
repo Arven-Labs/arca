@@ -514,7 +514,7 @@ impl<S: BlobStore> Engine<S> {
             foreign_seen: Mutex::new(Seen::new(MAX_SEEN)),
             judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
             pull_max_bytes: MAX_PULL_BYTES,
-            pull_max_objects: MAX_PULL_OBJECTS,
+            pull_max_objects: MAX_PULL_OBJECTS + 1,
             pull_start: StartAt::Random,
             push_max_bytes: MAX_PUSH_BYTES,
         })
