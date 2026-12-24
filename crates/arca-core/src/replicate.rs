@@ -1478,6 +1478,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_object_limit_on_the_blobs_withholds_the_manifests_even_if_the_destination_has_them()
+    {
+        let tmp = TempDir::new();
+        let blobs: Vec<_> = (0..2u8)
+            .map(|i| object(ObjectKind::Blob, &[i; 100]))
+            .collect();
+        let manifest = object(ObjectKind::Manifest, b"m");
+        let from = disk(&tmp, "origem");
+        put_all(&from, &blobs).await;
+        from.put(&manifest.0, &manifest.1).await.unwrap();
+        let to = disk(&tmp, "destino");
+        to.put(&manifest.0, &manifest.1).await.unwrap();
+
+        // a rodada para no 2º blob pelo teto de objetos; o manifest já está no destino, mas a
+        // rodada continua incompleta e `manifests_withheld` liga (como no teto de bytes)
+        let report = budgeted_with(&from, &to, u64::MAX, 1).await;
+        assert_eq!(
+            (
+                report.copied,
+                report.object_limit_reached,
+                report.manifests_withheld
+            ),
+            (1, true, true)
+        );
+        assert_eq!(to.has(&blobs[0].0).await, Ok(true));
+        assert_eq!(to.has(&blobs[1].0).await, Ok(false));
+    }
+
+    #[tokio::test]
     async fn the_object_limit_counts_a_corrupt_blob_as_one_object() {
         let tmp = TempDir::new();
         let bad_blob = object(ObjectKind::Blob, b"blob-ruim");
