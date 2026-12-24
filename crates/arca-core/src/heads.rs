@@ -95,7 +95,7 @@ fn head_indices<M: AsManifest>(manifests: &[(ObjectId, M)]) -> Vec<usize> {
     groups
         .into_iter()
         .filter(|group| !group.iter().any(|i| cited.contains(&manifests[*i].0.hash)))
-        .map(|group| group[0])
+        .map(|group| *group.last().unwrap())
         .collect()
 }
 
