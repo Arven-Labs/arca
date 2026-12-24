@@ -174,7 +174,8 @@ mod tests {
         inner: Backend,
         blob_reads: Arc<Mutex<Vec<ObjectId>>>,
         has_calls: Arc<Mutex<usize>>,
-        fail_get: Arc<Mutex<Option<ObjectId>>>,
+        fail_get: Arc<Mutex<Option<(ObjectId, io::ErrorKind)>>>,
+        fail_has: Arc<Mutex<Option<(ObjectId, io::ErrorKind)>>>,
         fail_list: Arc<AtomicBool>,
     }
 
@@ -186,13 +187,20 @@ mod tests {
             if id.kind == ObjectKind::Blob {
                 self.blob_reads.lock().unwrap().push(*id);
             }
-            if *self.fail_get.lock().unwrap() == Some(*id) {
-                return Err(StoreError::Unavailable(io::ErrorKind::Other));
+            if let Some((fail, kind)) = *self.fail_get.lock().unwrap() {
+                if fail == *id {
+                    return Err(StoreError::Unavailable(kind));
+                }
             }
             self.inner.get(id).await
         }
         async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
             *self.has_calls.lock().unwrap() += 1;
+            if let Some((fail, kind)) = *self.fail_has.lock().unwrap() {
+                if fail == *id {
+                    return Err(StoreError::Unavailable(kind));
+                }
+            }
             self.inner.has(id).await
         }
         async fn list(&self, kind: ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
@@ -242,6 +250,7 @@ mod tests {
                 blob_reads: Arc::default(),
                 has_calls: Arc::default(),
                 fail_get: Arc::default(),
+                fail_has: Arc::default(),
                 fail_list: Arc::default(),
             };
             let vault = tmp.path().join("vault");
@@ -467,7 +476,7 @@ mod tests {
     async fn a_blob_whose_read_fails_is_unreadable_and_the_others_are_still_read() {
         let fx = Fx::new().await;
         let all = fx.blobs().await;
-        *fx.spy.fail_get.lock().unwrap() = Some(all[1]);
+        *fx.spy.fail_get.lock().unwrap() = Some((all[1], io::ErrorKind::Other));
         fx.clear_reads();
         let report = fx
             .engine
@@ -481,6 +490,106 @@ mod tests {
         assert_eq!(report.sampled, 3);
         assert_eq!(fx.reads().len(), 3, "a falha de um blob parou a rodada");
         assert!(!report.clean);
+    }
+
+    #[tokio::test]
+    async fn verify_presence_aborts_on_would_block_and_does_not_check_the_rest() {
+        let fx = Fx::new().await;
+        let all = fx.blobs().await;
+        *fx.spy.fail_has.lock().unwrap() = Some((all[1], io::ErrorKind::WouldBlock));
+        fx.clear_reads();
+        let got = fx.engine.verify(VerifyMode::Presence).await;
+        assert!(
+            matches!(
+                got,
+                Err(EngineError::Store(StoreError::Unavailable(
+                    io::ErrorKind::WouldBlock
+                )))
+            ),
+            "{got:?}"
+        );
+        assert_eq!(*fx.spy.has_calls.lock().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn verify_presence_aborts_on_permission_denied_and_does_not_check_the_rest() {
+        let fx = Fx::new().await;
+        let all = fx.blobs().await;
+        *fx.spy.fail_has.lock().unwrap() = Some((all[1], io::ErrorKind::PermissionDenied));
+        fx.clear_reads();
+        let got = fx.engine.verify(VerifyMode::Presence).await;
+        assert!(
+            matches!(
+                got,
+                Err(EngineError::Store(StoreError::Unavailable(
+                    io::ErrorKind::PermissionDenied
+                )))
+            ),
+            "{got:?}"
+        );
+        assert_eq!(*fx.spy.has_calls.lock().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn verify_presence_keeps_other_unavailable_kinds_as_per_blob_unreadable() {
+        let fx = Fx::new().await;
+        let all = fx.blobs().await;
+        *fx.spy.fail_has.lock().unwrap() = Some((all[1], io::ErrorKind::Other));
+        fx.clear_reads();
+        let report = fx.engine.verify(VerifyMode::Presence).await.unwrap();
+        assert_eq!(report.unreadable, vec![all[1]]);
+        assert!(!report.clean);
+        assert_eq!(*fx.spy.has_calls.lock().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn verify_sample_aborts_on_would_block_and_does_not_read_the_rest() {
+        let fx = Fx::new().await;
+        let all = fx.blobs().await;
+        *fx.spy.fail_get.lock().unwrap() = Some((all[1], io::ErrorKind::WouldBlock));
+        fx.clear_reads();
+        let got = fx
+            .engine
+            .verify(VerifyMode::Sample {
+                max_blobs: 3,
+                offset: 0,
+            })
+            .await;
+        assert!(
+            matches!(
+                got,
+                Err(EngineError::Store(StoreError::Unavailable(
+                    io::ErrorKind::WouldBlock
+                )))
+            ),
+            "{got:?}"
+        );
+        assert_eq!(fx.reads(), all[0..2].to_vec());
+    }
+
+    #[tokio::test]
+    async fn verify_sample_aborts_on_permission_denied_and_does_not_read_the_rest() {
+        let fx = Fx::new().await;
+        let all = fx.blobs().await;
+        *fx.spy.fail_get.lock().unwrap() = Some((all[1], io::ErrorKind::PermissionDenied));
+        fx.clear_reads();
+        let got = fx
+            .engine
+            .verify(VerifyMode::Sample {
+                max_blobs: 3,
+                offset: 0,
+            })
+            .await;
+        assert!(
+            matches!(
+                got,
+                Err(EngineError::Store(StoreError::Unavailable(
+                    io::ErrorKind::PermissionDenied
+                )))
+            ),
+            "{got:?}"
+        );
+        assert_eq!(fx.reads(), all[0..2].to_vec());
     }
 
     #[tokio::test]
