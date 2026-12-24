@@ -1,9 +1,11 @@
 //! Replicação entre armazenamentos (`SPEC-TECNICA.md` §4 e §6, Fase 2a, PR 5).
 //!
-//! `replicate(origem, destino)` copia bytes opacos: não tem chave e não abre manifest. Não é
-//! público (P-32.b): o consumidor usa `Engine::push` (local para o remoto) e `Engine::pull`
-//! (remoto para o local, que recusa o manifest forjado). `replicate(remoto, local)` reabriria o
-//! P-32. Quem agenda (segundo plano, retry) é o consumidor; o núcleo não cria tarefas.
+//! `replicate_limited(origem, destino, max_bytes)` copia bytes opacos: não tem chave e não abre
+//! manifest. Não é público (P-32.b): o consumidor usa `Engine::push` (local para o remoto, com
+//! `MAX_PUSH_BYTES` por rodada e sem classificar época) e `Engine::pull` (remoto para o local,
+//! que recusa o manifest forjado). `replicate(origem, destino)` é o atalho sem teto só dos
+//! testes. `replicate(remoto, local)` reabriria o P-32. Quem agenda (segundo plano, retry) é o
+//! consumidor; o núcleo não cria tarefas.
 
 use crate::backend::Backend;
 use crate::engine::ForeignEpoch;
@@ -28,9 +30,11 @@ pub struct ReplicateReport {
     /// assim retém os manifests, como `corrupt`. Um manifest assim **não** retém nada nem liga
     /// `manifests_withheld` (ele sumiu entre o `list` e o `get`, ou a origem mente na lista): só
     /// fica acusado aqui. Quem decide marcar "replicado" olha também esta lista, não só
-    /// `manifests_withheld`. Limites: (1) com blob pulado (`blob_gap`) os manifests vão para
-    /// `classify_foreign`, que ignora `Absent` sem acusar, então "acusado aqui" vale só sem blob
-    /// pulado (e nesse caso `manifests_withheld` já está ligado); (2) a rodada seguinte só pega
+    /// `manifests_withheld`. Limites: (1) com blob pulado (`blob_gap`) o laço de manifests nem
+    /// lê os ids: no `Engine::pull` eles vão para `classify_foreign`, que ignora `Absent` sem
+    /// acusar, e no `Engine::push` `classify_foreign` não roda (nada é acusado lá também); então
+    /// "acusado aqui" vale só sem blob pulado (e nesse caso `manifests_withheld` já está
+    /// ligado); (2) a rodada seguinte só pega
     /// o manifest se a ausência foi transitória: uma origem que lista e nunca entrega o deixa
     /// acusado em toda rodada.
     pub missing: Vec<ObjectId>,
@@ -44,7 +48,8 @@ pub struct ReplicateReport {
     pub malformed: Vec<ObjectId>,
     /// Manifests com envelope válido que o filtro da chamada recusou (em `Engine::pull`: não
     /// abrem com a chave da época do dispositivo, ou seja, forjados ou de outro Vault): nunca
-    /// gravados, e não retêm os demais manifests. O `replicate` cru não filtra e deixa isto vazio.
+    /// gravados, e não retêm os demais manifests. O `replicate` cru e o `Engine::push` não
+    /// filtram e deixam isto vazio.
     pub forged: Vec<ObjectId>,
     /// `true` se algum manifest deixou de ser gravado por causa de blob ou de teto de bytes.
     /// **Não** liga para o manifest que a origem listou e não entregou: esse só entra em
@@ -101,7 +106,8 @@ pub struct ReplicateReport {
     /// Manifests de **outra época** (maior ou menor) que o dispositivo não abre, classificados
     /// pelo cabeçalho em claro nesta rodada: **nunca gravados** (ADR 0018, item 2) e, mesmo com
     /// blobs retidos, ainda classificados. O cabeçalho não é autenticado: é dica, não fato.
-    /// Em ordem `(época, hash)`. O `replicate` cru não classifica e deixa isto vazio.
+    /// Em ordem `(época, hash)`. O `replicate` cru e o `Engine::push` não classificam
+    /// (`classify_foreign` é falso no push) e deixam isto vazio.
     pub foreign_epochs: Vec<ForeignEpoch>,
 }
 
@@ -165,7 +171,9 @@ pub(crate) struct SourcePolicy<'a, K, C> {
     /// `true` no `Engine::pull`: classifica os manifests retidos (`classify_foreign`). No push
     /// (`Engine::push`/`replicate`) é `false`: não há época a classificar (o push aceita tudo) e
     /// ler os manifests retidos só para um veredito que ninguém usa gastaria orçamento e poderia
-    /// ligar `byte_limit_reached` numa rodada que parou por blob, não pelo teto.
+    /// ligar `byte_limit_reached` numa rodada que parou por blob, não pelo teto. Efeito colateral
+    /// registrado no P-45: um `Unavailable(WouldBlock)` de um manifest retido, que no pull é
+    /// recusa sistêmica (`classify_foreign` aborta a rodada), no push não é lido e não aborta.
     pub(crate) classify_foreign: bool,
 }
 
@@ -3025,8 +3033,8 @@ mod tests {
             let local = disk(&tmp, "cal-store");
             let vault = tmp.path().join("cal-vault");
             fs::create_dir_all(&vault).unwrap();
-            write(&vault, "x.md", &[b'x'; 400]);
-            write(&vault, "y.md", &[b'y'; 400]);
+            write(&vault, "x.md", &[b'x'; 1000]);
+            write(&vault, "y.md", &[b'y'; 1000]);
             let roots = Roots {
                 vault: Some(vault),
                 config: None,
@@ -3041,7 +3049,10 @@ mod tests {
             assert_eq!((blobs.len(), manifests.len()), (2, 1));
             let s = stored_len(&local, &blobs[0]).await;
             let m = stored_len(&local, &manifests[0]).await;
-            assert!(s > 0 && m > 0, "{s} {m}");
+            assert!(
+                m < s,
+                "o manifest tem de caber no que sobra de um blob: {s} {m}"
+            );
             assert_eq!(stored_len(&local, &blobs[1]).await, s);
             (s, m)
         };
@@ -3062,8 +3073,11 @@ mod tests {
             let remote = disk(&tmp, &format!("remoto-{n}"));
             let vault = tmp.path().join(format!("vault-{n}"));
             fs::create_dir_all(&vault).unwrap();
-            write(&vault, "x.md", &[b'x'; 400]);
-            write(&vault, "y.md", &[b'y'; 400]);
+            // 1000 B: o blob guardado (≈1052 B) fica bem maior que o manifest (≈542 B), então
+            // sobra espaço para o manifest nos casos de corte por blob (`2s-1`, `s`, `s-1`) e o
+            // `manifests_withheld` é o que o impede (não a falta de orçamento)
+            write(&vault, "x.md", &[b'x'; 1000]);
+            write(&vault, "y.md", &[b'y'; 1000]);
             let roots = Roots {
                 vault: Some(vault),
                 config: None,

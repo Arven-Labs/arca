@@ -1,9 +1,11 @@
 //! Teste de integração que só usa a API **pública** do `arca-core`: `Engine::with_push_limit` e
 //! repetir o `push` no mesmo `Engine` (P-45).
 //!
-//! É teste de **caracterização** no desenho: o teto do `push` é novo e os unitários de
-//! `replicate.rs` cobrem o caso pequeno; aqui ele é provado pela porta pública, que é por onde o
-//! consumidor (o Warden) chega, com objetos acima do teto numa sequência de rodadas.
+//! Comportamento novo, provado pela porta pública (que é por onde o consumidor, o Warden, chega),
+//! com objetos acima do teto numa sequência de rodadas; os unitários de `replicate.rs` cobrem as
+//! bordas do teto. Limite: o binário de integração não corre na rodada vermelha do PR principal
+//! (`cargo test` para no `lib`, que falha antes); o vermelho dele foi medido em separado no PR
+//! descartável `mut/medicao-push-public`.
 
 use arca_core::backend::Backend;
 use arca_core::disk::DiskStore;
@@ -80,7 +82,7 @@ async fn repeating_the_push_on_the_same_engine_goes_on_from_where_the_round_stop
     for n in 0..4 {
         fs::write(
             a.vault.join(format!("arquivo-{n}.md")),
-            vec![b'a' + n; 1000],
+            vec![b'a' + n; 1200],
         )
         .unwrap();
     }
@@ -97,8 +99,10 @@ async fn repeating_the_push_on_the_same_engine_goes_on_from_where_the_round_stop
     );
     assert_eq!(objects, 5, "{lens:?}");
 
-    // o teto é o maior objeto: sempre cabe o próximo e nunca o conjunto todo
-    let limit = biggest as u64;
+    // o teto é quase dois maiores objetos: cabe o próximo, não o conjunto todo, e depois de um
+    // blob sobra espaço para o manifest (≈942 B), que só não entra porque `manifests_withheld`
+    // o retém
+    let limit = 2 * biggest as u64 - 1;
     assert!(total as u64 > 2 * limit, "{total} contra {limit}");
 
     let remote = store(&tmp.0, "remoto");

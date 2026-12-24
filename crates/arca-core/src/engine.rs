@@ -976,8 +976,10 @@ impl<S: BlobStore> Engine<S> {
     /// mais os bytes de **blob corrompido** lido da origem; ao estourar, `byte_limit_reached` e
     /// `manifests_withheld` ligam (`Ok` não é sucesso) e a próxima chamada continua do que o
     /// remoto ainda não tem (idempotente). O objeto que não coube já foi lido e volta na rodada
-    /// seguinte. Sem teto de banda para `malformed` e `unreadable`. O push não classifica época
-    /// (`classify_foreign` não roda): os manifests retidos não são lidos só para isso.
+    /// seguinte. Sem teto de banda para `malformed`, manifest corrompido, `missing` e
+    /// `unreadable`. O push não classifica época (`classify_foreign` não roda): os manifests
+    /// retidos não são lidos só para isso, e um `Unavailable(WouldBlock)` de um deles não aborta
+    /// o push (limite no P-45).
     pub async fn push<R: BlobStore>(&self, remote: &R) -> Result<ReplicateReport, StoreError> {
         replicate_limited(&self.store, remote, self.push_max_bytes).await
     }
