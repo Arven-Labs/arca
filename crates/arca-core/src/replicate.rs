@@ -472,7 +472,7 @@ where
                 // por ele, `blob_gap`)
                 Ok(Fetched::Corrupt { read }) => {
                     report.corrupt.push(id);
-                    if !spend(&mut spent_bytes, read, max_bytes) {
+                    if kind == ObjectKind::Blob && !spend(&mut spent_bytes, read, max_bytes) {
                         stop_at_limit(&mut report, kind, Limit::Bytes);
                         break;
                     }
