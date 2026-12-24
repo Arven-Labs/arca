@@ -187,7 +187,7 @@ mod imp {
     /// caminho único resolvido pelo kernel); existe no Linux e no Android. Nos demais Unix o
     /// caminho único de antes é mantido (sem `O_PATH` no macOS).
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    const WALK: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
+    const WALK: OFlags = DIR;
 
     /// Abre todos os componentes de `path` com `WALK` (segue link em cada um), devolvendo o
     /// descritor do último; `""` ou `.` abre o diretório atual.
