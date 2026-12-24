@@ -45,7 +45,7 @@ impl ManifestEntry for Manifest {
 
 impl ManifestEntry for Arc<Manifest> {
     fn manifest(&self) -> &Manifest {
-        &**self
+        self
     }
 }
 

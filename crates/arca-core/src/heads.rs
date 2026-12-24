@@ -64,7 +64,7 @@ impl AsManifest for Manifest {
 
 impl AsManifest for Arc<Manifest> {
     fn as_manifest(&self) -> &Manifest {
-        &**self
+        self
     }
 }
 
