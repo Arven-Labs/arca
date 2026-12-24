@@ -1523,8 +1523,14 @@ mod tests {
             ),
             (1, true, true)
         );
-        assert_eq!(to.has(&blobs[0].0).await, Ok(true));
-        assert_eq!(to.has(&blobs[1].0).await, Ok(false));
+        // a origem é um `DiskStore` (ordem do `read_dir` não especificada): exatamente um dos
+        // dois blobs foi copiado, sem depender de qual
+        let copied_blob = to.list(ObjectKind::Blob).await.unwrap();
+        assert_eq!(copied_blob.len(), 1, "{copied_blob:?}");
+        assert!(
+            copied_blob[0] == blobs[0].0 || copied_blob[0] == blobs[1].0,
+            "{copied_blob:?}"
+        );
     }
 
     #[tokio::test]
