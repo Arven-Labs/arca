@@ -65,9 +65,11 @@ pub struct RestoreCheck {
 
 impl<S: BlobStore> Engine<S> {
     /// Ver `VerifyMode`. `Unavailable` ao listar ou abrir os manifests é `Err` (tentar de
-    /// novo); numa checagem de blob vira `unreadable` e a rodada segue, exceto a recusa sistêmica
-    /// (`refusal_aborts` com `Origin::Remote`: `WouldBlock` em qualquer store e `PermissionDenied`
-    /// tratado como origem remota, como no `pull`), que aborta a rodada com `Err` (P-53 (d)).
+    /// novo), exceto `Unavailable(InvalidData)`, que vai para `rejected` (teto de leitura/HTTP
+    /// 400 do hub; ver `engine.rs`); numa checagem de blob vira `unreadable` e a rodada segue,
+    /// exceto a recusa sistêmica (`refusal_aborts` com `Origin::Remote`: `WouldBlock` em qualquer
+    /// store e `PermissionDenied` tratado como origem remota, como no `pull`), que aborta a
+    /// rodada com `Err` (P-53 (d)).
     pub async fn verify(&self, mode: VerifyMode) -> Result<VerifyReport, EngineError> {
         let Loaded {
             readable, rejected, ..
