@@ -652,11 +652,13 @@ async fn a_missing_long_root_is_created_and_restored() -> Vec<String> {
             root.as_os_str().len()
         )];
     }
-    let built = short_source_vault(&tmp).await;
-    let Ok(id) = built else {
-        let _ = std::env::set_current_dir(&tmp.0);
-        let _ = wipe_here();
-        return vec![format!("raiz longa ausente: {:?}", built.err())];
+    let id = match short_source_vault(&tmp).await {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = std::env::set_current_dir(&tmp.0);
+            let _ = wipe_here();
+            return vec![format!("raiz longa ausente: {e}")];
+        }
     };
     let store = DiskStore::open(tmp.0.join("store")).unwrap();
     let keys = EpochKeys::derive(&VaultKey::from_bytes([3u8; 32]), 1);
@@ -682,8 +684,9 @@ async fn a_missing_long_root_is_created_and_restored() -> Vec<String> {
     }
     let mode = enter(&tmp.0, &into_root)
         .and_then(|()| fs::metadata("."))
-        .map(|meta| meta.permissions().mode() & 0o777);
-    if mode != Ok(0o700) {
+        .map(|meta| meta.permissions().mode() & 0o777)
+        .ok();
+    if mode != Some(0o700) {
         problems.push(format!("raiz longa ausente: modo {mode:?}, esperado 0700"));
     }
     let entries = list_in(&tmp.0, &parent_names).unwrap_or_default();
