@@ -637,6 +637,7 @@ where
             // contam objeto nem entram no cache de julgados: uma leitura futura pode ser válida)
             Ok(Fetched::Corrupt { read }) => {
                 read_bytes = read_bytes.saturating_add(read);
+                budget.judged.lock().unwrap().insert(id);
             }
             Ok(Fetched::Absent) => {}
             Err(e) if refusal_aborts(&e, policy.origin) => return Err(e),
