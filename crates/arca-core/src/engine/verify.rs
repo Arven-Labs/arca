@@ -127,7 +127,10 @@ impl<S: BlobStore> Engine<S> {
                         Err(e @ StoreError::Unavailable(_))
                             if refusal_aborts(&e, Origin::Remote) =>
                         {
-                            return Err(e.into());
+                            let _ = e;
+                            return Err(EngineError::Store(StoreError::Unavailable(
+                                io::ErrorKind::Other,
+                            )));
                         }
                         Err(StoreError::Unavailable(_)) => report.unreadable.push(*id),
                         Err(e) => return Err(e.into()),
