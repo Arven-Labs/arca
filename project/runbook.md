@@ -44,9 +44,9 @@ do Unix o `PUT` é recusado e o purge se recusa a rodar.
 - **Logs externos.** O gateway não tem log de acesso por requisição e não lê `User-Agent`;
   seus logs são só strings fixas: `arca-gateway: listening on <listen>`,
   `arca-gateway: reconciled <account_label> confirmed=... released=...`, o motivo de recusa de
-  auth (`arca-gateway: auth refused: ...`, texto fixo exceto a divergência de relógio, que
-  inclui a claim e o delta em segundos; nunca token/`kid`/`sub`/IP) e erros fixos de
-  subida/config. O IP só vive no limitador em memória e no `X-Forwarded-For` lido do proxy. O
+  auth (`arca-gateway: auth refused: ...`, texto fixo por causa; o nome fixo da claim pode
+  aparecer em `BadClaim`, e a divergência de relógio inclui a claim e o delta em segundos;
+  nunca o valor de token/`kid`/`sub`/IP) e erros fixos de subida/config. O IP só vive no limitador em memória e no `X-Forwarded-For` lido do proxy. O
   proxy TLS, a hospedagem e o provedor **não devem persistir log de acesso que associe IP a
   conta** (sem access log, ou só métricas agregadas sem conta); `Authorization`/token nunca em
   log. No purge, o operador descarta logs antigos que citem `account_label` (inclusive a linha
@@ -60,8 +60,9 @@ do Unix o `PUT` é recusado e o purge se recusa a rodar.
   Sem a variável, o `X-Forwarded-For` é ignorado e o limite por IP vale para o proxy inteiro.
   Atrás do proxy, o teto global de conexões (64) vale para o proxy, e acima de 64 conexões
   simultâneas o gateway **fecha a conexão nova sem resposta HTTP**: **o front deve limitar
-  conexões e taxa** (conexões lentas pré-auth só são limitadas por esse teto). Medir se o `429`
-  chega pelo proxy TLS escolhido antes de abrir para usuários ainda não foi feito (P-53 (b)).
+  conexões e taxa**. Conexões lentas pré-auth não têm limite por IP: cada uma é cortada pelo
+  prazo de cabeçalho de 10 s e o conjunto ocupa no máximo as 64 vagas. Medir se o `429` chega
+  pelo proxy TLS escolhido antes de abrir para usuários ainda não foi feito (P-53 (b)).
 - **Credenciais S3.** A credencial do gateway lista, lê e grava, **sem apagar**; a credencial do
   purge (delete) vive fora do gateway e só é usada pelo `arca-gateway-purge`. Nenhuma das duas
   vai para código, arquivo versionado ou log; guarde o arquivo de ambiente com permissão
@@ -209,10 +210,14 @@ O que acontece:
    `backup:rw` com **`410`** (sem `Retry-After`). Para um `PUT` elegível ao descarte (objeto
    válido, token `backup:rw` autêntico e não vencido, sem `Transfer-Encoding`, um
    `Content-Length` numérico com `0 < tamanho <=` teto do objeto), o gateway **descarta o corpo
-   declarado** por até 30 s (piso de 64 KiB/s), então o `410` chega mesmo a quem ainda envia;
-   fora dessas condições (ex.: tamanho acima do teto, `Transfer-Encoding`, `Content-Length`
-   ausente/duplicado/ilegível) fecha sem drenar e um upload grande em curso pode ver
-   `ECONNRESET` em vez de `410`. Leitura (`GET`/`HEAD`/`LIST`) não consulta o tombstone:
+   declarado** por até 30 s (ociosidade de 10 s e piso de 64 KiB/s), desde que o corpo termine
+   dentro desse orçamento; um envio mais lento que isso ainda pode ver `ECONNRESET`/erro de
+   transporte em vez de `410`. Fora dessas condições o gateway fecha sem drenar:
+   `Transfer-Encoding` → `400`, `Content-Length` ausente → `411`, duplicado/ilegível → `400`,
+   e acima do teto com pré-checagem `410`/`507`/`503` (o `410` vem antes do `413`); num envio
+   grande em curso a resposta pode se perder (`ECONNRESET` em vez do `410` no caso de conta
+   tumbada acima do teto; `RST` em vez de `400`/`411` nos demais). Leitura
+   (`GET`/`HEAD`/`LIST`) não consulta o tombstone:
    durante `purging` pode ver `404`/lista parcial; depois de `purged`, `404`/lista vazia.
 4. **2ª passada e listagem final:** relê e revalida cada chave antes de cada `delete`
    (`NotFound` conta como já apagado). Chave fora do padrão que só apareça agora aborta depois
@@ -231,8 +236,9 @@ Repetição e falhas: a operação é idempotente. **Antes de gravar `purging`**
 abrir/criar o lock, `account lock failed`, ou falha ao gravar o tombstone, `ledger operation
 failed`), a conta não foi tumbada nem nada foi apagado — os `PUT` seguem aceitos; corrija a
 causa e repita. **Depois de gravar `purging`** (morte do processo, falha ao esperar o `flock`
-exclusivo, falha na 2ª passada/listagem/cleanup), a conta fica em `purging`, os `PUT` seguem
-recusados e repetir o comando conclui. Se o gateway morreu (ou foi parado) no meio de um `PUT`
+exclusivo, falha na 2ª passada/listagem/cleanup), a conta fica em `purging` (ou já em
+`purged`, se a morte ocorreu depois do commit final); nos dois estados os `PUT` seguem
+recusados e repetir o comando conclui (idempotente). Se o gateway morreu (ou foi parado) no meio de um `PUT`
 já entregue ao S3, o objeto pode aparecer depois da listagem final: **repita o purge**. Sinais
 de erro fixos da ferramenta: `usage: arca-gateway-purge <account-id>`, `missing or invalid
 environment setting`, `invalid S3 configuration`, `ledger could not be opened` (ledger ausente,
@@ -274,8 +280,9 @@ S3/Garage/B2 reais). Use provedor com listagem consistente ou confira/repita a l
   de até 900 mil linhas pode causar `503` temporário em outra conta). Em saturação, o descarte
   sem vaga pode manter até 64 conexões por até 30 s (trade-off aprovado).
 - **Logs:** só stdout/stderr do supervisor: linha `listening on`, linhas `reconciled` com
-  `account_label`, `auth refused: <motivo>` (fixo, exceto divergência de relógio com claim e
-  delta) e erros fixos. Não há access log nem endpoint de saúde; o `arca-gateway` não grava
+  `account_label`, `auth refused: <motivo>` (fixo por causa; `BadClaim` nomeia a claim e a
+  divergência de relógio traz claim e delta) e erros fixos. Não há access log nem endpoint de
+  saúde; o `arca-gateway` não grava
   arquivo de log por si.
 
 ## O que NÃO está verificado / limites abertos
@@ -303,9 +310,11 @@ S3/Garage/B2 reais). Use provedor com listagem consistente ou confira/repita a l
   páginas) e o preço de `LIST`/egress no provedor não foram medidos; o requisito de memória
   (~2× por requisição, pior caso ~8 GiB) e o de banda gateway→S3 (~2,2 MB/s para 256 MiB em
   120 s) são análise, não medição.
-- **P-53 residual:** o `503` do `BodyError::Unavailable` (corpo parcialmente lido) e `500`
-  ainda podem perder a resposta num envio grande; um `PUT` com `Content-Length` acima do teto
-  cuja pré-checagem falhe (`507`/`503`/`410`) responde esse erro antes do `413` e não drena.
+- **P-53 residual:** também fecham sem drenar `401`, `403`, `413` e o `429` do bloqueio por IP
+  (a resposta de um envio grande em curso pode se perder); o `503` do `BodyError::Unavailable`
+  (corpo parcialmente lido) e `500` seguem com o mesmo risco; um `PUT` com `Content-Length`
+  acima do teto cuja pré-checagem falhe (`507`/`503`/`410`) responde esse erro antes do `413`
+  e não drena.
 - **B2 real não medido** (P-50): requisitos de bucket, logs, listagem e consistência em B2
   seguem em aberto; a conferência de Object Lock/versionamento/logs foi só no Garage.
 - **P-54 residual:** a recusa das públicas de teste mora só na configuração (`Verifier::new`/
