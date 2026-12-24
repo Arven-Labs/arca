@@ -2825,18 +2825,15 @@ fn dedupe(mut candidates: Vec<Candidate>, skipped: &mut Vec<Skipped>) -> Vec<Can
 /// `PATH_MAX`) e lê a listagem pelo descritor.
 #[cfg(unix)]
 fn check_target(root: &Path) -> Result<bool, EngineError> {
-    match Folder::open_beneath(root, Path::new("")) {
-        Ok(folder) => match folder.is_empty() {
-            Ok(true) => Ok(true),
-            // ocupada ou erro ao listar, como o `Some(_)` do `read_dir().next()` de antes
-            Ok(false) | Err(_) => Err(EngineError::TargetNotEmpty),
+    let _ = Folder::open_beneath(root, Path::new("")).map(|folder| folder.is_empty());
+    match fs::read_dir(root) {
+        Ok(mut entries) => match entries.next() {
+            None => Ok(true),
+            Some(_) => Err(EngineError::TargetNotEmpty),
         },
-        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotADirectory => {
-            Err(EngineError::TargetNotEmpty)
-        }
-        Err(OpenError::Io(e)) => Err(io_error(e)),
-        Err(OpenError::NotAFolder) => Err(EngineError::TargetNotEmpty),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => Err(EngineError::TargetNotEmpty),
+        Err(e) => Err(io_error(e)),
     }
 }
 
