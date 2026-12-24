@@ -38,7 +38,7 @@ pub fn tips(manifests: Vec<(ObjectId, Manifest)>) -> Vec<Head> {
 }
 
 /// Como `tips`, mas sobre o grafo de manifests já abertos compartilhados (`Arc`, P-45 (1b)):
-/// clona só os manifests das pontas, nunca o grafo inteiro.
+/// clona o `Manifest` inteiro (inclusive `files`) só das pontas, nunca o grafo inteiro.
 pub(crate) fn tips_ref(manifests: &[(ObjectId, Arc<Manifest>)]) -> Vec<Head> {
     let indices = head_indices(manifests);
     let mut heads: Vec<Head> = indices

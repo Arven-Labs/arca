@@ -496,8 +496,13 @@ pub struct Engine<S> {
     /// cifrados e as chaves não mudam neste `Engine`: um manifest que abriu com sucesso com estes
     /// bytes não precisa ser decifrado, interpretado e validado de novo (`verified_get` continua
     /// lendo e conferindo o hash a cada chamada). Só memória, por instância: o `begin_epoch` cria
-    /// um `Engine` novo com o cache vazio. Cresce O(histórico), como `load()`, e vive enquanto o
-    /// `Engine` viver.
+    /// um `Engine` novo com o cache vazio. **Sem teto e sem expiração:** retém, até o `Engine`
+    /// cair, os metadados em texto claro de todo manifest válido que abriu (caminhos, tamanhos e
+    /// hashes; inclusive os das entradas `secret`, cujo `sha256` é sem sal) — O(histórico). No
+    /// Warden o `Engine` é criado por chamada; num consumidor que guarde o `Engine` por muito
+    /// tempo, a memória cresce com o histórico. Uso sequencial: duas chamadas concorrentes no
+    /// mesmo `Engine` com cache frio podem abrir o mesmo manifest duas vezes (sem perda de
+    /// correção; os bytes e as chaves são os mesmos).
     opened: Mutex<HashMap<ObjectId, Arc<Manifest>>>,
 }
 
@@ -871,7 +876,9 @@ impl<S: BlobStore> Engine<S> {
 
     /// Abre (ou reaproveita do cache) um manifest da época das chaves cujos bytes já passaram por
     /// `verified_get` (`id` é o hash deles). Mesmas chaves neste `Engine`, mesmos bytes e mesma
-    /// validação: o que abriu uma vez abre igual. Só `Ok` vai para o cache (P-45 (1b)).
+    /// validação: o que abriu uma vez abre igual. Só `Ok` vai para o cache (P-45 (1b)). Em uso
+    /// sequencial (o do `Engine`); duas chamadas concorrentes com cache frio podem abrir o mesmo
+    /// manifest duas vezes, e o último `insert` vence.
     fn open_manifest(&self, id: &ObjectId, bytes: &[u8]) -> Result<Arc<Manifest>, Error> {
         if let Some(manifest) = self.opened.lock().unwrap().get(id) {
             return Ok(Arc::clone(manifest));
@@ -11199,7 +11206,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn begin_epoch_does_not_reopen_and_starts_with_an_empty_cache() {
+    async fn begin_epoch_does_not_reopen_the_old_manifests_and_the_new_engine_caches_its_own() {
         let h = hist().await;
         let eng = h.rig.engine("pc");
         let before = open_count();
@@ -11216,8 +11223,30 @@ mod tests {
             "begin_epoch não reabre os manifests do velho"
         );
         assert!(
-            next.opened.lock().unwrap().is_empty(),
-            "o cache do Engine novo nasce vazio; não herda os manifests do velho"
+            !next
+                .opened
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|id| id == &h.v1 || id == &h.v2),
+            "o cache do Engine novo não herda os manifests do velho"
+        );
+        // o Engine novo abre o manifest da época nova uma vez e o reaproveita
+        let after_epoch = open_count();
+        let fresh = next.heads().await.unwrap();
+        assert_eq!(fresh.tips.len(), 1);
+        assert_eq!(open_count() - after_epoch, 1);
+        let again = next.heads().await.unwrap();
+        assert_eq!(fresh, again);
+        assert_eq!(open_count() - after_epoch, 1);
+        assert!(
+            !next
+                .opened
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|id| id == &h.v1 || id == &h.v2),
+            "o cache do Engine novo segue sem os manifests do velho"
         );
     }
 }
