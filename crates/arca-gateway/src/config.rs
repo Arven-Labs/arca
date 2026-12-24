@@ -151,8 +151,9 @@ struct KeyEntry {
 
 /// Chaves públicas de teste que já ficaram públicas (P-54; P-11 do arven): um gateway real
 /// configurado com qualquer uma delas aceitaria token forjado por quem conheça a chave privada
-/// de teste correspondente (publicada no repo). A recusa mora só na configuração
-/// (`parse_token_keys`); `Verifier::new` chamado direto continua aceitando estas chaves.
+/// de teste correspondente (publicada no repo ou no histórico do git). A recusa mora só na
+/// configuração (`parse_token_keys`); `Verifier::new` chamado direto continua aceitando estas
+/// chaves.
 const PUBLISHED_TEST_PUBLIC_KEYS: [[u8; 32]; 3] = [
     [
         0xa1, 0x03, 0x7d, 0xc9, 0x4f, 0xb5, 0x51, 0xc6, 0x0f, 0xe4, 0x0f, 0xb7, 0x7c, 0x4b, 0x8f,
