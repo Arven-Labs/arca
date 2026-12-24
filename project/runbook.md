@@ -38,24 +38,28 @@ do Unix o `PUT` é recusado e o purge se recusa a rodar.
   de bucket pelo S3, mas o log de acesso padrão em `info` grava IP, access key e URI com o
   prefixo `acct-<hash>/` — suprima o target do log ou não persista esses logs (sem
   `debug`/`trace`), e não deixe `metadata_auto_snapshot_interval` ligado (o exemplo de
-  `garage.toml` traz `"6h"`) nem guarde cópias dos diretórios de metadados. O GC interno do
-  Garage mantém bloco/tombstone em disco por 600 s/24 h depois do delete lógico.
+  `garage.toml` traz `"6h"`) nem rode `garage meta snapshot` manual nem guarde cópias dos
+  diretórios de metadados. O GC interno do Garage mantém bloco/tombstone em disco por 600 s/24 h
+  depois do delete lógico.
 - **Logs externos.** O gateway não tem log de acesso por requisição e não lê `User-Agent`;
   seus logs são só strings fixas: `arca-gateway: listening on <listen>`,
-  `arca-gateway: reconciled <account_label> confirmed=... released=...`, o motivo fixo de
-  recusa de auth (`arca-gateway: auth refused: ...`, sem token/`kid`/`sub`/IP) e erros fixos de
+  `arca-gateway: reconciled <account_label> confirmed=... released=...`, o motivo de recusa de
+  auth (`arca-gateway: auth refused: ...`, texto fixo exceto a divergência de relógio, que
+  inclui a claim e o delta em segundos; nunca token/`kid`/`sub`/IP) e erros fixos de
   subida/config. O IP só vive no limitador em memória e no `X-Forwarded-For` lido do proxy. O
   proxy TLS, a hospedagem e o provedor **não devem persistir log de acesso que associe IP a
   conta** (sem access log, ou só métricas agregadas sem conta); `Authorization`/token nunca em
   log. No purge, o operador descarta logs antigos que citem `account_label` (inclusive a linha
-  `reconciled ...` de subida). A ferramenta não apaga logs externos.
+  `reconciled ...` de subida) e o próprio stdout/log do `arca-gateway-purge`, que imprime o
+  `account_label`. A ferramenta não apaga logs externos.
 - **Proxy TLS.** Termine o TLS num proxy na frente e escute o gateway em loopback (ou firewall
   fechado para o resto). Atrás do proxy, o IP do socket é o do proxy: configure
   `ARCA_GATEWAY_TRUSTED_PROXIES` com os CIDRs **só** do proxy para o limitador por IP usar o
   `X-Forwarded-For` (um único cabeçalho, lido da direita para a esquerda; endereço fora dos
   CIDRs confiáveis é o cliente; cabeçalho ausente/múltiplo/ilegível cai no IP do socket).
   Sem a variável, o `X-Forwarded-For` é ignorado e o limite por IP vale para o proxy inteiro.
-  Atrás do proxy, o teto global de conexões (64) vale para o proxy: **o front deve limitar
+  Atrás do proxy, o teto global de conexões (64) vale para o proxy, e acima de 64 conexões
+  simultâneas o gateway **fecha a conexão nova sem resposta HTTP**: **o front deve limitar
   conexões e taxa** (conexões lentas pré-auth só são limitadas por esse teto). Medir se o `429`
   chega pelo proxy TLS escolhido antes de abrir para usuários ainda não foi feito (P-53 (b)).
 - **Credenciais S3.** A credencial do gateway lista, lê e grava, **sem apagar**; a credencial do
@@ -65,15 +69,18 @@ do Unix o `PUT` é recusado e o purge se recusa a rodar.
   `ALL_PROXY`, `http_proxy`, `https_proxy` e `all_proxy` antes de criar o cliente S3 (o
   `object_store` honraria o proxy do ambiente). Endpoint `https://`; `http://` só com
   `..._S3_ALLOW_HTTP=true` (não usar em produção). Configure alertas de volume de listagem e
-  egress no provedor.
+  egress no provedor (o custo de `LIST` no provedor não foi medido; ver o fim).
 - **Relógio.** O `exp` do token é conferido estrito (`agora >= exp` expira; teto de 1 h, sem
   tolerância), e `nbf`/`iat` toleram 60 s só de relógio adiantado. Mantenha NTP no host.
-- **Diretório do ledger.** Crie a pasta antes; use permissão privada (ex.: `0700`) e o mesmo
-  usuário (ou grupo comum) para gateway e purge. O arquivo SQLite herda o `umask` (o código não
-  aplica `0600`), e as travas de conta são criadas com `0660`. O ledger é a fonte da cota
-  reservada e dos tombstones: se ele se perder, o próximo `Ledger::open` cria um vazio (cotas e
-  tombstones se perdem). Se for copiar para rollback/manutenção, faça-o com o gateway parado
-  (ou por backup consistente do SQLite), nunca trocando o arquivo com o processo rodando.
+- **Diretório do ledger.** Crie a pasta antes. Com o mesmo usuário para gateway e purge:
+  pasta `0700` e `umask 077`. Se os dois rodam com usuários diferentes e grupo comum: pasta com
+  acesso do grupo (ex.: `0770` ou ACL) e `umask` que permita ao grupo ler e gravar o ledger,
+  seus `-wal`/`-shm` e as travas; o arquivo SQLite existente também precisa ser gravável pelos
+  dois processos. O SQLite herda o `umask` (o código não aplica `0600`), e as travas de conta
+  são criadas com `0660`. O ledger é a fonte da cota reservada e dos tombstones: se ele se
+  perder, o próximo `Ledger::open` cria um vazio (cotas e tombstones se perdem). Para copiar em
+  rollback/manutenção, pare o gateway e copie o arquivo com `-wal`/`-shm`, ou use um backup
+  consistente do SQLite (ex.: `.backup`); nunca troque o arquivo com o processo rodando.
 
 ## Variáveis do gateway (`ARCA_GATEWAY_*`)
 
@@ -85,7 +92,7 @@ Erros de configuração são texto fixo e não ecoam valores.
 | `ARCA_GATEWAY_LISTEN` | sim | `IP:porta` (`127.0.0.1:8443` atrás do proxy). |
 | `ARCA_GATEWAY_LEDGER_PATH` | sim | Caminho do SQLite do ledger. |
 | `ARCA_GATEWAY_TOKEN_ISS` | sim | `iss` esperado nos tokens (o do Arven do ambiente). |
-| `ARCA_GATEWAY_TOKEN_AUD` | sim | `aud` esperado; **distinto por ambiente** (staging/produção). |
+| `ARCA_GATEWAY_TOKEN_AUD` | sim | `aud` esperado; **distinto por ambiente** (staging/produção). Cada ambiente tem **chave de assinatura própria**, dedicada só a `arca-entitlement` (ADR 0019 item 4). |
 | `ARCA_GATEWAY_TOKEN_KEYS` | sim | JSON não vazio: `[{"kid":"...","key":"..."}]`. `key` é a chave pública Ed25519 crua (32 bytes) em base64url **sem padding**; `kid` obrigatório, sem padrão. Recusa `kid` duplicado, chave fraca (as 8 chaves de ordem pequena) e as públicas de teste publicadas (`a1037dc9…`, `e2c75b9e…`, `3f866478…` do histórico). Pode ter mais de uma chave (rotação). |
 | `ARCA_GATEWAY_S3_ENDPOINT` | sim | `https://host[:porta]` (sem credenciais, espaço ou controle; `http://` só com `ALLOW_HTTP=true`). |
 | `ARCA_GATEWAY_S3_REGION` | sim | Região do provedor. |
@@ -93,7 +100,7 @@ Erros de configuração são texto fixo e não ecoam valores.
 | `ARCA_GATEWAY_S3_ACCESS_KEY_ID` | sim | Access key da credencial sem delete. |
 | `ARCA_GATEWAY_S3_SECRET_ACCESS_KEY` | sim | Segredo correspondente (zerizado em memória; redigido em `Debug`). |
 | `ARCA_GATEWAY_S3_ALLOW_HTTP` | não | `true`/`false`; padrão `false`. Só para `http://` de desenvolvimento. |
-| `ARCA_GATEWAY_S3_CONSISTENT_LIST` | não | `true`/`false`; padrão `false`. Ligue só se o provedor garantir que o `list` mostra o que acabou de gravar. |
+| `ARCA_GATEWAY_S3_CONSISTENT_LIST` | não | `true`/`false`; padrão `false`. No gateway o flag só alimenta `Capabilities.consistent_list` e **não tem consumidor** no caminho atual: não muda a listagem nem a conferência final do purge (que depende da consistência do provedor). |
 | `ARCA_GATEWAY_TRUSTED_PROXIES` | não | CIDRs separados por vírgula (até 1024), ex. `127.0.0.0/8,::1/128`. Ausente/vazio = ignora `X-Forwarded-For`. Prefixo inválido (`/33`, zero à esquerda) recusa a subida. |
 
 Token aceito (ADR 0009 do arven; `crates/arca-gateway/src/token.rs`): JWT/EdDSA com
@@ -103,7 +110,9 @@ estrito com teto de 1 h a partir de agora, `nbf`/`iat` com tolerância de 60 s p
 `scope` `backup:rw` ou `backup:ro` e `cota` em bytes (até `i64::MAX`). Cabeçalhos `crit`,
 `b64`, `jwk`, `jku`, `x5u`, `x5c`, `x5t`, `x5t#S256`, `enc`, `zip` (presentes, mesmo `null`) e
 token acima de 4096 bytes são recusados. `401` é token ausente/inválido/vencido, `kid`
-desconhecido ou relógio divergente; `403` é escopo insuficiente (`backup:ro` num `PUT`).
+desconhecido ou relógio divergente; `403` é escopo insuficiente (`backup:ro` num `PUT`). A
+chave de assinatura é dedicada ao ambiente e só a `arca-entitlement` (não compartilhada entre
+ambientes nem com outro tipo de token; ADR 0019 item 4).
 
 ## Variáveis do purge (`ARCA_GATEWAY_PURGE_*`)
 
@@ -147,6 +156,8 @@ Configuração **própria**: não lê as variáveis do gateway nem faz fallback 
    o IP por 60 s). Confira que o log não contém token/segredo.
 5. **Abra o tráfego** só pelo proxy TLS, com `ARCA_GATEWAY_TRUSTED_PROXIES` já configurado.
    Mudança de ambiente (porta, chaves, proxies, S3) exige reiniciar o processo; não há reload.
+   **Não há encerramento gracioso que drene `PUT` em voo:** parar o processo com um `PUT` já
+   entregue ao S3 tem a mesma janela da morte do processo (ver exclusão e limites).
 
 ## Atualizar / rotacionar
 
@@ -154,13 +165,16 @@ Configuração **própria**: não lê as variáveis do gateway nem faz fallback 
   recusa versão futura. Gateway e `arca-gateway-purge` são do **mesmo** conjunto: o purge exige
   ledger já em v2 e se recusa a abrir ledger ausente/antigo/futuro. Um gateway anterior ao item
   9 não consulta o tombstone nem pega o lock; a garantia de exclusão com o gateway no ar vale
-  depois de subir a versão nova. Guarde cópia do ledger antes de mudar de versão, se precisar
-  voltar (gateway parado). Não apague o ledger nem os arquivos de trava (`acct-<64 hex>`) com
-  os processos rodando.
+  depois de subir a versão nova. Para voltar de versão, guarde cópia consistente do ledger com
+  o gateway parado (`-wal`/`-shm` ou `.backup` do SQLite). Não apague o ledger nem os arquivos
+  de trava (`acct-<64 hex>`) com os processos rodando.
 - **Chaves públicas de token (rotação no arven):** acrescente o novo `kid`/chave pública em
   `ARCA_GATEWAY_TOKEN_KEYS` mantendo o antigo, reinicie o gateway e só depois retire o antigo
-  (a sobreposição recomendada no ADR 0009 é de 1 h + 60 s; o `kid` desconhecido é `401`).
-  Chaves públicas de teste do repo são recusadas na configuração — nunca use em produção.
+  (a sobreposição mínima é de 1 h + 60 s, ADR 0019 item 4; o `kid` desconhecido é `401`). Se
+  a chave antiga for **comprometida**, retire-a imediatamente, sem esperar a sobreposição.
+  Chaves públicas de teste do repo são recusadas na configuração — nunca use em produção. Cada
+  ambiente (staging/produção) tem `aud` e chave de assinatura próprios, dedicados só a
+  `arca-entitlement`.
 - **Credencial S3:** troque no provedor, atualize o ambiente e reinicie; a credencial do purge
   é separada e vive fora do gateway.
 - **TLS/proxy:** certificado e configuração ficam no proxy; mudança de `TRUSTED_PROXIES`
@@ -185,74 +199,120 @@ O que acontece:
    `acct-<64 hex>/(blob|manifest)/<64 hex>`. Qualquer chave fora do padrão aborta com `object
    key is outside the account pattern` **sem apagar nada**.
 2. **Confirmação:** imprime `account_label` e a contagem e pede para digitar o `account_id`
-   exatamente. Errado, EOF ou interrupção devolve `purge was not confirmed; nothing was
-   deleted` e nada foi apagado. Só o fim de linha é tolerado.
+   exatamente. Linha errada, EOF ou erro de leitura devolve `purge was not confirmed; nothing
+   was deleted` e nada foi apagado; `Ctrl-C`/sinal encerra o processo sem essa mensagem, mas
+   também sem ter apagado nada (o tombstone só é gravado depois da confirmação). Só o fim de
+   linha é tolerado.
 3. **Trava e tombstone:** depois da confirmação, abre/cria a trava da conta (arquivo
    `acct-<64 hex>` no diretório do ledger, `0660`), commita o tombstone `purging` e espera a
    trava exclusiva dos `PUT` em voo. A partir daí o gateway recusa `PUT` de objeto válido com
-   `backup:rw` com **`410`** (sem `Retry-After`; a recusa fecha sem drenar, então um upload
-   grande em curso pode ver `ECONNRESET` em vez de `410`). Leitura (`GET`/`HEAD`/`LIST`) não
-   consulta o tombstone: durante `purging` pode ver `404`/lista parcial; depois de `purged`,
-   `404`/lista vazia.
+   `backup:rw` com **`410`** (sem `Retry-After`). Para um `PUT` elegível ao descarte (objeto
+   válido, token `backup:rw` autêntico e não vencido, sem `Transfer-Encoding`, um
+   `Content-Length` numérico com `0 < tamanho <=` teto do objeto), o gateway **descarta o corpo
+   declarado** por até 30 s (piso de 64 KiB/s), então o `410` chega mesmo a quem ainda envia;
+   fora dessas condições (ex.: tamanho acima do teto, `Transfer-Encoding`, `Content-Length`
+   ausente/duplicado/ilegível) fecha sem drenar e um upload grande em curso pode ver
+   `ECONNRESET` em vez de `410`. Leitura (`GET`/`HEAD`/`LIST`) não consulta o tombstone:
+   durante `purging` pode ver `404`/lista parcial; depois de `purged`, `404`/lista vazia.
 4. **2ª passada e listagem final:** relê e revalida cada chave antes de cada `delete`
    (`NotFound` conta como já apagado). Chave fora do padrão que só apareça agora aborta depois
    de apagar as anteriores e precisa ser removida à mão; se sobrar qualquer chave, devolve
-   `objects remain under the account prefix after delete` e o ledger não é limpo.
+   `objects remain under the account prefix after delete` e o ledger não é limpo. `deleted`
+   conta chaves processadas (inclusive as que já não existiam), não bytes apagados.
 5. **Ledger:** só com a listagem final vazia, apaga `pending` e `committed` da conta e grava
    `purged` na mesma transação (`purged` nunca é rebaixado). Imprime
    `scanned=... deleted=... ledger_rows=...`. O tombstone (`account_label` pseudônimo) é
-   permanente: o `account_id` nunca pode ser reutilizado (regra do arven).
+   permanente: o `account_id` nunca pode ser reutilizado (regra do arven). O `DELETE` de até
+   900 mil linhas pode segurar a escrita além do `busy_timeout` de 5 s e fazer `PUT` de outra
+   conta receber `503` técnico temporariamente (não medido com o ledger cheio; para contas
+   grandes, considere janela de manutenção).
 
-Repetição e falhas: a operação é idempotente — se foi interrompida ou falhou depois de gravar
-o tombstone (`account lock failed`, `ledger operation failed`, processo morto), a conta fica em
-`purging` e os `PUT` seguem recusados; rode o mesmo comando de novo. Se o gateway morreu no
-meio de um `PUT` já entregue ao S3, o objeto pode aparecer depois da listagem final: **repita o
-purge**. Sinais de erro fixos da ferramenta: `usage: arca-gateway-purge <account-id>`,
-`missing or invalid environment setting`, `invalid S3 configuration`, `ledger could not be
-opened`, `runtime could not be started`, `object key is outside the account pattern`, `storage
-operation failed`, `objects remain under the account prefix after delete`, `ledger operation
-failed`, `purge was not confirmed; nothing was deleted`, `account lock failed` (inclui ledger
-v1/futuro ou fora do Unix).
+Repetição e falhas: a operação é idempotente. **Antes de gravar `purging`** (inclusive falha ao
+abrir/criar o lock, `account lock failed`, ou falha ao gravar o tombstone, `ledger operation
+failed`), a conta não foi tumbada nem nada foi apagado — os `PUT` seguem aceitos; corrija a
+causa e repita. **Depois de gravar `purging`** (morte do processo, falha ao esperar o `flock`
+exclusivo, falha na 2ª passada/listagem/cleanup), a conta fica em `purging`, os `PUT` seguem
+recusados e repetir o comando conclui. Se o gateway morreu (ou foi parado) no meio de um `PUT`
+já entregue ao S3, o objeto pode aparecer depois da listagem final: **repita o purge**. Sinais
+de erro fixos da ferramenta: `usage: arca-gateway-purge <account-id>`, `missing or invalid
+environment setting`, `invalid S3 configuration`, `ledger could not be opened` (ledger ausente,
+v1, versão futura ou erro de abertura do SQLite), `runtime could not be started`, `object key
+is outside the account pattern`, `storage operation failed`, `objects remain under the account
+prefix after delete`, `ledger operation failed`, `purge was not confirmed; nothing was
+deleted`, `account lock failed` (abertura/criação/escolha do lock, espera do `flock`, inclusive
+o ramo fora do Unix).
 
 Depois de concluir: descarte logs antigos com `account_label` (inclusive a linha
-`reconciled ...` de subida do gateway) e confira o provedor/proxy (logs externos, cópias e
-versões **não** são apagados pela ferramenta). A listagem final depende da consistência do
-`list` do provedor: numa listagem eventualmente consistente a ferramenta recusa de forma
-conservadora (não medido em S3/Garage/B2 reais).
+`reconciled ...` de subida do gateway) e o stdout/log do próprio purge; confira o
+provedor/proxy (logs externos, cópias e versões **não** são apagados pela ferramenta). A
+listagem final depende da consistência do `list` do provedor: numa listagem eventualmente
+consistente a ferramenta pode **recusar de forma conservadora ou não ver um objeto existente**
+e deixar o prefixo não vazio apesar do sucesso e da limpeza do ledger (não medido em
+S3/Garage/B2 reais). Use provedor com listagem consistente ou confira/repita a listagem.
 
 ## Diagnóstico rápido
 
 - **Processo não sobe / sai 1:** leia a última linha `arca-gateway: ...` (mensagens acima).
   `408`/`413`/`411`/`400` em requisições vêm do host/contrato (`SPEC-TECNICA.md` §4.2); os
   status que mais aparecem: `401` token ausente/inválido/vencido ou `kid` desconhecido; `403`
-  `backup:ro` tentando `PUT`; `404` objeto/rota; `405` `DELETE`; `410` conta excluída;
-  `413` acima do teto do objeto; `414` alvo > 512 B; `431` cabeçalho > 16 KiB ou > 64
-  cabeçalhos; `429` limite da conta (120 req/60 s) ou falhas de auth por IP (20/60 s, lockout
-  de 60 s), com `Retry-After`; `503` sem vaga (global 16, por conta 4, conexões 64) ou falha
-  técnica da reserva, com `Retry-After`; `507` cota excedida.
+  `backup:ro` tentando `PUT`; `404` objeto/rota; `405` `DELETE`; `410` conta excluída (na
+  pré-checagem, **antes** de `507`/`413`: um `PUT` acima do teto com pré-checagem recusada
+  recebe `507`/`503`/`410` e não drena); `413` acima do teto do objeto; `414` alvo > 512 B;
+  `431` cabeçalho > 16 KiB ou > 64 cabeçalhos; `429` limite da conta (120 req/60 s) ou falhas
+  de auth por IP (20/60 s, lockout de 60 s), com `Retry-After`; `503` sem vaga de requisição
+  (semáforo global 16 ou por conta 4) ou falha técnica da reserva, com `Retry-After`; acima de
+  64 conexões simultâneas o gateway **fecha a conexão nova sem resposta HTTP** (não é `503`; o
+  front deve limitar conexões); `507` cota excedida.
 - **Limites embutidos (não configuráveis por ambiente):** prazos de cabeçalho/ociosidade de
   10 s; piso de upload e de escrita da resposta 64 KiB/s; descarte de upload recusado até 30 s
-  (só nos casos do ADR 0019/P-53); atraso de `401` 1 s; até 900.000 objetos por conta; timeout
-  de requisição S3 120 s, conexão 10 s, 3 retentativas em 60 s; `busy_timeout` SQLite 5 s. Em
-  saturação, o descarte sem vaga pode manter até 64 conexões por até 30 s (trade-off aprovado).
+  (casos elegíveis: `429` da conta, `503` de vaga global/conta, `503`/`507`/`410` da
+  pré-checagem, para `PUT` de objeto com token válido); atraso de `401` 1 s; memória de até
+  ~2× o objeto por requisição, pior caso teórico ~8 GiB com 16 `PUT` de 256 MiB concorrentes
+  (sem orçamento por bytes); link gateway→S3 precisa sustentar ~2,2 MB/s para um objeto de
+  256 MiB dentro do timeout de 120 s; até 900.000 objetos por conta; timeout de requisição S3
+  120 s, conexão 10 s, 3 retentativas em 60 s; `busy_timeout` SQLite 5 s (o `DELETE` do purge
+  de até 900 mil linhas pode causar `503` temporário em outra conta). Em saturação, o descarte
+  sem vaga pode manter até 64 conexões por até 30 s (trade-off aprovado).
 - **Logs:** só stdout/stderr do supervisor: linha `listening on`, linhas `reconciled` com
-  `account_label`, `auth refused: <motivo fixo>` e erros fixos. Não há access log nem endpoint
-  de saúde; o `arca-gateway` não grava arquivo de log por si.
+  `account_label`, `auth refused: <motivo>` (fixo, exceto divergência de relógio com claim e
+  delta) e erros fixos. Não há access log nem endpoint de saúde; o `arca-gateway` não grava
+  arquivo de log por si.
 
 ## O que NÃO está verificado / limites abertos
 
 - **Nenhum passo deste runbook foi exercido num host real de produção.** O que foi medido no
-  CI: host/ledger/purge em loopback; host e purge contra Garage real no job `s3-garage`
-  (Sessões 205–206); a conferência do Garage é leitura de fonte/docs, sem execução viva.
+  CI: host/ledger/purge em loopback; testes `real_s3_gateway_*`/`real_s3_purge_*` exercitam a
+  biblioteca contra o Garage real no job `s3-garage` (Sessões 205–206), **não** os binários
+  (`main`/`from_env`) nem dois processos reais simultâneos; o `from_env` do gateway não tem
+  teste de integração próprio (a prova é unitária por `from_lookup`). A conferência do Garage
+  v2.5.0 (item 10) é leitura de fonte/docs, sem execução viva contra a imagem do CI.
 - **Proxy TLS não medido** (P-53 (b)): não se sabe se o `429`/descarte chega pelo proxy
-  escolhido; medir antes de abrir para usuários. O tempo em que uma cópia em claro do banco
-  fica no disco com destino remoto (P-53 (e)) também não foi medido.
+  escolhido; medir antes de abrir para usuários. P-53 (e) também não medido nas duas metades:
+  uma operação grande pode ficar até 60 s parada sem progresso; quando o anchor subir o `rev`
+  e usar o destino remoto, a cópia em claro do banco deve ficar mais tempo no disco.
+- **Morte do gateway com `PUT` já entregue ao S3** (e parada sem drenagem graciosa): pode
+  gravar depois da listagem final do purge e exigir repetir o purge; não medido com processos
+  reais.
+- **`busy_timeout` durante o `DELETE` de até 900 mil linhas** no purge: não medido; pode dar
+  `503` técnico em `PUT` de outras contas no mesmo intervalo.
+- **`flock` em NFS ou mesmo volume entre contêineres** não foi medido; caminhos/namespaces de
+  montagem diferentes para o mesmo SQLite quebram a coordenação em silêncio. Só Linux no CI; o
+  ramo `#[cfg(not(unix))]` não é compilado no CI (o lock de conta é só Unix); macOS/Windows
+  não verificados.
+- **Custo de `LIST`** (listagem por páginas chama `LIST` repetidamente; ordem quadrática em
+  páginas) e o preço de `LIST`/egress no provedor não foram medidos; o requisito de memória
+  (~2× por requisição, pior caso ~8 GiB) e o de banda gateway→S3 (~2,2 MB/s para 256 MiB em
+  120 s) são análise, não medição.
+- **P-53 residual:** o `503` do `BodyError::Unavailable` (corpo parcialmente lido) e `500`
+  ainda podem perder a resposta num envio grande; um `PUT` com `Content-Length` acima do teto
+  cuja pré-checagem falhe (`507`/`503`/`410`) responde esse erro antes do `413` e não drena.
 - **B2 real não medido** (P-50): requisitos de bucket, logs, listagem e consistência em B2
   seguem em aberto; a conferência de Object Lock/versionamento/logs foi só no Garage.
-- **Dois processos reais** (gateway + purge) e o binário de purge contra gateway/S3/Garage
-  real não foram executados fora dos testes; o `from_env` do gateway não tem teste de
-  integração próprio (a prova é unitária por `from_lookup`).
-- Só Linux no CI; macOS/Windows e sistemas de arquivos sem `flock`/hard link não verificados
-  (o lock de conta é só Unix). O arquivo SQLite herda `umask` (sem `0600` próprio); restrinja
-  a pasta. Um gateway anterior ao item 9 não respeita tombstone; duas instâncias continuam
-  proibidas; guardar o ledger é responsabilidade do operador (o código não faz backup).
+- **P-54 residual:** a recusa das públicas de teste mora só na configuração (`Verifier::new`/
+  `Gateway::new` chamados direto continuam aceitando as 3 chaves); a privada antiga segue no
+  histórico do git; o lado do arven (`portal/tests/test_issuer.py`,
+  `project/vetores/entitlement_token.py`) segue publicando `PRIV1`/`PUB1`; chaves inválidas/não
+  canônicas passam na configuração e falham só no `verify`.
+- O arquivo SQLite herda `umask` (sem `0600` próprio); restrinja a pasta e faça backup do
+  ledger (responsabilidade do operador). Um gateway anterior ao item 9 não respeita tombstone;
+  duas instâncias continuam proibidas.
