@@ -51,12 +51,12 @@ pub struct ReplicateReport {
     /// gravados, e não retêm os demais manifests. O `replicate` cru e o `Engine::push` não
     /// filtram e deixam isto vazio.
     pub forged: Vec<ObjectId>,
-    /// `true` se algum manifest deixou de ser gravado por causa de blob ou de teto de bytes.
-    /// **Não** liga para o manifest que a origem listou e não entregou: esse só entra em
-    /// `missing`. Por isso a flag sozinha não diz "rodada completa"; confira também `missing`.
+    /// `true` se algum manifest deixou de ser gravado por causa de blob ou de teto de bytes ou
+    /// de objetos. **Não** liga para o manifest que a origem listou e não entregou: esse só entra
+    /// em `missing`. Por isso a flag sozinha não diz "rodada completa"; confira também `missing`.
     /// Blob pulado (corrompido ou não entregue; sem a chave não dá para saber qual manifest o
-    /// cita) ou blob que não coube no teto de bytes: **todos** os manifests ficam retidos.
-    /// Manifest que não coube no teto de bytes: ficam retidos só os que faltavam (os da lista
+    /// cita) ou blob que não coube em um dos dois tetos: **todos** os manifests ficam retidos.
+    /// Manifest que não coube em um dos tetos: ficam retidos só os que faltavam (os da lista
     /// que vieram antes já foram gravados, e os blobs já estavam todos copiados). **`Ok` com isto
     /// ligado não é sucesso**: a rodada ficou incompleta e o consumidor não deve marcar
     /// "replicado".
@@ -330,6 +330,12 @@ pub(crate) enum Verdict {
 /// coube já foi lido da origem: a próxima rodada o lê de novo. Os outros limites conhecidos
 /// estão em `ReplicateReport::byte_limit_reached`.
 ///
+/// O teto de objetos (`budget.max_objects`) gasta **um por objeto gravado** (blob ou manifest) e
+/// **um por blob corrompido** lido, o mesmo critério do teto de bytes; o que o destino já tinha,
+/// o que foi pulado e o erro de leitura não gastam. O de bytes é conferido antes, então com os
+/// dois estourados para o mesmo objeto vale `byte_limit_reached`. Os limites conhecidos estão em
+/// `ReplicateReport::object_limit_reached`.
+///
 /// Recusa sistêmica da origem (`refusal_aborts`: `Unavailable(WouldBlock)` em qualquer origem e
 /// `Unavailable(PermissionDenied)` com `Origin::Remote`) aborta a rodada com `Err`, em vez de
 /// virar `unreadable` de UM objeto. `list` e o destino já abortavam por `?`.
@@ -344,8 +350,9 @@ where
     C: Fn(&[u8]) -> Verdict,
 {
     let max_bytes = budget.max_bytes;
-    let _max_objects = budget.max_objects; // esqueleto: a contagem entra no commit seguinte
+    let max_objects = budget.max_objects;
     let mut spent_bytes: u64 = 0;
+    let mut spent_objects: usize = 0;
     let mut report = ReplicateReport::default();
     // Os manifests são listados ANTES de copiar os blobs: um manifest que a origem publicar
     // durante a rodada fica para a próxima, em vez de chegar sem os blobs que a lista de
@@ -356,11 +363,12 @@ where
         (ObjectKind::Blob, from.list(ObjectKind::Blob).await?),
         (ObjectKind::Manifest, manifests),
     ] {
-        // blob pulado, ou rodada encerrada pelo teto de bytes antes de todos os blobs
+        // blob pulado, ou rodada encerrada por um teto antes de todos os blobs
         let blob_gap = !(report.corrupt.is_empty()
             && report.missing.is_empty()
             && report.unreadable.is_empty())
-            || report.byte_limit_reached;
+            || report.byte_limit_reached
+            || report.object_limit_reached;
         let have: HashSet<ObjectId> = to.list(kind).await?.into_iter().collect();
         if kind == ObjectKind::Manifest && blob_gap {
             report.manifests_withheld = true;
@@ -405,7 +413,11 @@ where
                         }
                     }
                     if !spend(&mut spent_bytes, bytes.len() as u64, max_bytes) {
-                        stop_at_byte_limit(&mut report, kind);
+                        stop_at_limit(&mut report, kind, Limit::Bytes);
+                        break;
+                    }
+                    if !spend_object(&mut spent_objects, max_objects) {
+                        stop_at_limit(&mut report, kind, Limit::Objects);
                         break;
                     }
                     to.put(&id, &bytes).await?;
@@ -425,9 +437,15 @@ where
                 // rodada e não gasta (P-32)
                 Ok(Fetched::Corrupt { read }) => {
                     report.corrupt.push(id);
-                    if kind == ObjectKind::Blob && !spend(&mut spent_bytes, read, max_bytes) {
-                        stop_at_byte_limit(&mut report, kind);
-                        break;
+                    if kind == ObjectKind::Blob {
+                        if !spend(&mut spent_bytes, read, max_bytes) {
+                            stop_at_limit(&mut report, kind, Limit::Bytes);
+                            break;
+                        }
+                        if !spend_object(&mut spent_objects, max_objects) {
+                            stop_at_limit(&mut report, kind, Limit::Objects);
+                            break;
+                        }
                     }
                 }
                 // inalcançável com os backends do repo (disco, S3, `HubStore`: nenhum devolve
@@ -459,10 +477,31 @@ fn spend(spent_bytes: &mut u64, len: u64, max_bytes: u64) -> bool {
     true
 }
 
-/// Registra que a rodada parou por teto de bytes. Um blob que não coube vira `blob_gap` na volta
-/// dos manifests; um manifest que não coube deixa os seguintes para a próxima rodada.
-fn stop_at_byte_limit(report: &mut ReplicateReport, kind: ObjectKind) {
-    report.byte_limit_reached = true;
+/// Qual dos dois tetos encerrou a rodada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Limit {
+    Bytes,
+    Objects,
+}
+
+/// Gasta um objeto do teto da rodada. `false` (e nada gasto) se não cabe no que sobrou: quem
+/// chama encerra a rodada.
+fn spend_object(spent_objects: &mut usize, max_objects: usize) -> bool {
+    if *spent_objects >= max_objects {
+        return false;
+    }
+    *spent_objects += 1;
+    true
+}
+
+/// Registra que a rodada parou por um dos tetos (bytes ou objetos). Um blob que não coube vira
+/// `blob_gap` na volta dos manifests; um manifest que não coube deixa os seguintes para a próxima
+/// rodada.
+fn stop_at_limit(report: &mut ReplicateReport, kind: ObjectKind, limit: Limit) {
+    match limit {
+        Limit::Bytes => report.byte_limit_reached = true,
+        Limit::Objects => report.object_limit_reached = true,
+    }
     if kind == ObjectKind::Manifest {
         report.manifests_withheld = true;
     }
@@ -479,6 +518,10 @@ fn stop_at_byte_limit(report: &mut ReplicateReport, kind: ObjectKind) {
 /// `MAX_MANIFEST_OBJECT_BYTES`). Ao chegar ao orçamento com manifests ainda por ler, liga
 /// `byte_limit_reached` e para: a época nova entre os que ficaram sem ler só aparece numa rodada
 /// seguinte.
+///
+/// O teto de objetos (`budget.max_objects`) é outro orçamento próprio: cada leitura que devolve
+/// bytes gasta um, e a leitura para ao chegar nele com manifests ainda por ler, ligando
+/// `object_limit_reached` (com `max_objects >= 1` o primeiro é lido; com 0, nenhum).
 ///
 /// A lista a ler é a de `ids` sem repetidos, sem o que o destino tem, sem o que o chamador já
 /// classificou como de outra época (`known`) e sem o que já foi julgado (`budget.judged`), **nesta
@@ -517,7 +560,6 @@ where
     C: Fn(&[u8]) -> Verdict,
 {
     let mut seen = HashSet::new();
-    let _max_objects = budget.max_objects; // esqueleto: a contagem entra no commit seguinte
     let pending: Vec<ObjectId> = ids
         .into_iter()
         .filter(|id| {
@@ -529,14 +571,20 @@ where
         .collect();
     let offset = start_offset(budget.start, pending.len());
     let mut read_bytes: u64 = 0;
+    let mut read_objects: usize = 0;
     for id in pending[offset..].iter().chain(&pending[..offset]).copied() {
         if read_bytes >= budget.max_bytes {
             report.byte_limit_reached = true;
             break;
         }
+        if read_objects >= budget.max_objects {
+            report.object_limit_reached = true;
+            break;
+        }
         match verified_get(from, &id).await {
             Ok(Some(bytes)) => {
                 read_bytes = read_bytes.saturating_add(bytes.len() as u64);
+                read_objects = read_objects.saturating_add(1);
                 if is_envelope_of(ObjectKind::Manifest, &bytes) {
                     if let Verdict::Foreign(epoch) = (policy.classify)(&bytes) {
                         report.foreign_epochs.push(ForeignEpoch { epoch, id });

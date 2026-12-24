@@ -897,8 +897,16 @@ impl<S: BlobStore> Engine<S> {
     /// este passa dele por no máximo um manifest que conte (até `MAX_MANIFEST_OBJECT_BYTES`);
     /// manifest ilegível ou que falha no hash não conta nessa fase (`classify_foreign`). Ver
     /// `ReplicateReport::byte_limit_reached` para o que o teto não cobre. **`Ok` com
-    /// `byte_limit_reached` ou `manifests_withheld` ligado é rodada incompleta**: nenhum
-    /// manifest foi gravado sem os blobs que ele cita. **Essas flags não cobrem tudo:** um
+    /// `byte_limit_reached`, `object_limit_reached` ou `manifests_withheld` ligado é rodada
+    /// incompleta**: nenhum manifest foi gravado sem os blobs que ele cita. **O teto de objetos
+    /// (`MAX_PULL_OBJECTS`, 100 000, palpite não medido)** gasta um por objeto gravado (blob ou
+    /// manifest) e um por blob corrompido lido, o mesmo critério do teto de bytes, e, em
+    /// orçamento separado do mesmo tamanho, um por manifest lido só para classificar época; ao
+    /// estourar liga `object_limit_reached` e para a rodada (a seguinte continua). `already`, o
+    /// já classificado, malformado, forjado, de outra época, `missing` e `unreadable` não
+    /// gastam (lixo listado antes não pode travar a gravação dos bons). Quando os dois tetos
+    /// impedem o mesmo objeto, só `byte_limit_reached` liga (o de bytes é conferido primeiro).
+    /// **Essas flags não cobrem tudo:** um
     /// manifest que a origem listou e não entregou só aparece em `ReplicateReport::missing`, sem
     /// ligar `manifests_withheld` (e, com blob pulado, nem em `missing`). Repetir o `pull` neste
     /// mesmo `Engine` continua a gravação de onde a rodada parou (ela é idempotente). A
