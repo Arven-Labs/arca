@@ -1792,6 +1792,267 @@ mod tests {
         );
     }
 
+    // ---------- o teto de bytes também paga o objeto lido e descartado (P-45) ----------
+
+    #[tokio::test]
+    async fn malformed_blobs_spend_the_round_byte_limit_and_end_the_round() {
+        let tmp = TempDir::new();
+        // quatro blobs malformados de 40 bytes (hash certo, sem envelope); teto para dois e meio
+        let bads: Vec<_> = (1..=4u8)
+            .map(|n| junk(ObjectKind::Blob, &vec![n; 40]))
+            .collect();
+        let from = disk(&tmp, "origem");
+        put_all(&from, &bads).await;
+        let order: Vec<ObjectId> = bads.iter().map(|(id, _)| *id).collect();
+        let source = Refuser::new(from, order.clone(), None);
+        let to = disk(&tmp, "destino");
+
+        let report = budgeted_with(&source, &to, 100, usize::MAX).await;
+
+        // lê 3 (40 + 40 + 40 passa de 100 no 3º, que é reportado); o 4º nem é lido
+        let read = order[..3].to_vec();
+        assert_eq!(source.gets(), read, "{report:?}");
+        assert_eq!(report.malformed, read, "{report:?}");
+        assert!(
+            report.byte_limit_reached && report.manifests_withheld,
+            "{report:?}"
+        );
+        assert!(!report.object_limit_reached, "{report:?}");
+        assert_eq!(report.copied, 0, "{report:?}");
+        assert_eq!(count(&to, ObjectKind::Blob).await, 0);
+    }
+
+    #[tokio::test]
+    async fn malformed_objects_that_fit_exactly_do_not_flag_and_one_byte_over_does() {
+        let tmp = TempDir::new();
+        // 50 + 50 = 100, exatamente o teto: lê os dois e não liga nada
+        let exact: Vec<_> = (1..=2u8)
+            .map(|n| junk(ObjectKind::Blob, &vec![n; 50]))
+            .collect();
+        let from = disk(&tmp, "origem-exato");
+        put_all(&from, &exact).await;
+        let order: Vec<ObjectId> = exact.iter().map(|(id, _)| *id).collect();
+        let source = Refuser::new(from, order.clone(), None);
+        let to = disk(&tmp, "destino-exato");
+        let report = budgeted_with(&source, &to, 100, usize::MAX).await;
+        assert_eq!(source.gets(), order, "{report:?}");
+        assert_eq!(report.malformed, order, "{report:?}");
+        assert!(
+            !report.byte_limit_reached && !report.manifests_withheld,
+            "{report:?}"
+        );
+
+        // mais um malformado de 1 byte: o terceiro passa do teto e encerra a rodada
+        let one_more = junk(ObjectKind::Blob, &[0xFF]);
+        let mut all = exact.clone();
+        all.push(one_more);
+        let from = disk(&tmp, "origem-excedeu");
+        put_all(&from, &all).await;
+        let order: Vec<ObjectId> = all.iter().map(|(id, _)| *id).collect();
+        let source = Refuser::new(from, order.clone(), None);
+        let to = disk(&tmp, "destino-excedeu");
+        let report = budgeted_with(&source, &to, 100, usize::MAX).await;
+        assert_eq!(source.gets(), order, "{report:?}");
+        assert_eq!(report.malformed, order, "{report:?}");
+        assert!(
+            report.byte_limit_reached && report.manifests_withheld,
+            "{report:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn forged_manifests_spend_the_round_byte_limit_and_end_the_round() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let base = publish_base(&a, &remote).await;
+        // três forjados do mesmo tamanho; o teto cabe dois
+        let forged: Vec<_> = (1..=3u8)
+            .map(|n| object(ObjectKind::Manifest, &vec![n; 60]))
+            .collect();
+        put_all(&remote, &forged).await;
+        let per = len_of(&forged[0]);
+        assert!(forged.iter().all(|o| len_of(o) == per));
+        let mut order: Vec<ObjectId> = forged.iter().map(|(id, _)| *id).collect();
+        order.push(base);
+        let source = Refuser::new(remote, order.clone(), None);
+
+        let report = b
+            .engine
+            .with_pull_limit(2 * per)
+            .pull(&source)
+            .await
+            .unwrap();
+
+        // lê os 3 forjados (2 per cabem; o 3º passa) e não chega ao manifest legítimo
+        assert_eq!(source.gets(), order[..3].to_vec(), "{report:?}");
+        assert_eq!(report.forged, order[..3].to_vec(), "{report:?}");
+        assert!(
+            report.byte_limit_reached && report.manifests_withheld,
+            "{report:?}"
+        );
+        assert_eq!(report.copied, 0, "{report:?}");
+        assert_eq!(b.local.has(&base).await, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn foreign_manifests_spend_the_round_byte_limit_and_end_the_round() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let base = publish_base(&a, &remote).await;
+        let foreign = [
+            header_of_epoch(2, b"a"),
+            header_of_epoch(2, b"b"),
+            header_of_epoch(2, b"c"),
+        ];
+        put_all(&remote, &foreign).await;
+        let per = len_of(&foreign[0]);
+        assert!(foreign.iter().all(|o| len_of(o) == per));
+        let mut order: Vec<ObjectId> = foreign.iter().map(|(id, _)| *id).collect();
+        order.push(base);
+        let source = Refuser::new(remote, order.clone(), None);
+
+        let report = b
+            .engine
+            .with_pull_limit(2 * per)
+            .pull(&source)
+            .await
+            .unwrap();
+
+        assert_eq!(source.gets(), order[..3].to_vec(), "{report:?}");
+        let mut expected: Vec<ForeignEpoch> = foreign.iter().map(|o| at(2, o)).collect();
+        expected.sort_by_key(|f| (f.epoch, f.id.hash));
+        assert_eq!(report.foreign_epochs, expected, "{report:?}");
+        assert!(
+            report.byte_limit_reached && report.manifests_withheld,
+            "{report:?}"
+        );
+        assert_eq!(report.copied, 0, "{report:?}");
+        assert_eq!(b.local.has(&base).await, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn corrupt_manifests_spend_the_round_byte_limit_and_end_the_round() {
+        let tmp = TempDir::new();
+        let from = disk(&tmp, "origem");
+        let good = object(ObjectKind::Manifest, b"bom");
+        let bads: Vec<_> = (1..=3u8)
+            .map(|n| object(ObjectKind::Manifest, &vec![n; 60]))
+            .collect();
+        let mut all = bads.clone();
+        all.push(good.clone());
+        put_all(&from, &all).await;
+        for (id, _) in &bads {
+            corrupt_on_disk(&tmp, "origem", id);
+        }
+        // `corrupt_on_disk` grava o texto adulterado: o tamanho lido vem da fonte
+        let read = std::fs::metadata(tmp.path().join("origem").join(bads[0].0.to_string()))
+            .unwrap()
+            .len();
+        let mut order: Vec<ObjectId> = bads.iter().map(|(id, _)| *id).collect();
+        order.push(good.0);
+        let source = Refuser::new(from, order.clone(), None);
+        let to = disk(&tmp, "destino");
+
+        let report = budgeted_with(&source, &to, 2 * read, usize::MAX).await;
+
+        // dois adulterados cabem no teto; o 3º passa e o manifest legítimo depois nem é lido
+        assert_eq!(source.gets(), order[..3].to_vec(), "{report:?}");
+        assert_eq!(report.corrupt.len(), 3, "{report:?}");
+        assert!(
+            report.byte_limit_reached && report.manifests_withheld,
+            "{report:?}"
+        );
+        assert_eq!(report.copied, 0, "{report:?}");
+        assert_eq!(count(&to, ObjectKind::Manifest).await, 0);
+    }
+
+    #[tokio::test]
+    async fn classify_foreign_counts_corrupt_manifest_reads_in_the_read_budget() {
+        let tmp = TempDir::new();
+        // blob fantasma (ausente, não gasta) segura os manifests; na classificação, os manifests
+        // servidos com o hash errado também gastam os bytes que a origem entregou
+        let ghost = ObjectId::of(ObjectKind::Blob, b"fantasma");
+        // caso 1: 3 adulterados de 60 bytes, teto 100 -> lê 2 e para antes do 3º
+        let bads: Vec<_> = (1..=3u8)
+            .map(|n| object(ObjectKind::Manifest, &vec![n; 60]))
+            .collect();
+        let remote = disk(&tmp, "remoto-3");
+        put_all(&remote, &bads).await;
+        for (n, (id, _)) in bads.iter().enumerate() {
+            fs::write(
+                tmp.path().join("remoto-3").join(id.to_string()),
+                vec![0xA0 + n as u8; 60],
+            )
+            .unwrap();
+        }
+        let mut order = vec![ghost];
+        order.extend(bads.iter().map(|(id, _)| *id));
+        let source = Refuser::new(remote, order, None);
+        let to = disk(&tmp, "destino-3");
+        let report = budgeted_with(&source, &to, 100, usize::MAX).await;
+        assert_eq!(
+            source.gets(),
+            vec![ghost, bads[0].0, bads[1].0],
+            "{report:?}"
+        );
+        assert_eq!(report.missing, vec![ghost], "{report:?}");
+        assert!(report.manifests_withheld, "{report:?}");
+        assert!(report.byte_limit_reached, "{report:?}");
+        assert_eq!(report.copied, 0, "{report:?}");
+
+        // controle: 2 adulterados de 60 bytes e teto 120: lê os dois, nada sobra, sem flag
+        let bads: Vec<_> = (1..=2u8)
+            .map(|n| object(ObjectKind::Manifest, &vec![n; 60]))
+            .collect();
+        let remote = disk(&tmp, "remoto-2");
+        put_all(&remote, &bads).await;
+        for (n, (id, _)) in bads.iter().enumerate() {
+            fs::write(
+                tmp.path().join("remoto-2").join(id.to_string()),
+                vec![0xA0 + n as u8; 60],
+            )
+            .unwrap();
+        }
+        let mut order = vec![ghost];
+        order.extend(bads.iter().map(|(id, _)| *id));
+        let source = Refuser::new(remote, order.clone(), None);
+        let to = disk(&tmp, "destino-2");
+        let report = budgeted_with(&source, &to, 120, usize::MAX).await;
+        assert_eq!(source.gets(), order, "{report:?}");
+        assert!(
+            !report.byte_limit_reached && report.manifests_withheld,
+            "{report:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_and_missing_objects_do_not_spend_the_round_byte_limit() {
+        let tmp = TempDir::new();
+        let from = disk(&tmp, "origem");
+        let ghost = ObjectId::of(ObjectKind::Blob, b"fantasma");
+        let bad = object(ObjectKind::Blob, b"ilegivel");
+        let good = object(ObjectKind::Blob, &[7u8; 60]);
+        put_all(&from, &[bad.clone(), good.clone()]).await;
+        let source = Refuser::new(
+            from,
+            vec![ghost, bad.0, good.0],
+            Some((bad.0, StoreError::Unavailable(io::ErrorKind::TimedOut))),
+        );
+        let to = disk(&tmp, "destino");
+
+        let report = budgeted_with(&source, &to, len_of(&good), usize::MAX).await;
+
+        assert_eq!(source.gets(), vec![ghost, bad.0, good.0], "{report:?}");
+        assert_eq!(report.missing, vec![ghost], "{report:?}");
+        assert_eq!(report.unreadable, vec![bad.0], "{report:?}");
+        assert_eq!(report.copied, 1, "{report:?}");
+        assert!(!report.byte_limit_reached, "{report:?}");
+        assert!(report.manifests_withheld, "{report:?}");
+        assert_eq!(to.has(&good.0).await, Ok(true));
+    }
+
     /// Origem cuja `list` devolve uma ordem fixa: a do disco (`read_dir`) não é especificada.
     struct Ordered {
         inner: Backend,
