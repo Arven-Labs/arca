@@ -15,6 +15,19 @@ use std::str::FromStr;
 use unicode_normalization::is_nfc;
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+thread_local! {
+    /// Quantas vezes `Manifest::open` rodou nesta thread (só teste, P-45 (1b)): o contador mora
+    /// no ponto da abertura, então conta qualquer caminho que a chame (com cache ou sem).
+    static OPEN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Quantas vezes `Manifest::open` rodou nesta thread (só teste, P-45 (1b)).
+#[cfg(test)]
+pub(crate) fn open_count() -> usize {
+    OPEN_COUNT.with(|count| count.get())
+}
+
 /// Teto de arquivos por manifest. Palpite a revisar na Fase 3/4.
 pub const MAX_FILES: usize = 100_000;
 /// Texto do erro quando o manifest tem mais de `MAX_FILES` entradas (`validate`, `ensure_fits` e a
@@ -575,6 +588,8 @@ impl Manifest {
 
     /// Decifra como `manifest`, interpreta e confere que o `key_epoch` do corpo é o do cabeçalho.
     pub fn open(keys: &EpochKeys, bytes: &[u8]) -> Result<Manifest, Error> {
+        #[cfg(test)]
+        OPEN_COUNT.with(|count| count.set(count.get() + 1));
         let json = open(keys, ObjectKind::Manifest, bytes)?;
         let manifest = Manifest::from_slice(&json)?;
         // `open` já provou que o cabeçalho é da época de `keys`; o corpo só é texto cifrado

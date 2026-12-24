@@ -676,7 +676,7 @@ mod tests {
         // blob confere com o id e a tag abre, mas o texto claro não é o que o manifest diz
         let manifest = {
             let Loaded { readable, .. } = fx.engine.load().await.unwrap();
-            readable[0].1.clone()
+            readable[0].1.as_ref().clone()
         };
         let mut swapped = manifest.clone();
         swapped.files[0].blob = manifest.files[1].blob;

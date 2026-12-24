@@ -1,6 +1,6 @@
 # arca: Estado do Projeto
 
-> Última atualização: 2026-12-24 (Sessão 237: teto de contagem de objetos por rodada no `pull` do `arca-core`; estado detalhado em `OVERVIEW.md` e `SESSIONS.md`)
+> Última atualização: 2026-12-24 (Sessão 238: cache de manifests abertos no `Engine` do `arca-core`, P-45 (1b); estado detalhado em `OVERVIEW.md` e `SESSIONS.md`)
 
 ## Como usar este arquivo
 

@@ -8,6 +8,7 @@ use crate::manifest::{
 use crate::object::ObjectId;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// Ancestral comum mais próximo de `a` e `b` no grafo (`base_version` e `merged_from`).
 /// Cada manifest conta como ancestral de si mesmo. Entre vários candidatos, só valem os
@@ -18,7 +19,42 @@ pub fn common_ancestor(
     a: &ObjectId,
     b: &ObjectId,
 ) -> Option<ObjectId> {
-    let graph: HashMap<[u8; 32], &(ObjectId, Manifest)> =
+    common_ancestor_by(all, a, b)
+}
+
+/// Como `common_ancestor`, mas sobre o grafo de manifests já abertos compartilhados (`Arc`,
+/// P-45 (1b)).
+pub(crate) fn common_ancestor_arc(
+    all: &[(ObjectId, Arc<Manifest>)],
+    a: &ObjectId,
+    b: &ObjectId,
+) -> Option<ObjectId> {
+    common_ancestor_by(all, a, b)
+}
+
+/// Quem o grafo de manifests dá: o `Manifest` próprio (API pública) ou o `Arc` do `Engine`.
+pub(crate) trait ManifestEntry {
+    fn manifest(&self) -> &Manifest;
+}
+
+impl ManifestEntry for Manifest {
+    fn manifest(&self) -> &Manifest {
+        self
+    }
+}
+
+impl ManifestEntry for Arc<Manifest> {
+    fn manifest(&self) -> &Manifest {
+        self
+    }
+}
+
+fn common_ancestor_by<M: ManifestEntry>(
+    all: &[(ObjectId, M)],
+    a: &ObjectId,
+    b: &ObjectId,
+) -> Option<ObjectId> {
+    let graph: HashMap<[u8; 32], &(ObjectId, M)> =
         all.iter().map(|entry| (entry.0.hash, entry)).collect();
     let reach_a = reachable(&graph, a.hash);
     let reach_b = reachable(&graph, b.hash);
@@ -36,13 +72,13 @@ pub fn common_ancestor(
     });
     maximal
         .filter_map(|hash| graph.get(hash))
-        .max_by_key(|(id, manifest)| (manifest.counter, id.hash))
+        .max_by_key(|(id, manifest)| (manifest.manifest().counter, id.hash))
         .map(|(id, _)| *id)
 }
 
 /// Hashes alcançáveis a partir de `from` (ele mesmo incluso) por `base_version`/`merged_from`.
-pub(crate) fn reachable(
-    graph: &HashMap<[u8; 32], &(ObjectId, Manifest)>,
+pub(crate) fn reachable<M: ManifestEntry>(
+    graph: &HashMap<[u8; 32], &(ObjectId, M)>,
     from: [u8; 32],
 ) -> HashSet<[u8; 32]> {
     let mut seen = HashSet::new();
@@ -52,6 +88,7 @@ pub(crate) fn reachable(
             continue;
         }
         if let Some((_, manifest)) = graph.get(&hash) {
+            let manifest = manifest.manifest();
             stack.extend(
                 manifest
                     .base_version

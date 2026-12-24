@@ -15,7 +15,7 @@ use crate::disk::{create_private_dir, write_atomic};
 use crate::envelope::Header;
 use crate::error::Error;
 use crate::foreign::ForeignAcks;
-use crate::heads::{equivalent_merges, tips, Head};
+use crate::heads::{equivalent_merges, tips_ref, Head};
 use crate::journal::{recover_all, remove_orphan_temporaries, ApplyGroup, Journal, Phase};
 use crate::kept::{self, KeptOriginal};
 use crate::losers::{self, ClearReport, LoserCopy};
@@ -23,7 +23,7 @@ use crate::manifest::{
     conflict_copy_base, ensure_file_count, validate_device, validate_path, Class, FileEntry,
     Hash32, Manifest,
 };
-use crate::merge::{common_ancestor, fit_copy_name, merge_files, reachable, Conflict, Side};
+use crate::merge::{common_ancestor_arc, fit_copy_name, merge_files, reachable, Conflict, Side};
 use crate::object::{ObjectId, ObjectKind};
 use crate::replicate::{
     replicate_budgeted, replicate_limited, Budget, Origin, ReplicateReport, SourcePolicy, StartAt,
@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use zeroize::Zeroizing;
 
@@ -312,7 +312,7 @@ pub enum EngineError {
 
 /// Resultado de ler um manifest com as chaves do dispositivo.
 enum Read {
-    Opened(Manifest),
+    Opened(Arc<Manifest>),
     /// É da época das chaves, mas não abriu (tag, JSON ou regra do manifest).
     Unreadable(EngineError),
     /// Cabeçalho de outra época: não é aberto aqui.
@@ -321,7 +321,7 @@ enum Read {
 
 /// O que `Engine::scan_manifests` achou no armazenamento, sem política.
 struct Scanned {
-    readable: Vec<(ObjectId, Manifest)>,
+    readable: Vec<(ObjectId, Arc<Manifest>)>,
     rejected: Vec<Rejected>,
     /// `(id, época do cabeçalho)` dos que este dispositivo não abriu por serem de outra época.
     others: Vec<(ObjectId, u32)>,
@@ -331,7 +331,7 @@ struct Scanned {
 
 /// Resultado de `Engine::load`: o grafo legível e o que ficou de fora.
 struct Loaded {
-    readable: Vec<(ObjectId, Manifest)>,
+    readable: Vec<(ObjectId, Arc<Manifest>)>,
     rejected: Vec<Rejected>,
     superseded: Vec<ObjectId>,
 }
@@ -492,6 +492,18 @@ pub struct Engine<S> {
     pull_start: StartAt,
     /// Teto de bytes de uma rodada de `push` (`MAX_PUSH_BYTES`); só os testes o baixam.
     pub(crate) push_max_bytes: u64,
+    /// Manifests já abertos com as chaves deste `Engine` (P-45 (1b)). O id é o hash dos bytes
+    /// cifrados e as chaves não mudam neste `Engine`: um manifest que abriu com sucesso com estes
+    /// bytes não precisa ser decifrado, interpretado e validado de novo (`verified_get` continua
+    /// lendo e conferindo o hash a cada chamada). Só memória, por instância: o `begin_epoch` cria
+    /// um `Engine` novo com o cache vazio. **Sem teto e sem expiração:** retém, até o `Engine`
+    /// cair, os metadados em texto claro de todo manifest válido que abriu (caminhos, tamanhos e
+    /// hashes; inclusive os das entradas `secret`, cujo `sha256` é sem sal) — O(histórico). No
+    /// Warden o `Engine` é criado por chamada; num consumidor que guarde o `Engine` por muito
+    /// tempo, a memória cresce com o histórico. Uso sequencial: duas chamadas concorrentes no
+    /// mesmo `Engine` com cache frio podem abrir o mesmo manifest duas vezes (sem perda de
+    /// correção; os bytes e as chaves são os mesmos).
+    opened: Mutex<HashMap<ObjectId, Arc<Manifest>>>,
 }
 
 impl<S: BlobStore> Engine<S> {
@@ -517,6 +529,7 @@ impl<S: BlobStore> Engine<S> {
             pull_max_objects: MAX_PULL_OBJECTS,
             pull_start: StartAt::Random,
             push_max_bytes: MAX_PUSH_BYTES,
+            opened: Mutex::new(HashMap::new()),
         })
     }
 
@@ -611,7 +624,9 @@ impl<S: BlobStore> Engine<S> {
     /// ilegível da época que conta vai para `rejected` e nunca vira ponta; backend fora do ar
     /// aborta (não é "ilegível"). Um manifest acima do teto de leitura do armazenamento
     /// (`MAX_MANIFEST_OBJECT_BYTES`, `Unavailable(InvalidData)`) é `rejected` com o id e não
-    /// aborta; qualquer outro `Unavailable` ainda aborta.
+    /// aborta; qualquer outro `Unavailable` ainda aborta. O mesmo `Engine` reaproveita os
+    /// manifests que já abriu: a leitura (`get`) e a conferência do hash continuam a cada
+    /// chamada (P-45 (1b)).
     pub async fn heads(&self) -> Result<Heads, EngineError> {
         let Loaded {
             readable,
@@ -619,7 +634,7 @@ impl<S: BlobStore> Engine<S> {
             superseded,
         } = self.load().await?;
         Ok(Heads {
-            tips: tips(readable),
+            tips: tips_ref(&readable),
             rejected,
             superseded,
         })
@@ -852,11 +867,28 @@ impl<S: BlobStore> Engine<S> {
     }
 
     /// Abre o manifest com as chaves do dispositivo (erro se for de outra época).
-    async fn read_manifest(&self, id: &ObjectId) -> Result<Manifest, EngineError> {
+    async fn read_manifest(&self, id: &ObjectId) -> Result<Arc<Manifest>, EngineError> {
         let bytes = verified_get(&self.store, id)
             .await?
             .ok_or(EngineError::MissingObject)?;
-        Ok(Manifest::open(&self.keys, &bytes)?)
+        Ok(self.open_manifest(id, &bytes)?)
+    }
+
+    /// Abre (ou reaproveita do cache) um manifest da época das chaves cujos bytes já passaram por
+    /// `verified_get` (`id` é o hash deles). Mesmas chaves neste `Engine`, mesmos bytes e mesma
+    /// validação: o que abriu uma vez abre igual. Só `Ok` vai para o cache (P-45 (1b)). Em uso
+    /// sequencial (o do `Engine`); duas chamadas concorrentes com cache frio podem abrir o mesmo
+    /// manifest duas vezes, e o último `insert` vence.
+    fn open_manifest(&self, id: &ObjectId, bytes: &[u8]) -> Result<Arc<Manifest>, Error> {
+        if let Some(manifest) = self.opened.lock().unwrap().get(id) {
+            return Ok(Arc::clone(manifest));
+        }
+        let manifest = Arc::new(Manifest::open(&self.keys, bytes)?);
+        self.opened
+            .lock()
+            .unwrap()
+            .insert(*id, Arc::clone(&manifest));
+        Ok(manifest)
     }
 
     /// Para `heads`: abre o manifest se ele é da época das chaves; senão devolve só a época
@@ -869,7 +901,7 @@ impl<S: BlobStore> Engine<S> {
         if header.key_epoch != self.keys.epoch() {
             return Ok(Read::OtherEpoch(header.key_epoch));
         }
-        Ok(match Manifest::open(&self.keys, &bytes) {
+        Ok(match self.open_manifest(id, &bytes) {
             Ok(manifest) => Read::Opened(manifest),
             Err(e) => Read::Unreadable(e.into()),
         })
@@ -1031,7 +1063,7 @@ impl<S: BlobStore> Engine<S> {
         to: &ObjectId,
     ) -> Result<Vec<Conflict>, EngineError> {
         let Loaded { readable, .. } = self.load().await?;
-        let graph: std::collections::HashMap<[u8; 32], &(ObjectId, Manifest)> =
+        let graph: std::collections::HashMap<[u8; 32], &(ObjectId, Arc<Manifest>)> =
             readable.iter().map(|entry| (entry.0.hash, entry)).collect();
         let already = from.map_or_else(HashSet::new, |id| reachable(&graph, id.hash));
         let mut fresh: Vec<[u8; 32]> = reachable(&graph, to.hash)
@@ -1048,7 +1080,7 @@ impl<S: BlobStore> Engine<S> {
         let mut found = Vec::new();
         for hash in fresh {
             let (_, manifest) = graph[&hash];
-            let parents: Vec<&(ObjectId, Manifest)> = manifest
+            let parents: Vec<&(ObjectId, Arc<Manifest>)> = manifest
                 .base_version
                 .iter()
                 .chain(&manifest.merged_from)
@@ -1057,10 +1089,10 @@ impl<S: BlobStore> Engine<S> {
             let [left, right] = parents.as_slice() else {
                 continue;
             };
-            let base_files: &[FileEntry] = common_ancestor(&readable, &left.0, &right.0)
+            let base_files: &[FileEntry] = common_ancestor_arc(&readable, &left.0, &right.0)
                 .and_then(|id| readable.iter().find(|(other, _)| *other == id))
                 .map_or(&[], |(_, manifest)| &manifest.files);
-            fn side(entry: &(ObjectId, Manifest)) -> Side<'_> {
+            fn side(entry: &(ObjectId, Arc<Manifest>)) -> Side<'_> {
                 Side {
                     id: entry.0,
                     manifest: &entry.1,
@@ -1114,7 +1146,7 @@ impl<S: BlobStore> Engine<S> {
         let Loaded {
             readable, rejected, ..
         } = self.with_accepted(loaded, state.as_ref()).await?;
-        let heads = tips(readable.clone());
+        let heads = tips_ref(&readable);
         guard(state.as_ref(), &readable, &heads)?;
         // sem o grafo completo a base pode estar errada: mesma recusa do `snapshot`
         if !rejected.is_empty() {
@@ -1133,7 +1165,7 @@ impl<S: BlobStore> Engine<S> {
         };
 
         // `first` vem antes de `second` em (counter, hash): `second` é a maior ponta
-        let base_files: &[FileEntry] = common_ancestor(&readable, &first.id, &second.id)
+        let base_files: &[FileEntry] = common_ancestor_arc(&readable, &first.id, &second.id)
             .and_then(|id| readable.iter().find(|(other, _)| *other == id))
             .map_or(&[], |(_, manifest)| &manifest.files);
         fn side(head: &Head) -> Side<'_> {
@@ -1235,11 +1267,11 @@ impl<S: BlobStore> Engine<S> {
         let heads = match &state {
             // com proteção ligada o grafo é preciso depois do cálculo das pontas
             Some(_) => {
-                let heads = tips(readable.clone());
+                let heads = tips_ref(&readable);
                 guard(state.as_ref(), &readable, &heads)?;
                 heads
             }
-            None => tips(readable),
+            None => tips_ref(&readable),
         };
         if heads.len() > 1 || !rejected.is_empty() {
             return Err(EngineError::Diverged {
@@ -1641,6 +1673,7 @@ impl<S: BlobStore> Engine<S> {
             pull_max_objects: self.pull_max_objects,
             pull_start: self.pull_start,
             push_max_bytes: self.push_max_bytes,
+            opened: Mutex::new(HashMap::new()),
         };
         // uma trava só: pedi-la de novo (pelo `snapshot` do `next`) daria `Busy` contra mim mesmo
         let _state_lock = self.lock_state().await?;
@@ -1670,7 +1703,7 @@ impl<S: BlobStore> Engine<S> {
             let Loaded {
                 readable, rejected, ..
             } = self.with_accepted(loaded, state.as_ref()).await?;
-            let heads = tips(readable.clone());
+            let heads = tips_ref(&readable);
             guard(state.as_ref(), &readable, &heads)?;
             if heads.len() > 1 || !rejected.is_empty() {
                 return Err(EngineError::Diverged {
@@ -1697,7 +1730,7 @@ impl<S: BlobStore> Engine<S> {
         } else {
             // O `guard` não roda: o estado guarda uma ponta da época velha e `satisfied` sem
             // pontas dá `Rollback`. Objeto ilegível da época nova (forjado) não veta a rotação.
-            let heads = tips(own);
+            let heads = tips_ref(&own);
             if heads.len() > 1 {
                 return Err(EngineError::Diverged {
                     tips: heads.len(),
@@ -2497,7 +2530,7 @@ fn first_class_without_folder(tip: &Head, roots: &Roots) -> Option<Class> {
 /// ponta, e o dispositivo pode ter aceito a de maior hash. Igualdade, não descendência: uma ponta
 /// à frente do aceito (um `pull` ainda não aplicado) não conta. O manifest aceito vem de
 /// `graph` (o `with_accepted` o põe lá); ausente, só vale a igualdade de id.
-fn is_accepted_tip(state: &DeviceState, graph: &[(ObjectId, Manifest)], tip: &Head) -> bool {
+fn is_accepted_tip(state: &DeviceState, graph: &[(ObjectId, Arc<Manifest>)], tip: &Head) -> bool {
     let accepted = state.last_accepted.0;
     tip.id.hash == accepted
         || graph
@@ -2508,7 +2541,7 @@ fn is_accepted_tip(state: &DeviceState, graph: &[(ObjectId, Manifest)], tip: &He
 /// Com estado: alguma das pontas tem de continuar a história aceita, senão `Rollback`.
 fn guard(
     state: Option<&DeviceState>,
-    graph: &[(ObjectId, Manifest)],
+    graph: &[(ObjectId, Arc<Manifest>)],
     heads: &[Head],
 ) -> Result<(), EngineError> {
     let Some(state) = state else {
@@ -2891,7 +2924,7 @@ mod tests {
     use crate::backend::Backend;
     use crate::crypto::{seal, VaultKey};
     use crate::disk::DiskStore;
-    use crate::manifest::{Class, Hash32};
+    use crate::manifest::{open_count, Class, Hash32};
     use crate::object::ObjectKind;
     use crate::store::{verified_get, Capabilities};
     use crate::testutil::TempDir;
@@ -11009,6 +11042,211 @@ mod tests {
         assert_eq!(
             tree(&fresh),
             contents(&[("a.md", b"1".as_slice()), ("b.md", b"2".as_slice())])
+        );
+    }
+
+    // ---------- P-45 (1b): o mesmo Engine não reabre manifest ----------
+
+    /// Dois snapshots (s1, s2) no mesmo `DiskStore`, feitos por um `Engine` do `Rig`.
+    async fn two_manifests(rig: &Rig, vault: &Path) -> (ObjectId, ObjectId) {
+        let eng = rig.engine("pc");
+        write(vault, "a.md", b"1");
+        let (s1, ..) = created(eng.snapshot(&vault_only(vault), 1).await.unwrap());
+        write(vault, "b.md", b"2");
+        let (s2, ..) = created(eng.snapshot(&vault_only(vault), 2).await.unwrap());
+        (s1, s2)
+    }
+
+    #[tokio::test]
+    async fn heads_in_the_same_engine_opens_each_manifest_once() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        let (_s1, s2) = two_manifests(&rig, &vault).await;
+        let eng = rig.engine("pc");
+        let before = open_count();
+        let first = eng.heads().await.unwrap();
+        assert_eq!(
+            open_count() - before,
+            2,
+            "a 1ª chamada abre os dois manifests"
+        );
+        assert_eq!(first.tips.len(), 1);
+        assert_eq!(first.tips[0].id, s2);
+        let second = eng.heads().await.unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            open_count() - before,
+            2,
+            "a 2ª chamada no mesmo Engine não reabre"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_manifest_is_opened_once_and_the_old_ones_are_not_reopened() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        let (_s1, s2) = two_manifests(&rig, &vault).await;
+        let eng = rig.engine("pc");
+        let before = open_count();
+        let first = eng.heads().await.unwrap();
+        assert_eq!(first.tips[0].id, s2);
+        assert_eq!(open_count() - before, 2);
+        // outro dispositivo grava um manifest novo no mesmo store
+        let other = rig.engine("portatil");
+        write(&vault, "c.md", b"3");
+        let (s3, ..) = created(other.snapshot(&vault_only(&vault), 3).await.unwrap());
+        let mid = open_count();
+        let after = eng.heads().await.unwrap();
+        assert_eq!(after.tips.len(), 1);
+        assert_eq!(after.tips[0].id, s3);
+        assert_eq!(open_count() - mid, 1, "só o manifest novo foi aberto");
+    }
+
+    #[tokio::test]
+    async fn merge_and_conflicts_between_after_heads_do_not_reopen_manifests() {
+        let h = hist().await;
+        let eng = h.rig.engine("pc");
+        let before = open_count();
+        let _ = eng.heads().await.unwrap();
+        assert_eq!(open_count() - before, 2);
+        assert_eq!(
+            eng.merge(3).await,
+            Ok(MergeOutcome::Nothing { head: Some(h.v2) })
+        );
+        assert_eq!(open_count() - before, 2, "merge não reabre");
+        assert!(eng
+            .conflicts_between(Some(&h.v1), &h.v2)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(open_count() - before, 2, "conflicts_between não reabre");
+    }
+
+    #[tokio::test]
+    async fn apply_after_heads_does_not_reopen_from_or_to() {
+        let h = hist().await;
+        let eng = h.rig.engine("pc");
+        let before = open_count();
+        let _ = eng.heads().await.unwrap();
+        assert_eq!(open_count() - before, 2);
+        let applied = eng
+            .apply(Some(&h.v1), &h.v2, &vault_only(&h.target))
+            .await
+            .unwrap();
+        assert_eq!(
+            applied,
+            Applied {
+                created: 2,
+                updated: 1,
+                removed: 3,
+                unchanged: 2,
+                skipped: 0
+            }
+        );
+        assert_eq!(
+            open_count() - before,
+            2,
+            "apply não reabre from/to nem o grafo"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_store_failure_between_heads_is_not_masked_by_the_cache() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        let (_s1, s2) = two_manifests(&rig, &vault).await;
+        let lag = LaggedList::new(&rig.store);
+        let eng = lagged(&lag, &state_path(&rig));
+        let before = open_count();
+        let _ = eng.heads().await.unwrap();
+        assert_eq!(open_count() - before, 2);
+        lag.fail_get(&s2);
+        assert_eq!(
+            eng.heads().await,
+            Err(EngineError::Store(StoreError::Unavailable(
+                std::io::ErrorKind::Other
+            )))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_store_failure_between_read_manifest_calls_is_not_masked_by_the_cache() {
+        let h = hist().await;
+        let lag = LaggedList::new(&h.rig.store);
+        let eng = lagged(&lag, &state_path(&h.rig));
+        let before = open_count();
+        let _ = eng.heads().await.unwrap();
+        assert_eq!(open_count() - before, 2);
+        lag.fail_get(&h.v2);
+        assert_eq!(
+            eng.verify_restore(&h.v2).await,
+            Err(EngineError::Store(StoreError::Unavailable(
+                std::io::ErrorKind::Other
+            )))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_manifest_gone_from_the_store_after_heads_is_rejected_not_a_tip() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        let (s1, s2) = two_manifests(&rig, &vault).await;
+        let lag = LaggedList::new(&rig.store);
+        let eng = lagged(&lag, &state_path(&rig));
+        let before = open_count();
+        let warm = eng.heads().await.unwrap();
+        assert_eq!(warm.tips[0].id, s2);
+        assert_eq!(open_count() - before, 2);
+        lag.lose(&s2);
+        let heads = eng.heads().await.unwrap();
+        assert_eq!(heads.tips.iter().map(|h| h.id).collect::<Vec<_>>(), [s1]);
+        assert_eq!(heads.rejected.len(), 1);
+        assert_eq!(heads.rejected[0].id, s2);
+        assert_eq!(heads.rejected[0].error, EngineError::MissingObject);
+    }
+
+    #[tokio::test]
+    async fn begin_epoch_does_not_reopen_the_old_manifests_and_the_new_engine_caches_its_own() {
+        let h = hist().await;
+        let eng = h.rig.engine("pc");
+        let before = open_count();
+        let heads = eng.heads().await.unwrap();
+        assert_eq!(heads.tips.len(), 1);
+        assert_eq!(open_count() - before, 2);
+        let (next, _) = eng
+            .begin_epoch(&new_key(), &vault_only(&h.target), 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            open_count() - before,
+            2,
+            "begin_epoch não reabre os manifests do velho"
+        );
+        assert!(
+            !next
+                .opened
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|id| id == &h.v1 || id == &h.v2),
+            "o cache do Engine novo não herda os manifests do velho"
+        );
+        // o Engine novo abre o manifest da época nova uma vez e o reaproveita
+        let after_epoch = open_count();
+        let fresh = next.heads().await.unwrap();
+        assert_eq!(fresh.tips.len(), 1);
+        assert_eq!(open_count() - after_epoch, 1);
+        let again = next.heads().await.unwrap();
+        assert_eq!(fresh, again);
+        assert_eq!(open_count() - after_epoch, 1);
+        assert!(
+            !next
+                .opened
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|id| id == &h.v1 || id == &h.v2),
+            "o cache do Engine novo segue sem os manifests do velho"
         );
     }
 }
