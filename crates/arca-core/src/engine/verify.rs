@@ -95,6 +95,7 @@ impl<S: BlobStore> Engine<S> {
         report.referenced_blobs = blobs.len();
 
         let mut present = HashSet::with_capacity(blobs.len());
+        let mut deferred: Option<StoreError> = None;
         for id in &blobs {
             match self.store.has(id).await {
                 Ok(true) => {
@@ -102,11 +103,14 @@ impl<S: BlobStore> Engine<S> {
                 }
                 Ok(false) => report.missing.push(*id),
                 Err(e @ StoreError::Unavailable(_)) if refusal_aborts(&e, Origin::Remote) => {
-                    return Err(e.into());
+                    deferred = Some(e);
                 }
                 Err(StoreError::Unavailable(_)) => report.unreadable.push(*id),
                 Err(e) => return Err(e.into()),
             }
+        }
+        if let Some(e) = deferred {
+            return Err(e.into());
         }
 
         if let VerifyMode::Sample { max_blobs, offset } = mode {
@@ -115,6 +119,7 @@ impl<S: BlobStore> Engine<S> {
                 let end = start.saturating_add(max_blobs).min(blobs.len());
                 report.sampled = end - start;
                 report.next_offset = end % blobs.len();
+                let mut deferred: Option<StoreError> = None;
                 for id in &blobs[start..end] {
                     // o que já falhou na presença não é lido de novo
                     if !present.contains(id) {
@@ -127,11 +132,14 @@ impl<S: BlobStore> Engine<S> {
                         Err(e @ StoreError::Unavailable(_))
                             if refusal_aborts(&e, Origin::Remote) =>
                         {
-                            return Err(e.into());
+                            deferred = Some(e);
                         }
                         Err(StoreError::Unavailable(_)) => report.unreadable.push(*id),
                         Err(e) => return Err(e.into()),
                     }
+                }
+                if let Some(e) = deferred {
+                    return Err(e.into());
                 }
             }
         }
