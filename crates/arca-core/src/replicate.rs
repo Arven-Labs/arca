@@ -383,8 +383,7 @@ where
         let blob_gap = !(report.corrupt.is_empty()
             && report.missing.is_empty()
             && report.unreadable.is_empty())
-            || report.byte_limit_reached
-            || report.object_limit_reached;
+            || report.byte_limit_reached;
         let have: HashSet<ObjectId> = to.list(kind).await?.into_iter().collect();
         if kind == ObjectKind::Manifest && blob_gap {
             report.manifests_withheld = true;
