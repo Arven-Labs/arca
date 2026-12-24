@@ -458,10 +458,6 @@ where
                             stop_at_limit(&mut report, kind, Limit::Bytes);
                             break;
                         }
-                        if !spend_object(&mut spent_objects, max_objects) {
-                            stop_at_limit(&mut report, kind, Limit::Objects);
-                            break;
-                        }
                     }
                 }
                 // inalcançável com os backends do repo (disco, S3, `HubStore`: nenhum devolve
