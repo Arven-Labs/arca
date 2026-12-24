@@ -175,6 +175,7 @@ mod imp {
 
     /// Abre `name` (ou `..`) relativo a `fd`, ou ao diretório atual se ainda não há descritor:
     /// é o passo de `open_base`/`create_root_dir`, um componente por chamada.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn at(fd: &Option<OwnedFd>, name: &OsStr, flags: OFlags) -> Result<OwnedFd, Errno> {
         match fd {
             Some(f) => openat(f, name, flags, Mode::empty()),
@@ -182,48 +183,90 @@ mod imp {
         }
     }
 
-    /// A pasta de partida: segue links (é o que o consumidor escolheu). Abre um componente por
-    /// vez com `openat`, então o caminho absoluto de `base` pode passar do `PATH_MAX`; cada
-    /// componente segue link como o caminho único de antes seguia.
-    fn open_base(base: &Path) -> Result<OwnedFd, OpenError> {
+    /// `O_PATH` para atravessar um componente sem exigir leitura do diretório (só busca, como um
+    /// caminho único resolvido pelo kernel); existe no Linux e no Android. Nos demais Unix o
+    /// caminho único de antes é mantido (sem `O_PATH` no macOS).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const WALK: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
+
+    /// Abre todos os componentes de `path` com `WALK` (segue link em cada um), devolvendo o
+    /// descritor do último; `""` ou `.` abre o diretório atual.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn open_path_walking(path: &Path) -> io::Result<OwnedFd> {
         let mut fd: Option<OwnedFd> = None;
-        for part in base.components() {
+        for part in path.components() {
             fd = Some(match part {
-                Component::RootDir => {
-                    openat(CWD, "/", DIR, Mode::empty()).map_err(|e| OpenError::Io(e.into()))?
-                }
+                Component::RootDir => openat(CWD, "/", WALK, Mode::empty())?,
                 Component::CurDir => continue,
-                Component::ParentDir => {
-                    at(&fd, OsStr::new(".."), DIR).map_err(|e| OpenError::Io(e.into()))?
-                }
-                Component::Normal(name) => {
-                    at(&fd, name, DIR).map_err(|e| OpenError::Io(e.into()))?
-                }
+                Component::ParentDir => at(&fd, OsStr::new(".."), WALK)?,
+                Component::Normal(name) => at(&fd, name, WALK)?,
+                Component::Prefix(_) => return Err(io::ErrorKind::InvalidInput.into()),
+            });
+        }
+        match fd {
+            Some(fd) => Ok(fd),
+            None => openat(CWD, ".", WALK, Mode::empty()),
+        }
+    }
+
+    /// A pasta de partida: segue links (é o que o consumidor escolheu). Abre um componente por
+    /// vez com `openat`, então o caminho absoluto de `base` pode passar do `PATH_MAX`. Os
+    /// componentes anteriores ao último usam `O_PATH` (só busca, sem exigir leitura do
+    /// ancestral, como o caminho único de antes); só o último exige leitura, como antes. Cada
+    /// componente segue link como o caminho único de antes seguia.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn open_base(base: &Path) -> Result<OwnedFd, OpenError> {
+        let parts: Vec<Component> = base
+            .components()
+            .filter(|p| !matches!(p, Component::CurDir))
+            .collect();
+        let err = |e: Errno| OpenError::Io(e.into());
+        let Some((last, heads)) = parts.split_last() else {
+            // vazio (`""`) ou `.`: mantém o erro/abertura de antes
+            return openat(CWD, base, DIR, Mode::empty()).map_err(err);
+        };
+        let mut fd: Option<OwnedFd> = None;
+        for part in heads {
+            fd = Some(match part {
+                Component::RootDir => openat(CWD, "/", WALK, Mode::empty()).map_err(err)?,
+                Component::ParentDir => at(&fd, OsStr::new(".."), WALK).map_err(err)?,
+                Component::Normal(name) => at(&fd, name, WALK).map_err(err)?,
+                Component::CurDir => continue,
                 Component::Prefix(_) => {
                     return Err(OpenError::Io(io::ErrorKind::InvalidInput.into()))
                 }
             });
         }
-        match fd {
-            Some(fd) => Ok(fd),
-            // vazio (`""`) ou `.`: mantém o erro/abertura de antes
-            None => openat(CWD, base, DIR, Mode::empty()).map_err(|e| OpenError::Io(e.into())),
+        match last {
+            Component::RootDir => openat(CWD, "/", DIR, Mode::empty()).map_err(err),
+            Component::ParentDir => at(&fd, OsStr::new(".."), DIR).map_err(err),
+            Component::Normal(name) => at(&fd, name, DIR).map_err(err),
+            Component::CurDir => openat(CWD, base, DIR, Mode::empty()).map_err(err),
+            Component::Prefix(_) => Err(OpenError::Io(io::ErrorKind::InvalidInput.into())),
         }
+    }
+
+    /// Fora do Linux/Android: caminho único, como antes.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn open_base(base: &Path) -> Result<OwnedFd, OpenError> {
+        openat(CWD, base, DIR, Mode::empty()).map_err(|e| OpenError::Io(e.into()))
     }
 
     /// Cria `path` (e as pastas que faltarem) com `0o700`, componente a componente a partir de
     /// `/` (absoluto) ou do diretório atual (relativo): o caminho absoluto pode passar do
-    /// `PATH_MAX`. Componente que já existe segue link, como o `create_dir_all` de antes; o que
-    /// falta nasce com `mkdirat` (`Mode::RWXU`). Pasta que já existe fica como está.
+    /// `PATH_MAX`. Os componentes são abertos com `O_PATH` (só busca, sem exigir leitura do
+    /// ancestral) e o que falta nasce com `mkdirat` (`Mode::RWXU`); componente que já existe
+    /// segue link, como o `create_dir_all` de antes, e pasta que já existe fica como está.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn create_root_dir(path: &Path) -> io::Result<()> {
         let mut fd: Option<OwnedFd> = None;
         for part in path.components() {
             match part {
-                Component::RootDir => fd = Some(openat(CWD, "/", DIR, Mode::empty())?),
+                Component::RootDir => fd = Some(openat(CWD, "/", WALK, Mode::empty())?),
                 Component::CurDir => continue,
-                Component::ParentDir => fd = Some(at(&fd, OsStr::new(".."), DIR)?),
+                Component::ParentDir => fd = Some(at(&fd, OsStr::new(".."), WALK)?),
                 Component::Normal(name) => {
-                    let next = match at(&fd, name, DIR) {
+                    let next = match at(&fd, name, WALK) {
                         Ok(next) => next,
                         Err(Errno::NOENT) => {
                             let made = match &fd {
@@ -234,7 +277,7 @@ mod imp {
                                 Ok(()) | Err(Errno::EXIST) => {}
                                 Err(e) => return Err(e.into()),
                             }
-                            at(&fd, name, DIR)?
+                            at(&fd, name, WALK)?
                         }
                         Err(e) => return Err(e.into()),
                     };
@@ -250,22 +293,29 @@ mod imp {
         Ok(())
     }
 
-    /// Remove a pasta vazia `path` pelo nome, abrindo o pai componente a componente (o caminho
-    /// pode passar do `PATH_MAX`): `unlinkat(AT_REMOVEDIR)`, que não segue link no último nome.
+    /// Fora do Linux/Android: o `create_dir_all` por caminho, como antes.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub(crate) fn create_root_dir(path: &Path) -> io::Result<()> {
+        crate::disk::create_private_dir(path)
+    }
+
+    /// Remove a pasta vazia `path` pelo nome, abrindo o pai componente a componente com
+    /// `O_PATH` (o caminho pode passar do `PATH_MAX` e o pai não precisa ser legível):
+    /// `unlinkat(AT_REMOVEDIR)`, que não segue link no último nome.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn remove_root_dir(path: &Path) -> io::Result<()> {
         let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
             return std::fs::remove_dir(path);
         };
-        let dir = if parent.as_os_str().is_empty() {
-            openat(CWD, ".", DIR, Mode::empty())?
-        } else {
-            open_base(parent).map_err(|e| match e {
-                OpenError::Io(e) => e,
-                OpenError::NotAFolder => io::ErrorKind::NotADirectory.into(),
-            })?
-        };
+        let dir = open_path_walking(parent)?;
         unlinkat(&dir, name, AtFlags::REMOVEDIR)?;
         Ok(())
+    }
+
+    /// Fora do Linux/Android: remove pelo caminho, como antes.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub(crate) fn remove_root_dir(path: &Path) -> io::Result<()> {
+        std::fs::remove_dir(path)
     }
 
     /// Uma subpasta de `fd`, sem seguir link.
@@ -890,6 +940,30 @@ mod tests {
         fs::write(tmp.path().join("a/keep"), b"x").unwrap();
         assert!(remove_root_dir(&tmp.path().join("a")).is_err());
         assert!(tmp.path().join("a/keep").exists());
+    }
+
+    /// O ancestral sem leitura (0311, só escrita e busca para o dono) continua atravessável:
+    /// como o caminho único de antes, abrir, criar e remover a raiz só exigem busca (`x`) nos
+    /// ancestrais (no Linux via `O_PATH`); a leitura é exigida só na raiz/pai imediato.
+    #[test]
+    fn root_helpers_work_under_a_parent_without_read_permission() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new();
+        let blocked = tmp.path().join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o311)).unwrap();
+        let nested = blocked.join("a/b");
+        let result = (|| -> io::Result<()> {
+            create_root_dir(&nested)?;
+            let folder = Folder::open_beneath(&nested, Path::new(""))?;
+            assert!(folder.is_empty()?);
+            remove_root_dir(&nested)?;
+            remove_root_dir(&blocked.join("a"))?;
+            Ok(())
+        })();
+        let _ = fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755));
+        result.unwrap();
+        assert!(fs::symlink_metadata(blocked.join("a")).is_err());
     }
 
     #[test]

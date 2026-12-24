@@ -9,21 +9,27 @@
 //! 47908243085 no controle #393): o vermelho foi com a asserção ANTIGA, que esperava `Ok` em
 //! todos os casos. O controle passava e os seis casos falhavam com `Io(InvalidFilename)` (o
 //! `ErrorKind` do `ENAMETOOLONG`; o erro do `Engine` guarda só o `kind`), com a raiz vazia e o
-//! sentinela intactos. Só quatro desses vermelhos provam a correção: `root_4095`,
-//! `parent_abs_4095`, `parent_abs_4096` e `file_rel_4096`. `root_4096` e `root_4200` já davam
-//! `InvalidFilename` antes e continuam dando, hoje por asserção nova (recusa pelo
-//! `check_target`): para eles não há vermelho que prove nada. Qual chamada devolveu o erro em
-//! cada caso é LEITURA do código, não medida: nos casos de arquivo fundo e em `root_4095`, o
-//! `place`; em `root_4096` e `root_4200`, antes de tudo, o `check_target` (`fs::read_dir(root)`).
+//! sentinela intactos. Só quatro desses vermelhos provam a correção do #390: `root_4095`,
+//! `parent_abs_4095`, `parent_abs_4096` e `file_rel_4096`. Na versão do #390, `root_4096` e
+//! `root_4200` eram fixados como recusa (`Io(InvalidFilename)` pelo `check_target`); na Sessão
+//! 240 (P-45 (B), arca#879) essa recusa foi levantada e os dois passaram a esperar `Ok`. Essa
+//! expectativa nova não teve vermelho próprio: a rodada vermelha de `9ab61e8`, antes da
+//! implementação, morreu antes na asserção dos cenários novos (`a_missing_long_root_...`), e a
+//! reversão da raiz longa fica coberta pela tabela de mutações do PR. Qual chamada devolvia o
+//! erro em cada caso é LEITURA do código, não medida: nos casos de arquivo fundo e em
+//! `root_4095`, o `place`; em `root_4096` e `root_4200`, antes de tudo, o `check_target`
+//! (`fs::read_dir(root)`).
 //!
 //! Hoje o `place` e o desfazer descem por descritor (`Folder::create_beneath`,
-//! `Folder::write_atomic`, `undo_all`, como o `apply`), e a RAIZ também: `check_target` lista a
-//! pasta aberta, `create_root_dir`/`remove_root_dir` criam e removem a raiz componente a
-//! componente e `open_base` (`Folder::open_beneath`, usada por `lock_roots` e pelo `place`) anda
-//! os componentes da raiz com um `openat` cada, seguindo link no prefixo (é o que o consumidor
-//! escolheu), como o caminho único de antes fazia. Assim uma raiz com 4096 bytes ou mais de
-//! caminho absoluto também restaura, lê e desfaz (Sessão 240, P-45 (B)); antes desta mudança
-//! `root_4096` e `root_4200` eram recusados com `Io(InvalidFilename)` pelo `check_target`.
+//! `Folder::write_atomic`, `undo_all`, como o `apply`), e a RAIZ também (no Linux/Android; nos
+//! demais Unix fica o caminho único de antes): `check_target` lista a pasta aberta,
+//! `create_root_dir`/`remove_root_dir` criam e removem a raiz componente a componente e
+//! `open_base` (`Folder::open_beneath`, usada por `lock_roots` e pelo `place`) anda os
+//! componentes da raiz com um `openat` cada, seguindo link em todo componente do caminho (inclusive
+//! o próprio nome da raiz; é o que o consumidor escolheu), como o caminho único de antes fazia.
+//! Os componentes intermediários usam `O_PATH` (só busca, sem exigir leitura do ancestral, como
+//! antes). Assim uma raiz com 4096 bytes ou mais de caminho absoluto também restaura, lê e
+//! desfaz.
 //!
 //! Cenários à parte, sobre um armazém que embrulha o `DiskStore` (`Hooked`, só API pública:
 //! `BlobStore`) e roda um gancho na leitura de blobs:
@@ -35,13 +41,19 @@
 //!   no lugar da pasta `a`, um link para fora da raiz ou um arquivo; o `restore` devolve
 //!   `LocalChanges`, nada é escrito através do link, e o link ou arquivo da pessoa fica. Cada
 //!   um parte de um `restore` válido (controle) no mesmo armazém;
-//! - `a_missing_long_root_is_created_and_removed_on_failure`: uma raiz de 4098 bytes que não
-//!   existe é criada `0700` e restaura os dois arquivos; com o blob seguinte falhando, a raiz
-//!   longa criada some (é o `remove_root_dir` pelo pai, não `fs::remove_dir(root)`), com o pai
-//!   e o sentinela intactos;
+//! - `a_missing_long_root_is_created_and_restored` e
+//!   `a_missing_long_root_is_removed_when_a_blob_fails`: uma raiz de 4098 bytes que não existe é
+//!   criada `0700` e restaura os dois arquivos; com o blob seguinte falhando, a raiz longa criada
+//!   some (é o `remove_root_dir` pelo pai, não `fs::remove_dir(root)`), com o pai e o sentinela
+//!   intactos;
 //! - `a_symlink_in_the_root_path_is_followed_as_before`: a raiz passa por um link (pasta real
 //!   noutro lugar), existente vazia ou a criar; o link é seguido como o caminho único de antes
-//!   fazia e os arquivos saem no destino real.
+//!   fazia e os arquivos saem no destino real;
+//! - `a_root_under_an_ancestor_without_read_permission_works`: ancestral do caminho da raiz com
+//!   modo `0311` (escrita e busca, sem leitura); a raiz existente vazia e a raiz a criar
+//!   restauram como o caminho único de antes (os intermediários vão com `O_PATH`). Entrou na
+//!   revisão do PR (achado I-1), sem rodada vermelha própria: a mutação que troca `O_PATH` por
+//!   leitura nos intermediários o derruba.
 //!
 //! Cada caso: monta uma árvore de origem (`top` na raiz e `<pastas>/f`), faz o `snapshot` dela
 //! (que funciona, #374) e restaura o manifest numa raiz de destino que existe e está vazia. Dois
@@ -855,6 +867,60 @@ async fn a_symlink_in_the_root_path_is_followed_as_before() -> Vec<String> {
     problems
 }
 
+/// Ancestral do caminho da raiz sem permissão de leitura (0311: escrita e busca para o dono):
+/// como o caminho único de antes, abrir, criar e restaurar só exigem busca nos ancestrais; a
+/// raiz existente vazia e a raiz a criar restauram os dois arquivos.
+async fn a_root_under_an_ancestor_without_read_permission_works() -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut problems = Vec::new();
+    let tmp = Tmp::new();
+    let blocked = tmp.0.join("blocked");
+    let setup = (|| -> io::Result<()> {
+        fs::create_dir(&blocked)?;
+        fs::create_dir(blocked.join("existing"))?;
+        fs::write(blocked.join("keep"), b"k")?;
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o311))
+    })()
+    .is_ok();
+    if !setup {
+        return vec!["sem leitura: cenário não montou".to_string()];
+    }
+    let id = match short_source_vault(&tmp).await {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755));
+            return vec![format!("sem leitura: {e}")];
+        }
+    };
+    let store = DiskStore::open(tmp.0.join("store")).unwrap();
+    let keys = EpochKeys::derive(&VaultKey::from_bytes([3u8; 32]), 1);
+    let engine = Engine::new(store, keys, "p").unwrap();
+    for name in ["existing", "created"] {
+        let root = blocked.join(name);
+        let outcome = engine.restore(&id, &only_vault(&root)).await;
+        if outcome
+            != Ok(Restored {
+                files: 2,
+                skipped: 0,
+            })
+        {
+            problems.push(format!("sem leitura ({name}): desfecho {outcome:?}"));
+        }
+        let top = fs::read(blocked.join(name).join("top")).ok();
+        let leaf = fs::read(blocked.join(name).join("a/f")).ok();
+        if top.as_deref() != Some(b"y".as_slice()) || leaf.as_deref() != Some(b"x".as_slice()) {
+            problems.push(format!(
+                "sem leitura ({name}): destino tem top={top:?} a/f={leaf:?}"
+            ));
+        }
+    }
+    if fs::read(blocked.join("keep")).ok().as_deref() != Some(b"k".as_slice()) {
+        problems.push("sem leitura: o sentinela mudou".to_string());
+    }
+    let _ = fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755));
+    problems
+}
+
 async fn run_scenarios() -> Vec<String> {
     let mut problems = midway_failure_removes_the_deep_tree().await;
     problems.extend(a_link_or_a_file_where_a_folder_goes_is_refused("link", plant_link).await);
@@ -862,6 +928,7 @@ async fn run_scenarios() -> Vec<String> {
     problems.extend(a_missing_long_root_is_created_and_restored().await);
     problems.extend(a_missing_long_root_is_removed_when_a_blob_fails().await);
     problems.extend(a_symlink_in_the_root_path_is_followed_as_before().await);
+    problems.extend(a_root_under_an_ancestor_without_read_permission_works().await);
     problems
 }
 
