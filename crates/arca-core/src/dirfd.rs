@@ -270,7 +270,7 @@ mod imp {
                         Ok(next) => next,
                         Err(Errno::NOENT) => {
                             let made = match &fd {
-                                Some(f) => mkdirat(f, name, Mode::RWXU),
+                                Some(f) => mkdirat(f, name, Mode::from_raw_mode(0o755)),
                                 None => mkdirat(CWD, name, Mode::RWXU),
                             };
                             match made {
