@@ -484,7 +484,10 @@ where
                 // inalcançável com os backends do repo (disco, S3, `HubStore`: nenhum devolve
                 // `Corrupt` de `get`, e `verified_fetch` não o devolve). Um backend de
                 // terceiros que o devolva cai aqui como na `main`: acusado, sem gasto
-                Err(StoreError::Corrupt) => report.corrupt.push(id),
+                Err(StoreError::Corrupt) => {
+                    report.corrupt.push(id);
+                    report.byte_limit_reached = true;
+                }
                 // recusa sistêmica da origem não é daquele objeto: para a rodada (P-53 (d))
                 Err(e @ StoreError::Unavailable(_)) if refusal_aborts(&e, policy.origin) => {
                     return Err(e);
