@@ -229,7 +229,7 @@ mod imp {
         for part in heads {
             fd = Some(match part {
                 Component::RootDir => openat(CWD, "/", WALK, Mode::empty()).map_err(err)?,
-                Component::ParentDir => at(&fd, OsStr::new(".."), WALK).map_err(err)?,
+                Component::ParentDir => continue,
                 Component::Normal(name) => at(&fd, name, WALK).map_err(err)?,
                 Component::CurDir => continue,
                 Component::Prefix(_) => {
