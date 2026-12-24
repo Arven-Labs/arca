@@ -45,3 +45,6 @@ zeroize = "1.9.1"
 tokio = { version = "1.53.3", default-features = false, features = ["rt", "macros", "sync", "time", "test-util"] }
 # Só nos testes: o `HubStore` real contra este gateway, para provar o contrato dos dois lados.
 arca-core = { path = "../arca-core", default-features = false, features = ["hub", "s3"] }
+# Só nos testes de `config.rs`: gera par Ed25519 efêmero em vez de chave privada commitada (P-54).
+# Mesma versão que o `jsonwebtoken` já traz no lock; não entra crate nem versão nova.
+aws-lc-rs = "=1.19.0"
