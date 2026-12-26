@@ -448,18 +448,12 @@ where
                     // anotado já aqui, antes do teto: o que encerra a rodada também não volta,
                     // e uma rodada que abortar depois não o esquece
                     let discarded = if !is_envelope_of(kind, &bytes) {
-                        budget
-                            .rejected
-                            .lock()
-                            .unwrap()
-                            .insert(id, Reason::Malformed);
                         report.malformed.push(id);
                         true
                     } else if kind == ObjectKind::Manifest {
                         match (policy.classify)(&bytes) {
                             Verdict::Accept => false,
                             Verdict::Forged => {
-                                budget.rejected.lock().unwrap().insert(id, Reason::Forged);
                                 report.forged.push(id);
                                 true
                             }
@@ -479,6 +473,16 @@ where
                         break;
                     }
                     if discarded {
+                        if report.forged.last() == Some(&id) {
+                            budget.rejected.lock().unwrap().insert(id, Reason::Forged);
+                        }
+                        if report.malformed.last() == Some(&id) {
+                            budget
+                                .rejected
+                                .lock()
+                                .unwrap()
+                                .insert(id, Reason::Malformed);
+                        }
                         continue;
                     }
                     if !spend_object(&mut spent_objects, max_objects) {
