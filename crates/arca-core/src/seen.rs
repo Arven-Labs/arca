@@ -54,7 +54,7 @@ impl RejectedCache {
     }
 
     pub(crate) fn insert(&mut self, id: ObjectId, reason: Reason) {
-        if self.reasons.len() < self.cap {
+        if self.reasons.len() <= self.cap {
             self.reasons.insert(id, reason);
         }
     }
