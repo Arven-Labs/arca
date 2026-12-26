@@ -1726,7 +1726,7 @@ impl<S: BlobStore> Engine<S> {
             foreign_memory: Mutex::new(ForeignAcks::default()),
             foreign_seen: Mutex::new(Seen::new(MAX_SEEN)),
             judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
-            rejected_seen: Mutex::new(RejectedCache::new(MAX_REJECTED)),
+            rejected_seen: Mutex::new(RejectedCache::new(0)),
             pull_max_bytes: self.pull_max_bytes,
             pull_max_objects: self.pull_max_objects,
             pull_start: self.pull_start,
