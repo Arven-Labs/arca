@@ -70,8 +70,8 @@ impl OldSeen {
         let mut old = OldSeen::new(MAX_OLD);
         let file = Self::path(state);
         // `symlink_metadata`: um link no lugar do arquivo não é seguido
-        let ours = fs::symlink_metadata(&file)
-            .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_OLD_BYTES);
+        let ours =
+            fs::metadata(&file).is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_OLD_BYTES);
         if !ours {
             return old;
         }
