@@ -1034,7 +1034,7 @@ impl<S: BlobStore> Engine<S> {
             return;
         };
         let mut new = false;
-        for f in seen.iter().filter(|f| f.epoch < mine) {
+        for f in seen.iter().filter(|f| f.epoch != mine) {
             new |= old.add(f.epoch, &f.id);
         }
         if new {
