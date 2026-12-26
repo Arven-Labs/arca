@@ -93,7 +93,7 @@ impl OldSeen {
 
     /// Anota. `true` se entrou um id novo (há o que gravar); cheio ou repetido: `false`.
     pub(crate) fn add(&mut self, epoch: u32, id: &ObjectId) -> bool {
-        if self.epochs.len() >= self.cap || self.epochs.contains_key(&id.hash) {
+        if self.epochs.len() > self.cap || self.epochs.contains_key(&id.hash) {
             return false;
         }
         self.epochs.insert(id.hash, epoch);
