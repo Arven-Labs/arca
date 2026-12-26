@@ -464,6 +464,7 @@ where
                                 true
                             }
                             Verdict::Foreign(epoch) => {
+                                budget.rejected.lock().unwrap().insert(id, Reason::Forged);
                                 report.foreign_epochs.push(ForeignEpoch { epoch, id });
                                 true
                             }
