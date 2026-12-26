@@ -24,7 +24,7 @@ const OLD_VERSION: u8 = 1;
 /// entradas: quem escreve na origem pode enchê-lo com poucos MB, e a saída é apagar o arquivo.
 pub(crate) const MAX_OLD: usize = 65_536;
 /// Cheio, com épocas de 10 dígitos, o arquivo tem uns 5,8 MiB; acima disto não é nosso.
-const MAX_OLD_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_OLD_BYTES: u64 = 5 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
