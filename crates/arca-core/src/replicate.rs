@@ -4636,4 +4636,219 @@ mod tests {
         assert_eq!(tips_a.len(), 1, "{tips_a:?}");
         assert_eq!(tips_a, tips_b);
     }
+
+    // ---------- o mesmo `Engine` não baixa de novo o que já rejeitou (P-56 item 3) ----------
+
+    /// Origem com o manifest bom de `a` e cinco objetos de lixo iguais em tamanho; o teto do
+    /// `Engine` de `b` cabe dois deles. Devolve (origem, blob bom, lixo, manifest bom, teto).
+    async fn hub_with_junk(
+        tmp: &TempDir,
+        a: &Device,
+        kind: ObjectKind,
+        build: fn(ObjectKind, &[u8]) -> (ObjectId, Vec<u8>),
+    ) -> (Backend, ObjectId, Vec<ObjectId>, ObjectId, u64) {
+        let remote = disk(tmp, "remoto");
+        let base = publish_base(a, &remote).await;
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        let junk: Vec<_> = (1..=5u8).map(|n| build(kind, &[n; 2000])).collect();
+        put_all(&remote, &junk).await;
+        let limit = 2 * len_of(&junk[0]);
+        let ids = junk.iter().map(|(id, _)| *id).collect();
+        (remote, blob, ids, base, limit)
+    }
+
+    /// Três rodadas no mesmo `Engine`; devolve os relatórios.
+    async fn three_rounds(
+        b: Device,
+        source: &Refuser,
+        limit: u64,
+    ) -> (Vec<crate::replicate::ReplicateReport>, Backend) {
+        let engine = b.engine.with_pull_limit(limit);
+        let mut reports = Vec::new();
+        for _ in 0..3 {
+            reports.push(engine.pull(source).await.unwrap());
+        }
+        (reports, b.local)
+    }
+
+    #[tokio::test]
+    async fn forged_manifests_over_the_limit_do_not_starve_the_same_engine() {
+        let tmp = TempDir::new();
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let (remote, blob, junk, base, limit) =
+            hub_with_junk(&tmp, &a, ObjectKind::Manifest, object).await;
+        let mut order = vec![blob];
+        order.extend(&junk);
+        order.push(base);
+        let source = Refuser::new(remote, order.clone(), None);
+
+        let (reports, local) = three_rounds(b, &source, limit).await;
+
+        assert_eq!(local.has(&base).await, Ok(true), "{reports:?}");
+        // cada um foi pedido uma vez só, inclusive o que encerrou a rodada
+        assert_eq!(source.gets(), order, "{reports:?}");
+        // e o pulado continua listado
+        assert_eq!(reports[1].forged, junk, "{reports:?}");
+        assert_eq!(reports[2].forged, junk, "{reports:?}");
+        assert!(!reports[2].byte_limit_reached, "{reports:?}");
+    }
+
+    #[tokio::test]
+    async fn malformed_manifests_over_the_limit_do_not_starve_the_same_engine() {
+        let tmp = TempDir::new();
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let (remote, blob, bad, base, limit) =
+            hub_with_junk(&tmp, &a, ObjectKind::Manifest, junk).await;
+        let mut order = vec![blob];
+        order.extend(&bad);
+        order.push(base);
+        let source = Refuser::new(remote, order.clone(), None);
+
+        let (reports, local) = three_rounds(b, &source, limit).await;
+
+        assert_eq!(local.has(&base).await, Ok(true), "{reports:?}");
+        assert_eq!(source.gets(), order, "{reports:?}");
+        assert_eq!(reports[1].malformed, bad, "{reports:?}");
+        assert_eq!(reports[2].malformed, bad, "{reports:?}");
+    }
+
+    #[tokio::test]
+    async fn malformed_blobs_over_the_limit_do_not_starve_the_same_engine() {
+        let tmp = TempDir::new();
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let (remote, blob, bad, base, limit) =
+            hub_with_junk(&tmp, &a, ObjectKind::Blob, junk).await;
+        let mut order = bad.clone();
+        order.push(blob);
+        order.push(base);
+        let source = Refuser::new(remote, order, None);
+
+        let (reports, local) = three_rounds(b, &source, limit).await;
+
+        assert_eq!(local.has(&blob).await, Ok(true), "{reports:?}");
+        assert_eq!(local.has(&base).await, Ok(true), "{reports:?}");
+        assert!(!reports[2].manifests_withheld, "{reports:?}");
+        assert_eq!(reports[2].malformed, bad, "{reports:?}");
+        for id in &bad {
+            let asked = source.gets().iter().filter(|got| *got == id).count();
+            assert_eq!(asked, 1, "{id} {reports:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_round_that_aborts_keeps_what_it_had_already_rejected() {
+        let tmp = TempDir::new();
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let remote = disk(&tmp, "remoto");
+        let base = publish_base(&a, &remote).await;
+        let forged = forged_manifest();
+        remote.put(&forged.0, &forged.1).await.unwrap();
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        let order = vec![blob, forged.0, base];
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let mut source = Refuser::new(remote, order.clone(), Some((base, refusal)));
+        assert!(b.engine.pull(&source).await.is_err());
+        assert_eq!(source.gets(), order);
+
+        source.fail = None;
+        let report = b.engine.pull(&source).await.unwrap();
+
+        assert_eq!(report.forged, vec![forged.0], "{report:?}");
+        assert_eq!(source.gets()[order.len()..], [base], "{report:?}");
+        assert_eq!(b.local.has(&base).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn a_good_manifest_cut_by_the_limit_is_read_again() {
+        let tmp = TempDir::new();
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let (remote, blob, junk, base, _) =
+            hub_with_junk(&tmp, &a, ObjectKind::Manifest, object).await;
+        let order = vec![blob, junk[0], base];
+        // cabem o blob e o forjado, não o manifest bom
+        let spent = remote.get(&blob).await.unwrap().unwrap().len()
+            + remote.get(&junk[0]).await.unwrap().unwrap().len();
+        let source = Refuser::new(remote, order.clone(), None);
+        let engine = b.engine.with_pull_limit(spent as u64 + 1);
+
+        let first = engine.pull(&source).await.unwrap();
+        assert_eq!(b.local.has(&base).await, Ok(false), "{first:?}");
+        assert!(first.byte_limit_reached, "{first:?}");
+        let second = engine.pull(&source).await.unwrap();
+
+        assert_eq!(b.local.has(&base).await, Ok(true), "{second:?}");
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_object_is_read_again_because_the_source_may_have_fixed_it() {
+        let tmp = TempDir::new();
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let remote = disk(&tmp, "remoto");
+        let base = publish_base(&a, &remote).await;
+        let good = remote.get(&base).await.unwrap().unwrap();
+        corrupt_on_disk(&tmp, "remoto", &base);
+        let first = b.engine.pull(&remote).await.unwrap();
+        assert_eq!(first.corrupt, vec![base], "{first:?}");
+
+        fs::write(tmp.path().join("remoto").join(base.to_string()), good).unwrap();
+        b.engine.pull(&remote).await.unwrap();
+
+        assert_eq!(b.local.has(&base).await, Ok(true));
+    }
+
+    /// O id é o hash dos bytes, sem o tipo: os bytes do manifest bom listados também como blob
+    /// são lixo como blob e continuam bons como manifest.
+    #[tokio::test]
+    async fn the_bytes_of_a_good_manifest_listed_as_a_blob_do_not_hide_the_manifest() {
+        let tmp = TempDir::new();
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let remote = disk(&tmp, "remoto");
+        let base = publish_base(&a, &remote).await;
+        let as_blob = ObjectId {
+            kind: ObjectKind::Blob,
+            hash: base.hash,
+        };
+        let bytes = remote.get(&base).await.unwrap().unwrap();
+        remote.put(&as_blob, &bytes).await.unwrap();
+
+        let report = b.engine.pull(&remote).await.unwrap();
+
+        assert_eq!(report.malformed, vec![as_blob], "{report:?}");
+        assert_eq!(b.local.has(&base).await, Ok(true), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn a_new_engine_reads_the_rejected_again() {
+        let tmp = TempDir::new();
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let remote = disk(&tmp, "remoto");
+        publish_base(&a, &remote).await;
+        let forged = forged_manifest();
+        remote.put(&forged.0, &forged.1).await.unwrap();
+        b.engine.pull(&remote).await.unwrap();
+
+        let source = Refuser::new(remote, vec![forged.0], None);
+        let other = Engine::new(b.local.clone(), keys(), "b").unwrap();
+        let report = other.pull(&source).await.unwrap();
+
+        assert_eq!(source.gets(), vec![forged.0], "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn push_reads_a_malformed_local_object_every_time() {
+        let tmp = TempDir::new();
+        let inner = disk(&tmp, "pc-store");
+        let bad = junk(ObjectKind::Blob, b"lixo local");
+        inner.put(&bad.0, &bad.1).await.unwrap();
+        let local = Probe::new(inner);
+        let engine = Engine::new(local.clone(), keys(), "pc").unwrap();
+        let remote = disk(&tmp, "remoto");
+
+        for _ in 0..2 {
+            let report = engine.push(&remote).await.unwrap();
+            assert_eq!(report.malformed, vec![bad.0]);
+        }
+
+        assert_eq!(local.gets.lock().unwrap().clone(), vec![bad.0, bad.0]);
+    }
 }
