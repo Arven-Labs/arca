@@ -11,7 +11,7 @@ use crate::backend::Backend;
 use crate::engine::ForeignEpoch;
 use crate::envelope::Header;
 use crate::object::{ObjectId, ObjectKind};
-use crate::seen::{Reason, Rejected, Seen};
+use crate::seen::{Reason, RejectedCache, Seen};
 use crate::store::{verified_fetch, BlobStore, Fetched, StoreError};
 use std::collections::HashSet;
 use std::io;
@@ -233,7 +233,7 @@ pub(crate) async fn replicate_limited<A: BlobStore, B: BlobStore>(
     max_bytes: u64,
 ) -> Result<ReplicateReport, StoreError> {
     let judged = Mutex::new(Seen::new(0));
-    let rejected = Mutex::new(Rejected::new(0));
+    let rejected = Mutex::new(RejectedCache::new(0));
     let budget = Budget {
         max_bytes,
         max_objects: usize::MAX,
@@ -270,7 +270,7 @@ pub(crate) struct Budget<'a> {
     pub(crate) judged: &'a Mutex<Seen>,
     /// O que a fase de gravação já rejeitou: não é baixado de novo, mas continua listado em
     /// `forged` ou `malformed` (P-56). Só a fase de gravação o consulta e o preenche.
-    pub(crate) rejected: &'a Mutex<Rejected>,
+    pub(crate) rejected: &'a Mutex<RejectedCache>,
     /// Por onde a leitura para classificar começa na lista (ver `classify_foreign`).
     pub(crate) start: StartAt,
 }
@@ -1339,7 +1339,7 @@ mod tests {
         max_objects: usize,
     ) -> ReplicateReport {
         let judged = Mutex::new(Seen::new(16));
-        let rejected = Mutex::new(Rejected::new(16));
+        let rejected = Mutex::new(RejectedCache::new(16));
         let budget = Budget {
             max_bytes,
             max_objects,

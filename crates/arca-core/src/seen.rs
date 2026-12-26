@@ -4,7 +4,7 @@
 //!
 //! `Seen` é a memória de um `Engine`, com teto: passou dele, sai o mais antigo. `OldSeen` é o
 //! arquivo `<estado>.seen` (P-55): só os de época **antiga**, para um `Engine` novo por ciclo não
-//! gastar o teto de bytes de cada rodada no mesmo histórico. `Rejected` é a memória do que a
+//! gastar o teto de bytes de cada rodada no mesmo histórico. `RejectedCache` é a memória do que a
 //! fase de gravação rejeitou (forjado ou malformado), também de um `Engine` só (P-56).
 
 use crate::disk::{create_private_dir, write_atomic};
@@ -34,14 +34,14 @@ pub(crate) enum Reason {
 /// `ObjectId` inteiro: os mesmos bytes podem ser lixo como blob e bons como manifest. Só memória.
 /// Cheio, **para de anotar**: expulsar o mais antigo, com a lista da origem em ordem fixa,
 /// recomeçaria o ciclo. Quem escreve na origem o enche com poucos MB, e um `Engine` novo recomeça.
-pub(crate) struct Rejected {
+pub(crate) struct RejectedCache {
     cap: usize,
     reasons: HashMap<ObjectId, Reason>,
 }
 
-impl Rejected {
-    pub(crate) fn new(cap: usize) -> Rejected {
-        Rejected {
+impl RejectedCache {
+    pub(crate) fn new(cap: usize) -> RejectedCache {
+        RejectedCache {
             cap,
             reasons: HashMap::new(),
         }
@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn a_full_rejected_cache_stops_noting_and_keeps_the_first_ones() {
-        let mut rejected = Rejected::new(2);
+        let mut rejected = RejectedCache::new(2);
         rejected.insert(id(1), Reason::Forged);
         rejected.insert(id(2), Reason::Malformed);
         rejected.insert(id(3), Reason::Forged);

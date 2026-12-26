@@ -30,7 +30,7 @@ use crate::replicate::{
     Verdict, MAX_PULL_BYTES, MAX_PULL_OBJECTS, MAX_PUSH_BYTES,
 };
 use crate::scan::{scan_class_with, Candidate, ScanFilter, Skipped, MAX_FILE_BYTES};
-use crate::seen::{OldSeen, Rejected, Seen, MAX_OLD, MAX_REJECTED, MAX_SEEN};
+use crate::seen::{OldSeen, RejectedCache, Seen, MAX_OLD, MAX_REJECTED, MAX_SEEN};
 use crate::state::{descends, satisfied, DeviceState};
 use crate::store::{verified_get, BlobStore, StoreError};
 use crate::FORMAT_VERSION;
@@ -484,8 +484,8 @@ pub struct Engine<S> {
     /// `Engine` não troca: o `begin_epoch` cria um `Engine` novo, com isto vazio.
     judged_seen: Mutex<Seen>,
     /// O que a fase de gravação do `pull` já rejeitou, para não baixar de novo (P-56; só
-    /// memória, ver `seen::Rejected`).
-    rejected_seen: Mutex<Rejected>,
+    /// memória, ver `seen::RejectedCache`).
+    rejected_seen: Mutex<RejectedCache>,
     /// Teto de bytes de uma rodada de `pull` (`MAX_PULL_BYTES`); só os testes o baixam.
     pub(crate) pull_max_bytes: u64,
     /// Teto de objetos de uma rodada de `pull` (`MAX_PULL_OBJECTS`, palpite não medido); só os
@@ -528,7 +528,7 @@ impl<S: BlobStore> Engine<S> {
             foreign_memory: Mutex::new(ForeignAcks::default()),
             foreign_seen: Mutex::new(Seen::new(MAX_SEEN)),
             judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
-            rejected_seen: Mutex::new(Rejected::new(MAX_REJECTED)),
+            rejected_seen: Mutex::new(RejectedCache::new(MAX_REJECTED)),
             pull_max_bytes: MAX_PULL_BYTES,
             pull_max_objects: MAX_PULL_OBJECTS,
             pull_start: StartAt::Random,
@@ -540,7 +540,7 @@ impl<S: BlobStore> Engine<S> {
     /// Teto do cache de rejeitados (os testes não podem publicar `MAX_REJECTED` objetos).
     #[cfg(test)]
     pub(crate) fn with_rejected_cap(mut self, cap: usize) -> Engine<S> {
-        self.rejected_seen = Mutex::new(Rejected::new(cap));
+        self.rejected_seen = Mutex::new(RejectedCache::new(cap));
         self
     }
 
@@ -1724,7 +1724,7 @@ impl<S: BlobStore> Engine<S> {
             foreign_memory: Mutex::new(ForeignAcks::default()),
             foreign_seen: Mutex::new(Seen::new(MAX_SEEN)),
             judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
-            rejected_seen: Mutex::new(Rejected::new(MAX_REJECTED)),
+            rejected_seen: Mutex::new(RejectedCache::new(MAX_REJECTED)),
             pull_max_bytes: self.pull_max_bytes,
             pull_max_objects: self.pull_max_objects,
             pull_start: self.pull_start,
