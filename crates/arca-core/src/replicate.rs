@@ -394,6 +394,7 @@ where
     let mut spent_bytes: u64 = 0;
     let mut spent_objects: usize = 0;
     let mut report = ReplicateReport::default();
+    let mut pending = Vec::new();
     // Os manifests são listados ANTES de copiar os blobs: um manifest que a origem publicar
     // durante a rodada fica para a próxima, em vez de chegar sem os blobs que a lista de
     // blobs (já tirada) não viu.
@@ -448,18 +449,14 @@ where
                     // anotado já aqui, antes do teto: o que encerra a rodada também não volta,
                     // e uma rodada que abortar depois não o esquece
                     let discarded = if !is_envelope_of(kind, &bytes) {
-                        budget
-                            .rejected
-                            .lock()
-                            .unwrap()
-                            .insert(id, Reason::Malformed);
+                        pending.push((id, Reason::Malformed));
                         report.malformed.push(id);
                         true
                     } else if kind == ObjectKind::Manifest {
                         match (policy.classify)(&bytes) {
                             Verdict::Accept => false,
                             Verdict::Forged => {
-                                budget.rejected.lock().unwrap().insert(id, Reason::Forged);
+                                pending.push((id, Reason::Forged));
                                 report.forged.push(id);
                                 true
                             }
@@ -524,6 +521,9 @@ where
                 Err(e) => return Err(e),
             }
         }
+    }
+    for (id, reason) in pending {
+        budget.rejected.lock().unwrap().insert(id, reason);
     }
     report.foreign_epochs.sort_by_key(|f| (f.epoch, f.id.hash));
     Ok(report)
