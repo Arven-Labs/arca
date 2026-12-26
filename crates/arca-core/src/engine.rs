@@ -973,6 +973,12 @@ impl<S: BlobStore> Engine<S> {
     /// ou `S3Store` também aborta no primeiro `PermissionDenied` (um arquivo local sem permissão
     /// ou um `403` de um objeto no S3), onde `push` o marcaria `unreadable`; limite registrado no
     /// P-53 (d).
+    ///
+    /// **Histórico de chave antiga entre `Engine`s (P-55):** com `with_state`, os ids de época
+    /// menor que a da chave vão para `<estado>.seen` e não são baixados de novo. Só a rodada que
+    /// termina em `Ok` anota: a que aborta (recusa da origem, `list` ou `put` com erro) esquece o
+    /// que leu. Falha ao gravar o arquivo é ignorada. Manifest forjado, malformado e de época mais
+    /// nova não entram.
     pub async fn pull<R: BlobStore>(&self, remote: &R) -> Result<ReplicateReport, EngineError> {
         // a trava do estado cobre a leitura, a rodada e a gravação da pendência (ADR 0018)
         let _state_lock = self.lock_state().await?;

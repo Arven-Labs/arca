@@ -103,7 +103,8 @@ pub struct ReplicateReport {
     /// (até `MAX_MANIFEST_OBJECT_BYTES`): um manifest ilegível (erro de leitura) não conta nessa
     /// fase.
     /// A memória do que já foi julgado tem teto (`MAX_SEEN` ids por cache; passou dele, esquece
-    /// o mais antigo).
+    /// o mais antigo). O `<estado>.seen` do `Engine::pull` (só época antiga, P-55) tem outro:
+    /// cheio, para de anotar.
     pub byte_limit_reached: bool,
     /// `true` se a rodada parou por causa do teto de **objetos** (`MAX_PULL_OBJECTS` no
     /// `Engine::pull`: `MAX_FILES` = 100 000, palpite não medido). O que conta depende da fase,
@@ -579,7 +580,8 @@ fn stop_at_limit(report: &mut ReplicateReport, kind: ObjectKind, limit: Limit) {
 /// alcançar a época nova é cerca de `k / n`; um backend hostil que controla a ordem e o tamanho
 /// da lista pode torná-la arbitrariamente pequena. Num `Engine` que dura, o `judged` e o `known`
 /// tiram da lista o que já foi lido, então a leitura avança, mas só até os tetos deles
-/// (`MAX_SEEN` cada um).
+/// (`MAX_SEEN` cada um). Com `with_state`, os de época antiga também saem da lista de um `Engine`
+/// novo (`<estado>.seen`, P-55).
 ///
 /// O `known` do `Engine::pull` só recebe uma época estrangeira se `epoch <= mine`, ou se já foi
 /// reconhecida, ou se coube nas 256 pendências; fora disso ela é lida de novo, e gasta orçamento,
@@ -3250,6 +3252,7 @@ mod tests {
         // a chave nova (época 1) o anota como antigo
         fresh_engine(&tmp, &local, 1).pull(&remote).await.unwrap();
         assert_eq!(local.has(&mine.id).await, Ok(false));
+        assert_eq!(seen_epochs(&tmp), Some(vec![0]));
 
         // com a chave de época 0 de volta ele é o próprio histórico
         fresh_engine(&tmp, &local, 0).pull(&remote).await.unwrap();
@@ -3266,6 +3269,7 @@ mod tests {
         let newer = header_of_epoch(1, b"rotacao");
         put_all(&remote, std::slice::from_ref(&newer)).await;
         fresh_engine(&tmp, &local, 2).pull(&remote).await.unwrap();
+        assert_eq!(seen_epochs(&tmp), Some(vec![1]));
 
         let source = Refuser::new(remote.clone(), vec![newer.0], None);
         let engine = fresh_engine(&tmp, &local, 0);
@@ -3273,6 +3277,48 @@ mod tests {
 
         assert_eq!(source.gets(), vec![newer.0]);
         assert_eq!(engine.foreign_epochs().await, Ok(vec![at(1, &newer)]));
+    }
+
+    #[tokio::test]
+    async fn without_a_state_file_nothing_is_written_and_a_new_engine_reads_it_again() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let old = old_manifest(1);
+        put_all(&remote, std::slice::from_ref(&old)).await;
+
+        for _ in 0..2 {
+            let source = Refuser::new(remote.clone(), vec![old.0], None);
+            let engine = Engine::new(local.clone(), keys(), "pc").unwrap();
+            let report = engine.pull(&source).await.unwrap();
+            assert_eq!(report.foreign_epochs, vec![at(0, &old)]);
+            assert_eq!(source.gets(), vec![old.0]);
+        }
+
+        let written: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().ends_with(".seen"))
+            .collect();
+        assert!(written.is_empty(), "{written:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pull_with_nothing_new_does_not_rewrite_the_seen_file() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        put_all(&remote, &[old_manifest(1)]).await;
+        fresh_engine(&tmp, &local, 1).pull(&remote).await.unwrap();
+        // um link rígido segura o inode: uma regravação (rename) daria outro
+        fs::hard_link(seen_file(&tmp), tmp.path().join("antes")).unwrap();
+        let before = fs::metadata(seen_file(&tmp)).unwrap().ino();
+
+        fresh_engine(&tmp, &local, 1).pull(&remote).await.unwrap();
+
+        assert_eq!(fs::metadata(seen_file(&tmp)).unwrap().ino(), before);
     }
 
     #[tokio::test]

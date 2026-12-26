@@ -15,12 +15,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Teto de ids lembrados.
+/// Teto de ids lembrados na memória de um `Engine`.
 pub(crate) const MAX_SEEN: usize = 4096;
 
 const OLD_VERSION: u8 = 1;
 /// Quantos ids o `<estado>.seen` guarda (palpite, não medido). Cheio, **para de anotar**: expulsar
-/// o mais antigo, com a lista da origem em ordem fixa, recomeçaria o ciclo do P-55.
+/// o mais antigo, com a lista da origem em ordem fixa, recomeçaria o ciclo do P-55. Nada tira
+/// entradas: quem escreve na origem pode enchê-lo com poucos MB, e a saída é apagar o arquivo.
 pub(crate) const MAX_OLD: usize = 65_536;
 /// Cheio, com épocas de 10 dígitos, o arquivo tem uns 5,8 MiB; acima disto não é nosso.
 const MAX_OLD_BYTES: u64 = 8 * 1024 * 1024;
@@ -222,6 +223,41 @@ mod tests {
             .filter(|n| !read.is_older(&many(*n), u32::MAX))
             .count();
         assert_eq!(lost, 0);
+    }
+
+    #[test]
+    fn an_old_cache_file_of_another_version_or_past_the_limits_counts_as_empty() {
+        let tmp = TempDir::new();
+        let state = tmp.path().join("estado.json");
+        let body = |version: u8, entries: usize| {
+            let seen: Vec<String> = (0..entries)
+                .map(|n| format!("{{\"epoch\":0,\"id\":\"{n:064x}\"}}"))
+                .collect();
+            format!("{{\"version\":{version},\"seen\":[{}]}}", seen.join(","))
+        };
+        let first = ObjectId {
+            kind: ObjectKind::Manifest,
+            hash: [0; 32],
+        };
+        let mut padded = body(1, 1);
+        padded.push_str(&" ".repeat(MAX_OLD_BYTES as usize));
+        let cases = [
+            ("aceito", body(1, 1), true),
+            ("versao 2", body(2, 1), false),
+            ("entradas demais", body(1, MAX_OLD + 1), false),
+            ("grande demais", padded, false),
+        ];
+
+        let wrong: Vec<&str> = cases
+            .iter()
+            .filter(|(_, text, read)| {
+                std::fs::write(OldSeen::path(&state), text).unwrap();
+                OldSeen::load(&state).is_older(&first, 1) != *read
+            })
+            .map(|(name, _, _)| *name)
+            .collect();
+
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[test]
