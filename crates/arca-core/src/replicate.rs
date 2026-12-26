@@ -3145,6 +3145,204 @@ mod tests {
         assert_eq!(b.engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
     }
 
+    // ---------- ids de época antiga lembrados em disco (P-55) ----------
+
+    /// Manifest de época 0 com cerca de 2 KB (bem maior que um manifest real pequeno).
+    fn old_manifest(n: u8) -> (ObjectId, Vec<u8>) {
+        header_of_epoch(0, &[n; 2000])
+    }
+
+    /// Um `Engine` novo (como o Warden cria a cada ciclo) sobre o mesmo armazenamento e estado.
+    fn fresh_engine(tmp: &TempDir, local: &Backend, epoch: u32) -> Engine<Backend> {
+        let keys = EpochKeys::derive(&VaultKey::from_bytes([3u8; 32]), epoch);
+        Engine::new(local.clone(), keys, "pc")
+            .unwrap()
+            .with_state(state_of(tmp, "pc"))
+            .with_pull_start(StartAt::Zero)
+    }
+
+    fn seen_file(tmp: &TempDir) -> PathBuf {
+        tmp.path().join("pc-estado.json.seen")
+    }
+
+    /// As épocas anotadas no `<estado>.seen`; `None` sem arquivo ou fora do formato.
+    fn seen_epochs(tmp: &TempDir) -> Option<Vec<u64>> {
+        let bytes = fs::read(seen_file(tmp)).ok()?;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        json["seen"]
+            .as_array()?
+            .iter()
+            .map(|e| e["epoch"].as_u64())
+            .collect()
+    }
+
+    /// Puxa com um `Engine` novo de época 1 e devolve os ids pedidos à origem.
+    async fn pull_once(
+        tmp: &TempDir,
+        local: &Backend,
+        remote: &Backend,
+        order: &[ObjectId],
+    ) -> Vec<ObjectId> {
+        let source = Refuser::new(remote.clone(), order.to_vec(), None);
+        fresh_engine(tmp, local, 1).pull(&source).await.unwrap();
+        source.gets()
+    }
+
+    #[tokio::test]
+    async fn old_history_bigger_than_a_round_does_not_starve_a_new_engine_per_cycle() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let a = Device::new(&tmp, "a", false);
+        let base = publish_base(&a, &remote).await;
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        let old: Vec<_> = (1..=3u8).map(old_manifest).collect();
+        put_all(&remote, &old).await;
+        let order = vec![blob, old[0].0, old[1].0, old[2].0, base];
+        // cabem o blob e dois antigos; o terceiro não
+        let limit = remote.get(&blob).await.unwrap().unwrap().len() as u64
+            + 2 * len_of(&old[0])
+            + len_of(&old[0]) / 2;
+        assert!(remote.get(&base).await.unwrap().unwrap().len() as u64 <= len_of(&old[0]) / 2 * 3);
+
+        let source = Refuser::new(remote.clone(), order, None);
+        let first = fresh_engine(&tmp, &local, 1)
+            .with_pull_limit(limit)
+            .pull(&source)
+            .await
+            .unwrap();
+        assert!(first.byte_limit_reached, "{first:?}");
+        assert_eq!(local.has(&base).await, Ok(false), "{first:?}");
+
+        let second = fresh_engine(&tmp, &local, 1)
+            .with_pull_limit(limit)
+            .pull(&source)
+            .await
+            .unwrap();
+        assert_eq!(local.has(&base).await, Ok(true), "{second:?}");
+    }
+
+    #[tokio::test]
+    async fn a_new_engine_does_not_download_again_what_it_already_saw_as_old() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let old = old_manifest(1);
+        put_all(&remote, std::slice::from_ref(&old)).await;
+
+        assert_eq!(
+            pull_once(&tmp, &local, &remote, &[old.0]).await,
+            vec![old.0]
+        );
+        assert_eq!(pull_once(&tmp, &local, &remote, &[old.0]).await, vec![]);
+    }
+
+    #[tokio::test]
+    async fn a_remembered_manifest_is_read_again_by_a_device_of_that_same_epoch() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let keys0 = EpochKeys::derive(&VaultKey::from_bytes([3u8; 32]), 0);
+        let mine = sample_manifest(1).seal(&keys0).unwrap();
+        remote.put(&mine.id, &mine.bytes).await.unwrap();
+
+        // a chave nova (época 1) o anota como antigo
+        fresh_engine(&tmp, &local, 1).pull(&remote).await.unwrap();
+        assert_eq!(local.has(&mine.id).await, Ok(false));
+
+        // com a chave de época 0 de volta ele é o próprio histórico
+        fresh_engine(&tmp, &local, 0).pull(&remote).await.unwrap();
+        assert_eq!(local.has(&mine.id).await, Ok(true));
+    }
+
+    /// Lembrado como antigo por uma chave mais nova, ele é MAIS NOVO para uma chave mais velha:
+    /// tem de ser lido de novo e voltar a bloquear.
+    #[tokio::test]
+    async fn a_remembered_manifest_newer_than_the_key_is_read_again_and_becomes_pending() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let newer = header_of_epoch(1, b"rotacao");
+        put_all(&remote, std::slice::from_ref(&newer)).await;
+        fresh_engine(&tmp, &local, 2).pull(&remote).await.unwrap();
+
+        let source = Refuser::new(remote.clone(), vec![newer.0], None);
+        let engine = fresh_engine(&tmp, &local, 0);
+        engine.pull(&source).await.unwrap();
+
+        assert_eq!(source.gets(), vec![newer.0]);
+        assert_eq!(engine.foreign_epochs().await, Ok(vec![at(1, &newer)]));
+    }
+
+    #[tokio::test]
+    async fn only_older_epochs_are_written_to_the_seen_file() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let (older, newer) = (old_manifest(1), header_of_epoch(2, b"novo"));
+        put_all(&remote, &[older, newer]).await;
+
+        fresh_engine(&tmp, &local, 1).pull(&remote).await.unwrap();
+
+        assert_eq!(seen_epochs(&tmp), Some(vec![0]));
+    }
+
+    #[tokio::test]
+    async fn a_broken_seen_file_counts_as_empty_and_is_written_again() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let old = old_manifest(1);
+        put_all(&remote, std::slice::from_ref(&old)).await;
+        fs::write(seen_file(&tmp), b"nao e json").unwrap();
+
+        assert_eq!(
+            pull_once(&tmp, &local, &remote, &[old.0]).await,
+            vec![old.0]
+        );
+        assert_eq!(seen_epochs(&tmp), Some(vec![0]));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_in_place_of_the_seen_file_is_not_followed() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let old = old_manifest(1);
+        put_all(&remote, std::slice::from_ref(&old)).await;
+        // um arquivo válido, com o id, do outro lado do link
+        pull_once(&tmp, &local, &remote, &[old.0]).await;
+        let elsewhere = tmp.path().join("outro.json");
+        fs::rename(seen_file(&tmp), &elsewhere).unwrap();
+        let before = fs::read(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, seen_file(&tmp)).unwrap();
+
+        assert_eq!(
+            pull_once(&tmp, &local, &remote, &[old.0]).await,
+            vec![old.0]
+        );
+        assert_eq!(fs::read(&elsewhere).unwrap(), before);
+        assert!(fs::symlink_metadata(seen_file(&tmp)).unwrap().is_file());
+    }
+
+    #[tokio::test]
+    async fn a_folder_in_place_of_the_seen_file_fails_the_pull() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let newer = header_of_epoch(2, b"rotacao");
+        put_all(&remote, &[old_manifest(1), newer.clone()]).await;
+        fs::create_dir(seen_file(&tmp)).unwrap();
+        let engine = fresh_engine(&tmp, &local, 1);
+
+        let result = engine.pull(&remote).await;
+
+        assert!(matches!(result, Err(EngineError::Io(_))), "{result:?}");
+        // a pendência da chave nova é gravada antes do cache: a falha dele não a perde
+        assert_eq!(engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+    }
+
     // ---------- teto de bytes por rodada, pelo `Engine::pull` ----------
 
     /// O tamanho do objeto, como está no armazenamento.
