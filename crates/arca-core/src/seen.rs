@@ -1,12 +1,125 @@
 //! Cache negativo do `pull` (ADR 0018, item 2b): ids de manifests de outra época já
 //! classificados, para não baixar de novo, a cada rodada, o histórico estrangeiro (até 64 MiB
-//! por manifest). Só em memória e com teto: passou dele, sai o mais antigo.
+//! por manifest).
+//!
+//! `Seen` é a memória de um `Engine`, com teto: passou dele, sai o mais antigo. `OldSeen` é o
+//! arquivo `<estado>.seen` (P-55): só os de época **antiga**, para um `Engine` novo por ciclo não
+//! gastar o teto de bytes de cada rodada no mesmo histórico.
 
+use crate::disk::{create_private_dir, write_atomic};
+use crate::manifest::Hash32;
 use crate::object::ObjectId;
-use std::collections::{HashSet, VecDeque};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 
 /// Teto de ids lembrados.
 pub(crate) const MAX_SEEN: usize = 4096;
+
+const OLD_VERSION: u8 = 1;
+/// Quantos ids o `<estado>.seen` guarda (palpite, não medido). Cheio, **para de anotar**: expulsar
+/// o mais antigo, com a lista da origem em ordem fixa, recomeçaria o ciclo do P-55.
+pub(crate) const MAX_OLD: usize = 65_536;
+/// Cheio, com épocas de 10 dígitos, o arquivo tem uns 5,8 MiB; acima disto não é nosso.
+const MAX_OLD_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OldEntry {
+    epoch: u32,
+    id: Hash32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OldFile {
+    version: u8,
+    seen: Vec<OldEntry>,
+}
+
+/// Id → época do cabeçalho. O id é o hash dos bytes, então a época dele nunca muda; o que muda é
+/// a época da chave, e por isso a comparação é feita na **leitura** (`is_older`).
+#[derive(Debug)]
+pub(crate) struct OldSeen {
+    cap: usize,
+    epochs: HashMap<[u8; 32], u32>,
+}
+
+impl OldSeen {
+    pub(crate) fn new(cap: usize) -> OldSeen {
+        OldSeen {
+            cap,
+            epochs: HashMap::new(),
+        }
+    }
+
+    /// O arquivo: `<nome do estado>.seen`, ao lado dele.
+    fn path(state: &Path) -> PathBuf {
+        let mut name = state.file_name().unwrap_or_default().to_os_string();
+        name.push(".seen");
+        state.with_file_name(name)
+    }
+
+    /// É só cache: ausente, ilegível, fora do formato, grande demais, com mais do que o teto, link
+    /// ou pasta no lugar valem como **vazio** (o pior caso é baixar de novo). Diferente do
+    /// `.foreign`, que é um bloqueio e falha fechado.
+    pub(crate) fn load(state: &Path) -> OldSeen {
+        let mut old = OldSeen::new(MAX_OLD);
+        let file = Self::path(state);
+        // `symlink_metadata`: um link no lugar do arquivo não é seguido
+        let ours = fs::symlink_metadata(&file)
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_OLD_BYTES);
+        if !ours {
+            return old;
+        }
+        let parsed = fs::read(&file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<OldFile>(&bytes).ok())
+            .filter(|f| f.version == OLD_VERSION && f.seen.len() <= old.cap);
+        if let Some(parsed) = parsed {
+            old.epochs = parsed.seen.iter().map(|e| (e.id.0, e.epoch)).collect();
+        }
+        old
+    }
+
+    /// `id` foi anotado com época **menor** que a da chave atual? Anotado com época igual ou maior
+    /// (a chave voltou atrás) conta como nunca visto, para ser lido de novo.
+    pub(crate) fn is_older(&self, id: &ObjectId, mine: u32) -> bool {
+        self.epochs.get(&id.hash).is_some_and(|epoch| *epoch < mine)
+    }
+
+    /// Anota. `true` se entrou um id novo (há o que gravar); cheio ou repetido: `false`.
+    pub(crate) fn add(&mut self, epoch: u32, id: &ObjectId) -> bool {
+        if self.epochs.len() >= self.cap || self.epochs.contains_key(&id.hash) {
+            return false;
+        }
+        self.epochs.insert(id.hash, epoch);
+        true
+    }
+
+    /// Grava de forma atômica (`0600`; a pasta, se faltar, `0700`).
+    pub(crate) fn save(&self, state: &Path) -> io::Result<()> {
+        let file = Self::path(state);
+        let body = OldFile {
+            version: OLD_VERSION,
+            seen: self
+                .epochs
+                .iter()
+                .map(|(hash, epoch)| OldEntry {
+                    epoch: *epoch,
+                    id: Hash32(*hash),
+                })
+                .collect(),
+        };
+        let json = serde_json::to_vec(&body).map_err(io::Error::other)?;
+        if let Some(parent) = file.parent() {
+            create_private_dir(parent)?;
+        }
+        write_atomic(&file, &json)
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct Seen {
@@ -46,6 +159,7 @@ impl Seen {
 mod tests {
     use super::*;
     use crate::object::ObjectKind;
+    use crate::testutil::TempDir;
 
     fn id(n: u8) -> ObjectId {
         ObjectId {
@@ -69,6 +183,45 @@ mod tests {
         seen.insert(id(1));
         seen.insert(id(2));
         assert!(seen.contains(&id(1)) && seen.contains(&id(2)));
+    }
+
+    #[test]
+    fn a_full_old_cache_stops_noting_and_keeps_the_first_ones() {
+        let mut old = OldSeen::new(2);
+        assert!(old.add(0, &id(1)));
+        assert!(!old.add(0, &id(1)));
+        assert!(old.add(0, &id(2)));
+        assert!(!old.add(0, &id(3)));
+        assert!(old.is_older(&id(1), 1) && old.is_older(&id(2), 1));
+        assert!(!old.is_older(&id(3), 1));
+    }
+
+    /// O teto de bytes da leitura tem de caber o arquivo cheio do pior caso, senão ele se apaga
+    /// sozinho ao encher.
+    #[test]
+    fn a_full_old_cache_at_its_largest_is_read_back_whole() {
+        let tmp = TempDir::new();
+        let state = tmp.path().join("estado.json");
+        let many = |n: u32| {
+            let mut hash = [0xAB; 32];
+            hash[..4].copy_from_slice(&n.to_le_bytes());
+            ObjectId {
+                kind: ObjectKind::Manifest,
+                hash,
+            }
+        };
+        let mut old = OldSeen::new(MAX_OLD);
+        for n in 0..MAX_OLD as u32 {
+            assert!(old.add(u32::MAX - 1, &many(n)));
+        }
+        old.save(&state).unwrap();
+
+        let read = OldSeen::load(&state);
+
+        let lost = (0..MAX_OLD as u32)
+            .filter(|n| !read.is_older(&many(*n), u32::MAX))
+            .count();
+        assert_eq!(lost, 0);
     }
 
     #[test]

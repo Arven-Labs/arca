@@ -30,7 +30,7 @@ use crate::replicate::{
     Verdict, MAX_PULL_BYTES, MAX_PULL_OBJECTS, MAX_PUSH_BYTES,
 };
 use crate::scan::{scan_class_with, Candidate, ScanFilter, Skipped, MAX_FILE_BYTES};
-use crate::seen::{Seen, MAX_SEEN};
+use crate::seen::{OldSeen, Seen, MAX_OLD, MAX_SEEN};
 use crate::state::{descends, satisfied, DeviceState};
 use crate::store::{verified_get, BlobStore, StoreError};
 use crate::FORMAT_VERSION;
@@ -957,8 +957,8 @@ impl<S: BlobStore> Engine<S> {
     /// mesmo `Engine` continua a gravação de onde a rodada parou (ela é idempotente). A
     /// classificação **não tem garantia de progresso**: começa num ponto aleatório da lista,
     /// então cada rodada tem alguma chance de chegar à época nova (o Warden cria um `Engine` por
-    /// ciclo, que não lembra nada do ciclo anterior); só o mesmo `Engine` lembra o que já leu,
-    /// em memória e com teto. Com
+    /// ciclo). O mesmo `Engine` lembra o que já leu, em memória e com teto; entre `Engine`s, com
+    /// `with_state`, só os de época **antiga** são lembrados (`<estado>.seen`, P-55). Com
     /// `k` manifests cabendo no orçamento (`k >= 1`) e `n` na lista, a chance por rodada de um
     /// `Engine` novo é cerca de `k / n`, e um backend hostil que controla a ordem e o tamanho da
     /// lista pode torná-la arbitrariamente pequena.
@@ -977,7 +977,14 @@ impl<S: BlobStore> Engine<S> {
         // a trava do estado cobre a leitura, a rodada e a gravação da pendência (ADR 0018)
         let _state_lock = self.lock_state().await?;
         let mine = self.keys.epoch();
-        let known = |id: &ObjectId| self.foreign_seen.lock().unwrap().contains(id);
+        // lido depois da trava e a cada `pull`: outro processo pode ter anotado entre dois
+        let old = match self.state.clone() {
+            Some(state) => run(move || Ok(OldSeen::load(&state))).await?,
+            None => OldSeen::new(MAX_OLD),
+        };
+        let known = |id: &ObjectId| {
+            old.is_older(id, mine) || self.foreign_seen.lock().unwrap().contains(id)
+        };
         let classify = |bytes: &[u8]| match Header::decode(bytes) {
             Ok((header, _)) if header.key_epoch == mine => {
                 if Manifest::open(&self.keys, bytes).is_ok() {
@@ -1008,7 +1015,25 @@ impl<S: BlobStore> Engine<S> {
         )
         .await?;
         self.note_foreign(mine, &report.foreign_epochs).await?;
+        // depois da pendência, que é bloqueio; isto é só cache
+        self.note_old(old, mine, &report.foreign_epochs).await;
         Ok(report)
+    }
+
+    /// Anota no `<estado>.seen` os de época antiga (P-55). Só com `with_state`. **A falha de
+    /// gravação é ignorada** (decisão do dono): o `pull` segue, os ids ficam só na memória deste
+    /// `Engine`, e o histórico volta a gastar o teto no próximo, sem aviso próprio.
+    async fn note_old(&self, mut old: OldSeen, mine: u32, seen: &[ForeignEpoch]) {
+        let Some(state) = self.state.clone() else {
+            return;
+        };
+        let mut new = false;
+        for f in seen.iter().filter(|f| f.epoch < mine) {
+            new |= old.add(f.epoch, &f.id);
+        }
+        if new {
+            let _ = run(move || old.save(&state).map_err(|e| EngineError::Io(e.kind()))).await;
+        }
     }
 
     /// Anota o que o `pull` viu de outra época: as maiores ainda não reconhecidas viram

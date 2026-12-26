@@ -134,7 +134,8 @@ pub struct ReplicateReport {
     /// blobs retidos, ainda classificados. O cabeçalho não é autenticado: é dica, não fato.
     /// Em ordem `(época, hash)`. Os bytes lidos na fase de gravação gastam o teto de bytes da
     /// rodada (P-45). O `replicate` cru e o `Engine::push` não classificam (`classify_foreign` é
-    /// falso no push) e deixam isto vazio.
+    /// falso no push) e deixam isto vazio. No `Engine::pull`, um já lembrado não volta a aparecer:
+    /// pelo mesmo `Engine` e, se de época antiga e com `with_state`, por um novo (P-55).
     pub foreign_epochs: Vec<ForeignEpoch>,
 }
 
@@ -3243,7 +3244,7 @@ mod tests {
         let remote = disk(&tmp, "remoto");
         let local = disk(&tmp, "pc-store");
         let keys0 = EpochKeys::derive(&VaultKey::from_bytes([3u8; 32]), 0);
-        let mine = sample_manifest(1).seal(&keys0).unwrap();
+        let mine = sample_manifest(0).seal(&keys0).unwrap();
         remote.put(&mine.id, &mine.bytes).await.unwrap();
 
         // a chave nova (época 1) o anota como antigo
@@ -3327,7 +3328,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_folder_in_place_of_the_seen_file_fails_the_pull() {
+    async fn a_folder_in_place_of_the_seen_file_does_not_fail_the_pull() {
         let tmp = TempDir::new();
         let remote = disk(&tmp, "remoto");
         let local = disk(&tmp, "pc-store");
@@ -3338,8 +3339,8 @@ mod tests {
 
         let result = engine.pull(&remote).await;
 
-        assert!(matches!(result, Err(EngineError::Io(_))), "{result:?}");
-        // a pendência da chave nova é gravada antes do cache: a falha dele não a perde
+        assert!(result.is_ok(), "{result:?}");
+        // a pendência da chave nova é bloqueio: a falha do cache não a perde
         assert_eq!(engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
     }
 
