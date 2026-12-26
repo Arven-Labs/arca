@@ -975,7 +975,8 @@ impl<S: BlobStore> Engine<S> {
     /// P-53 (d).
     ///
     /// **Histórico de chave antiga entre `Engine`s (P-55):** com `with_state`, os ids de época
-    /// menor que a da chave vão para `<estado>.seen` e não são baixados de novo. Só a rodada que
+    /// menor que a da chave vão para `<estado>.seen` (até 65.536; cheio, para de anotar) e os
+    /// anotados não são baixados de novo. Só a rodada que
     /// termina em `Ok` anota: a que aborta (recusa da origem, `list` ou `put` com erro) esquece o
     /// que leu. Falha ao gravar o arquivo é ignorada. Manifest forjado, malformado e de época mais
     /// nova não entram.
