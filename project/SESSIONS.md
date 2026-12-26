@@ -2,6 +2,17 @@
 
 Mais recente no topo.
 
+### 2026-12-26 — Sessão 242 (individual, P-55: `<estado>.seen` lembra os manifests de época antiga; arca#892)
+
+- **Pedido**: a abertura recomendou o P-55 pela opção A (lembrar os ids entre `Engine`s); o dono aprovou o plano (plan mode) e, depois da leitura do auditor, escolheu que a **falha de gravação do arquivo é ignorada** (o plano dizia `Err`).
+- **Feito**: `OldSeen` em `seen.rs`; `pull` lê o arquivo depois da trava e anota, depois da pendência, só época menor que a da chave; docstrings; ADR 0018, `SPEC-TECNICA.md`, `AMEACAS.md` (T31), P-55 e P-56.
+- **Rodada vermelha** (`1e8dacf`, run 51969065031): 7 caíram e o P-55 foi reproduzido (`old_history_bigger...`, por asserção). Valem para a versão final 5 (`old_history...`, `a_new_engine...`, `only_older...`, `a_broken...`, `a_link...`, esta caída num `unwrap` de premissa). `..._same_epoch` caiu por erro da fixture e `a_folder_in_place...` pelo contrato antigo; os dois mudaram depois. Verdes de primeira (guardas, provadas só por mutação): `..._newer_than_the_key...`, `without_a_state_file...`, `a_pull_with_nothing_new...` e os três unitários novos de `seen.rs`.
+- **CI**: `976dc5a` e `378b496` verdes (`378b496`: run 51970966373, `guard`, `rust`, `msrv`, `audit`, `s3-garage`).
+- **Mutações** (base `378b496`): 12, todas nos testes previstos, nenhum sobrevivente (#893 a #904, fechados). Cinco foram barradas pelo `cargo fmt` antes de publicar e refeitas. Não mutado: a ordem `note_foreign`/`note_old` (equivalente com a falha ignorada).
+- **Não verificado**: nada compilado na VM; tempo e memória do arquivo cheio (inclusive no celular); Windows e macOS; hub real; Warden com o `rev` novo.
+- **Produto da vez (anchor):** nada.
+- **Próximo**: no Warden, o P228 (subir o `rev` e contar no `pull_to_the_end` só id de outra época ainda não visto na chamada); na arca, o P-56.
+
 ### 2026-12-26 — Sessão 241 (individual, subida do `rev` no Warden, warden#927; P-55 aberto)
 
 - **Pedido**: a abertura recomendou subir o `rev` no Warden e tratar o teto de objetos; o dono aprovou o plano.
