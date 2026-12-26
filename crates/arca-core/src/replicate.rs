@@ -457,7 +457,10 @@ where
                         true
                     } else if kind == ObjectKind::Manifest {
                         match (policy.classify)(&bytes) {
-                            Verdict::Accept => false,
+                            Verdict::Accept => {
+                                budget.rejected.lock().unwrap().insert(id, Reason::Forged);
+                                false
+                            }
                             Verdict::Forged => {
                                 budget.rejected.lock().unwrap().insert(id, Reason::Forged);
                                 report.forged.push(id);
