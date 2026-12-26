@@ -88,7 +88,9 @@ impl OldSeen {
     /// `id` foi anotado com época **menor** que a da chave atual? Anotado com época igual ou maior
     /// (a chave voltou atrás) conta como nunca visto, para ser lido de novo.
     pub(crate) fn is_older(&self, id: &ObjectId, mine: u32) -> bool {
-        self.epochs.get(&id.hash).is_some_and(|epoch| *epoch < mine)
+        self.epochs
+            .get(&id.hash)
+            .is_some_and(|epoch| *epoch != mine)
     }
 
     /// Anota. `true` se entrou um id novo (há o que gravar); cheio ou repetido: `false`.
