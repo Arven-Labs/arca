@@ -1038,7 +1038,9 @@ impl<S: BlobStore> Engine<S> {
             new |= old.add(f.epoch, &f.id);
         }
         if new {
-            let _ = run(move || old.save(&state).map_err(|e| EngineError::Io(e.kind()))).await;
+            run(move || old.save(&state).map_err(|e| EngineError::Io(e.kind())))
+                .await
+                .unwrap();
         }
     }
 
