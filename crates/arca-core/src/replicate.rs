@@ -11,7 +11,7 @@ use crate::backend::Backend;
 use crate::engine::ForeignEpoch;
 use crate::envelope::Header;
 use crate::object::{ObjectId, ObjectKind};
-use crate::seen::Seen;
+use crate::seen::{Reason, RejectedCache, Seen};
 use crate::store::{verified_fetch, BlobStore, Fetched, StoreError};
 use std::collections::HashSet;
 use std::io;
@@ -46,12 +46,14 @@ pub struct ReplicateReport {
     /// trocado): nunca gravados. Não retêm os manifests por si (nenhum manifest legítimo cita
     /// lixo), mas os bytes lidos gastam o teto de bytes da rodada (`byte_limit_reached`), como
     /// qualquer objeto descartado (P-45). **Não detecta** cabeçalho forjado com corpo aleatório:
-    /// isso é do `Engine::pull` (P-32).
+    /// isso é do `Engine::pull` (P-32). No `Engine::pull`, o que o mesmo `Engine` já rejeitou e
+    /// lembra pode voltar aqui sem ter sido lido nesta rodada (P-56).
     pub malformed: Vec<ObjectId>,
     /// Manifests com envelope válido que o filtro da chamada recusou (em `Engine::pull`: não
     /// abrem com a chave da época do dispositivo, ou seja, forjados ou de outro Vault): nunca
     /// gravados, e não retêm os demais manifests por si; os bytes lidos gastam o teto de bytes
     /// da rodada (P-45). O `replicate` cru e o `Engine::push` não filtram e deixam isto vazio.
+    /// Como em `malformed`, o lembrado pode voltar aqui sem ter sido lido.
     pub forged: Vec<ObjectId>,
     /// `true` se algum manifest deixou de ser gravado por causa de blob ou de teto de bytes ou
     /// de objetos. **Não** liga para o manifest que a origem listou e não entregou: esse só entra
@@ -79,7 +81,10 @@ pub struct ReplicateReport {
     /// o primeiro é lido antes da conferência do orçamento). Um backend hostil que controla a
     /// ordem e o tamanho da lista pode deixá-la arbitrariamente pequena. O `Engine` que dura
     /// avança: o que já foi julgado sai da lista (`foreign_seen` e `Budget::judged`, com teto
-    /// cada um). **`Ok` com isto ligado não é sucesso**, como em `manifests_withheld`.
+    /// cada um). Na fase de gravação, o forjado e o malformado que o mesmo `Engine` já rejeitou
+    /// não são lidos de novo (até 65.536; cheio, para de anotar), então não gastam o teto. O
+    /// **corrompido** é lido em toda rodada. **`Ok` com isto ligado não é sucesso**, como em
+    /// `manifests_withheld`.
     ///
     /// O teto limita o que é **lido** da origem: o gravado no destino, o **blob corrompido** e
     /// os objetos **lidos e descartados** na fase de gravação (`malformed`, manifest forjado,
@@ -228,9 +233,11 @@ pub(crate) async fn replicate_limited<A: BlobStore, B: BlobStore>(
     max_bytes: u64,
 ) -> Result<ReplicateReport, StoreError> {
     let judged = Mutex::new(Seen::new(0));
+    let rejected = Mutex::new(RejectedCache::new(0));
     let budget = Budget {
         max_bytes,
         max_objects: usize::MAX,
+        rejected: &rejected,
         judged: &judged,
         start: StartAt::Zero,
     };
@@ -259,9 +266,11 @@ pub(crate) struct Budget<'a> {
     /// aceitos ou forjados, ou malformados): o veredito depende só dos bytes (o id é o hash) e das
     /// chaves do `Engine`, então não muda. Só memória, com teto (`MAX_SEEN`; passou dele, esquece o
     /// mais antigo). Um `Engine` novo, como o do `begin_epoch`, nasce com ele vazio. Só a leitura
-    /// para classificar o consulta: a fase de gravação continua baixando de novo um forjado, como
-    /// antes.
+    /// para classificar o consulta; a fase de gravação usa o `rejected`.
     pub(crate) judged: &'a Mutex<Seen>,
+    /// O que a fase de gravação já rejeitou: não é baixado de novo, mas continua listado em
+    /// `forged` ou `malformed` (P-56). Só a fase de gravação o consulta e o preenche.
+    pub(crate) rejected: &'a Mutex<RejectedCache>,
     /// Por onde a leitura para classificar começa na lista (ver `classify_foreign`).
     pub(crate) start: StartAt,
 }
@@ -356,8 +365,10 @@ pub(crate) enum Verdict {
 /// retidos e `classify_foreign` ligado (`Engine::pull`), os que o destino não tem são lidos só
 /// para classificar épocas (`classify_foreign`), com um orçamento de leitura próprio, também de
 /// `max_bytes`, e o que já foi julgado não é lido de novo (`Budget::judged`). O objeto que não
-/// coube já foi lido da origem: a próxima rodada o lê de novo. Os outros limites conhecidos
-/// estão em `ReplicateReport::byte_limit_reached`.
+/// coube já foi lido da origem: a próxima rodada o lê de novo, salvo se foi rejeitado como
+/// forjado ou malformado (`budget.rejected`: anotado no ponto da rejeição, listado sem ler nas
+/// rodadas seguintes, P-56). Os outros limites conhecidos estão em
+/// `ReplicateReport::byte_limit_reached`.
 ///
 /// O teto de objetos (`budget.max_objects`) gasta **um por objeto gravado** (blob ou manifest) e
 /// **um por blob corrompido** lido, independente do teto de bytes: o que o destino já tinha, o
@@ -420,18 +431,35 @@ where
             if kind == ObjectKind::Manifest && (policy.known)(&id) {
                 continue;
             }
+            // já rejeitado por este `Engine`: não baixa nem gasta, mas continua no relatório
+            let reason = budget.rejected.lock().unwrap().get(&id);
+            if let Some(reason) = reason {
+                match reason {
+                    Reason::Forged => report.forged.push(id),
+                    Reason::Malformed => report.malformed.push(id),
+                }
+                continue;
+            }
             match verified_fetch(from, &id).await {
                 Ok(Fetched::Bytes(bytes)) => {
                     let len = bytes.len() as u64;
                     // o cabeçalho é em claro: dá para barrar lixo sem chave. Um cabeçalho
                     // forjado com corpo aleatório só o `classify` (com chave) barra.
+                    // anotado já aqui, antes do teto: o que encerra a rodada também não volta,
+                    // e uma rodada que abortar depois não o esquece
                     let discarded = if !is_envelope_of(kind, &bytes) {
+                        budget
+                            .rejected
+                            .lock()
+                            .unwrap()
+                            .insert(id, Reason::Malformed);
                         report.malformed.push(id);
                         true
                     } else if kind == ObjectKind::Manifest {
                         match (policy.classify)(&bytes) {
                             Verdict::Accept => false,
                             Verdict::Forged => {
+                                budget.rejected.lock().unwrap().insert(id, Reason::Forged);
                                 report.forged.push(id);
                                 true
                             }
@@ -1311,9 +1339,11 @@ mod tests {
         max_objects: usize,
     ) -> ReplicateReport {
         let judged = Mutex::new(Seen::new(16));
+        let rejected = Mutex::new(RejectedCache::new(16));
         let budget = Budget {
             max_bytes,
             max_objects,
+            rejected: &rejected,
             judged: &judged,
             start: StartAt::Zero,
         };
@@ -2812,7 +2842,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_second_pull_copies_nothing_and_the_forged_one_is_tested_again() {
+    async fn a_second_pull_copies_nothing_and_still_lists_the_forged_one() {
         let tmp = TempDir::new();
         let remote = disk(&tmp, "remoto");
         let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
@@ -4635,5 +4665,269 @@ mod tests {
         let (tips_a, tips_b) = (a.tips().await, b.tips().await);
         assert_eq!(tips_a.len(), 1, "{tips_a:?}");
         assert_eq!(tips_a, tips_b);
+    }
+
+    // ---------- o mesmo `Engine` não baixa de novo o que já rejeitou (P-56 item 3) ----------
+
+    /// Origem com o manifest bom de `a` e cinco objetos de lixo iguais em tamanho; o teto do
+    /// `Engine` de `b` cabe dois deles. Devolve (origem, blob bom, lixo, manifest bom, teto).
+    async fn hub_with_junk(
+        tmp: &TempDir,
+        a: &Device,
+        kind: ObjectKind,
+        build: fn(ObjectKind, &[u8]) -> (ObjectId, Vec<u8>),
+    ) -> (Backend, ObjectId, Vec<ObjectId>, ObjectId, u64) {
+        let remote = disk(tmp, "remoto");
+        let base = publish_base(a, &remote).await;
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        let junk: Vec<_> = (1..=5u8).map(|n| build(kind, &[n; 2000])).collect();
+        put_all(&remote, &junk).await;
+        let limit = 2 * len_of(&junk[0]);
+        let ids = junk.iter().map(|(id, _)| *id).collect();
+        (remote, blob, ids, base, limit)
+    }
+
+    /// Três rodadas no mesmo `Engine`; devolve os relatórios.
+    async fn three_rounds(
+        b: Device,
+        source: &Refuser,
+        limit: u64,
+    ) -> (Vec<crate::replicate::ReplicateReport>, Backend) {
+        let engine = b.engine.with_pull_limit(limit);
+        let mut reports = Vec::new();
+        for _ in 0..3 {
+            reports.push(engine.pull(source).await.unwrap());
+        }
+        (reports, b.local)
+    }
+
+    #[tokio::test]
+    async fn forged_manifests_over_the_limit_do_not_starve_the_same_engine() {
+        let tmp = TempDir::new();
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let (remote, blob, junk, base, limit) =
+            hub_with_junk(&tmp, &a, ObjectKind::Manifest, object).await;
+        let mut order = vec![blob];
+        order.extend(&junk);
+        order.push(base);
+        let source = Refuser::new(remote, order.clone(), None);
+
+        let (reports, local) = three_rounds(b, &source, limit).await;
+
+        assert_eq!(local.has(&base).await, Ok(true), "{reports:?}");
+        // cada um foi pedido uma vez só, inclusive o que encerrou a rodada
+        assert_eq!(source.gets(), order, "{reports:?}");
+        // e o pulado continua listado
+        assert_eq!(reports[1].forged, junk, "{reports:?}");
+        assert_eq!(reports[2].forged, junk, "{reports:?}");
+        assert!(!reports[2].byte_limit_reached, "{reports:?}");
+    }
+
+    #[tokio::test]
+    async fn malformed_manifests_over_the_limit_do_not_starve_the_same_engine() {
+        let tmp = TempDir::new();
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let (remote, blob, bad, base, limit) =
+            hub_with_junk(&tmp, &a, ObjectKind::Manifest, junk).await;
+        let mut order = vec![blob];
+        order.extend(&bad);
+        order.push(base);
+        let source = Refuser::new(remote, order.clone(), None);
+
+        let (reports, local) = three_rounds(b, &source, limit).await;
+
+        assert_eq!(local.has(&base).await, Ok(true), "{reports:?}");
+        assert_eq!(source.gets(), order, "{reports:?}");
+        assert_eq!(reports[1].malformed, bad, "{reports:?}");
+        assert_eq!(reports[2].malformed, bad, "{reports:?}");
+    }
+
+    #[tokio::test]
+    async fn malformed_blobs_over_the_limit_do_not_starve_the_same_engine() {
+        let tmp = TempDir::new();
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let (remote, blob, bad, base, limit) =
+            hub_with_junk(&tmp, &a, ObjectKind::Blob, junk).await;
+        let mut order = bad.clone();
+        order.push(blob);
+        order.push(base);
+        let source = Refuser::new(remote, order, None);
+
+        let (reports, local) = three_rounds(b, &source, limit).await;
+
+        assert_eq!(local.has(&blob).await, Ok(true), "{reports:?}");
+        assert_eq!(local.has(&base).await, Ok(true), "{reports:?}");
+        assert!(!reports[2].manifests_withheld, "{reports:?}");
+        assert_eq!(reports[2].malformed, bad, "{reports:?}");
+        for id in &bad {
+            let asked = source.gets().iter().filter(|got| *got == id).count();
+            assert_eq!(asked, 1, "{id} {reports:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_round_that_aborts_keeps_what_it_had_already_rejected() {
+        let tmp = TempDir::new();
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let remote = disk(&tmp, "remoto");
+        let base = publish_base(&a, &remote).await;
+        let forged = forged_manifest();
+        remote.put(&forged.0, &forged.1).await.unwrap();
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        let order = vec![blob, forged.0, base];
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let mut source = Refuser::new(remote, order.clone(), Some((base, refusal)));
+        assert!(b.engine.pull(&source).await.is_err());
+        assert_eq!(source.gets(), order);
+
+        source.fail = None;
+        let report = b.engine.pull(&source).await.unwrap();
+
+        assert_eq!(report.forged, vec![forged.0], "{report:?}");
+        assert_eq!(source.gets()[order.len()..], [base], "{report:?}");
+        assert_eq!(b.local.has(&base).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn a_good_manifest_cut_by_the_limit_is_read_again() {
+        let tmp = TempDir::new();
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let (remote, blob, junk, base, _) =
+            hub_with_junk(&tmp, &a, ObjectKind::Manifest, object).await;
+        let order = vec![blob, junk[0], base];
+        // cabem o blob e o forjado, não o manifest bom
+        let spent = remote.get(&blob).await.unwrap().unwrap().len()
+            + remote.get(&junk[0]).await.unwrap().unwrap().len();
+        let source = Refuser::new(remote, order.clone(), None);
+        let engine = b.engine.with_pull_limit(spent as u64 + 1);
+
+        let first = engine.pull(&source).await.unwrap();
+        assert_eq!(b.local.has(&base).await, Ok(false), "{first:?}");
+        assert!(first.byte_limit_reached, "{first:?}");
+        let second = engine.pull(&source).await.unwrap();
+
+        assert_eq!(b.local.has(&base).await, Ok(true), "{second:?}");
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_object_is_read_again_because_the_source_may_have_fixed_it() {
+        let tmp = TempDir::new();
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let remote = disk(&tmp, "remoto");
+        let base = publish_base(&a, &remote).await;
+        let good = remote.get(&base).await.unwrap().unwrap();
+        corrupt_on_disk(&tmp, "remoto", &base);
+        let first = b.engine.pull(&remote).await.unwrap();
+        assert_eq!(first.corrupt, vec![base], "{first:?}");
+
+        fs::write(tmp.path().join("remoto").join(base.to_string()), good).unwrap();
+        b.engine.pull(&remote).await.unwrap();
+
+        assert_eq!(b.local.has(&base).await, Ok(true));
+    }
+
+    /// O id é o hash dos bytes, sem o tipo: os bytes do manifest bom listados também como blob
+    /// são lixo como blob e continuam bons como manifest.
+    #[tokio::test]
+    async fn the_bytes_of_a_good_manifest_listed_as_a_blob_do_not_hide_the_manifest() {
+        let tmp = TempDir::new();
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let remote = disk(&tmp, "remoto");
+        let base = publish_base(&a, &remote).await;
+        let as_blob = ObjectId {
+            kind: ObjectKind::Blob,
+            hash: base.hash,
+        };
+        let bytes = remote.get(&base).await.unwrap().unwrap();
+        remote.put(&as_blob, &bytes).await.unwrap();
+
+        let report = b.engine.pull(&remote).await.unwrap();
+
+        assert_eq!(report.malformed, vec![as_blob], "{report:?}");
+        assert_eq!(b.local.has(&base).await, Ok(true), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn what_does_not_fit_in_the_rejected_cache_is_read_and_listed_again() {
+        let tmp = TempDir::new();
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let remote = disk(&tmp, "remoto");
+        publish_base(&a, &remote).await;
+        let forged = [
+            object(ObjectKind::Manifest, b"forjado um"),
+            object(ObjectKind::Manifest, b"forjado dois"),
+        ];
+        put_all(&remote, &forged).await;
+        let ids = vec![forged[0].0, forged[1].0];
+        let source = Refuser::new(remote, ids.clone(), None);
+        let engine = b.engine.with_rejected_cap(1);
+
+        engine.pull(&source).await.unwrap();
+        let report = engine.pull(&source).await.unwrap();
+
+        assert_eq!(report.forged, ids, "{report:?}");
+        assert_eq!(source.gets(), [ids[0], ids[1], ids[1]], "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn a_new_engine_reads_the_rejected_again() {
+        let tmp = TempDir::new();
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let remote = disk(&tmp, "remoto");
+        publish_base(&a, &remote).await;
+        let forged = forged_manifest();
+        remote.put(&forged.0, &forged.1).await.unwrap();
+        b.engine.pull(&remote).await.unwrap();
+
+        let source = Refuser::new(remote, vec![forged.0], None);
+        let other = Engine::new(b.local.clone(), keys(), "b").unwrap();
+        let report = other.pull(&source).await.unwrap();
+
+        assert_eq!(source.gets(), vec![forged.0], "{report:?}");
+    }
+
+    /// O `Engine` que o `begin_epoch` devolve nasce com o cache vazio e o usa: o forjado da
+    /// época velha volta como de outra época, e o da nova é baixado uma vez só.
+    #[tokio::test]
+    async fn the_engine_of_a_new_epoch_starts_with_an_empty_rejected_cache_and_uses_it() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let a = Device::new(&tmp, "a", true);
+        publish_base(&a, &remote).await;
+        let old = forged_manifest();
+        remote.put(&old.0, &old.1).await.unwrap();
+        let report = a.engine.pull(&remote).await.unwrap();
+        assert_eq!(report.forged, vec![old.0], "{report:?}");
+
+        let new_key = VaultKey::from_bytes([4u8; 32]);
+        let (next, _) = a.engine.begin_epoch(&new_key, &a.roots, 5).await.unwrap();
+        let new = header_of_epoch(2, b"forjado da epoca nova");
+        remote.put(&new.0, &new.1).await.unwrap();
+        let source = Refuser::new(remote, vec![old.0, new.0], None);
+        let first = next.pull(&source).await.unwrap();
+        let second = next.pull(&source).await.unwrap();
+
+        assert_eq!(first.forged, vec![new.0], "{first:?}");
+        assert_eq!(first.foreign_epochs, vec![at(1, &old)], "{first:?}");
+        assert_eq!(second.forged, vec![new.0], "{second:?}");
+        assert_eq!(source.gets(), [old.0, new.0]);
+    }
+
+    #[tokio::test]
+    async fn push_reads_a_malformed_local_object_every_time() {
+        let tmp = TempDir::new();
+        let inner = disk(&tmp, "pc-store");
+        let bad = junk(ObjectKind::Blob, b"lixo local");
+        inner.put(&bad.0, &bad.1).await.unwrap();
+        let local = Probe::new(inner);
+        let engine = Engine::new(local.clone(), keys(), "pc").unwrap();
+        let remote = disk(&tmp, "remoto");
+
+        for _ in 0..2 {
+            let report = engine.push(&remote).await.unwrap();
+            assert_eq!(report.malformed, vec![bad.0]);
+        }
+
+        assert_eq!(local.gets.lock().unwrap().clone(), vec![bad.0, bad.0]);
     }
 }

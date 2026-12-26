@@ -4,7 +4,8 @@
 //!
 //! `Seen` é a memória de um `Engine`, com teto: passou dele, sai o mais antigo. `OldSeen` é o
 //! arquivo `<estado>.seen` (P-55): só os de época **antiga**, para um `Engine` novo por ciclo não
-//! gastar o teto de bytes de cada rodada no mesmo histórico.
+//! gastar o teto de bytes de cada rodada no mesmo histórico. `RejectedCache` é a memória do que a
+//! fase de gravação rejeitou (forjado ou malformado), também de um `Engine` só (P-56).
 
 use crate::disk::{create_private_dir, write_atomic};
 use crate::manifest::Hash32;
@@ -17,6 +18,47 @@ use std::path::{Path, PathBuf};
 
 /// Teto de ids lembrados na memória de um `Engine`.
 pub(crate) const MAX_SEEN: usize = 4096;
+
+/// Quantos rejeitados um `Engine` lembra (palpite, não medido).
+pub(crate) const MAX_REJECTED: usize = 65_536;
+
+/// Por que a fase de gravação rejeitou um objeto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reason {
+    Forged,
+    Malformed,
+}
+
+/// O que a fase de gravação do `pull` já rejeitou, para não baixar de novo (P-56): o id é o hash
+/// dos bytes e as chaves de um `Engine` não mudam, então o veredito não muda. A chave é o
+/// `ObjectId` inteiro: os mesmos bytes podem ser lixo como blob e bons como manifest. Só memória.
+/// Cheio, **para de anotar**: expulsar o mais antigo, com a lista da origem em ordem fixa,
+/// recomeçaria o ciclo. Quem escreve na origem o enche com poucos MB, e o que não cabe volta a
+/// gastar o teto. Um `Engine` novo nasce vazio e, com a mesma lista, enche igual: a saída é limpar
+/// a origem.
+pub(crate) struct RejectedCache {
+    cap: usize,
+    reasons: HashMap<ObjectId, Reason>,
+}
+
+impl RejectedCache {
+    pub(crate) fn new(cap: usize) -> RejectedCache {
+        RejectedCache {
+            cap,
+            reasons: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn get(&self, id: &ObjectId) -> Option<Reason> {
+        self.reasons.get(id).copied()
+    }
+
+    pub(crate) fn insert(&mut self, id: ObjectId, reason: Reason) {
+        if self.reasons.len() < self.cap {
+            self.reasons.insert(id, reason);
+        }
+    }
+}
 
 const OLD_VERSION: u8 = 1;
 /// Quantos ids o `<estado>.seen` guarda (palpite, não medido). Cheio, **para de anotar**: expulsar
@@ -258,6 +300,18 @@ mod tests {
             .collect();
 
         assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn a_full_rejected_cache_stops_noting_and_keeps_the_first_ones() {
+        let mut rejected = RejectedCache::new(2);
+        rejected.insert(id(1), Reason::Forged);
+        rejected.insert(id(2), Reason::Malformed);
+        rejected.insert(id(3), Reason::Forged);
+
+        assert_eq!(rejected.get(&id(1)), Some(Reason::Forged));
+        assert_eq!(rejected.get(&id(2)), Some(Reason::Malformed));
+        assert_eq!(rejected.get(&id(3)), None);
     }
 
     #[test]
