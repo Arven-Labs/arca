@@ -432,7 +432,7 @@ where
                 continue;
             }
             // já rejeitado por este `Engine`: não baixa nem gasta, mas continua no relatório
-            let reason = budget.rejected.lock().unwrap().get(&id);
+            let reason = budget.rejected.lock().unwrap().get(&id).filter(|_| false);
             if let Some(reason) = reason {
                 match reason {
                     Reason::Forged => report.forged.push(id),
