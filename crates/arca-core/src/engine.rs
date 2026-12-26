@@ -1037,7 +1037,7 @@ impl<S: BlobStore> Engine<S> {
         for f in seen.iter().filter(|f| f.epoch < mine) {
             new |= old.add(f.epoch, &f.id);
         }
-        if new {
+        if std::hint::black_box(true) || new {
             let _ = run(move || old.save(&state).map_err(|e| EngineError::Io(e.kind()))).await;
         }
     }
