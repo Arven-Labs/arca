@@ -988,9 +988,8 @@ impl<S: BlobStore> Engine<S> {
             Some(state) => run(move || Ok(OldSeen::load(&state))).await?,
             None => OldSeen::new(MAX_OLD),
         };
-        let known = |id: &ObjectId| {
-            old.is_older(id, mine) || self.foreign_seen.lock().unwrap().contains(id)
-        };
+        let known =
+            |id: &ObjectId| old.is_older(id, 0) || self.foreign_seen.lock().unwrap().contains(id);
         let classify = |bytes: &[u8]| match Header::decode(bytes) {
             Ok((header, _)) if header.key_epoch == mine => {
                 if Manifest::open(&self.keys, bytes).is_ok() {
