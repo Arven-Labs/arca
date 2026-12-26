@@ -2,6 +2,14 @@
 
 Mais recente no topo.
 
+### 2026-12-26 — Sessão 241 (individual, subida do `rev` no Warden, warden#927; P-55 aberto)
+
+- **Pedido**: a abertura recomendou subir o `rev` no Warden e tratar o teto de objetos; o dono aprovou o plano.
+- **Feito**: no Warden (warden#927) o `rev` vai a `82799ab` e o laço do `pull` trata `object_limit_reached`. Aqui, só registro: P-55, o travamento que a arca#870 pode causar, e por que o Warden parou antes dela. A frase do P-45 "o Warden não conhece `object_limit_reached`" deixa de valer quando o warden#927 entrar.
+- **Não verificado**: o travamento não foi reproduzido; nada compilado na VM.
+- **Produto da vez (anchor):** nada.
+- **Próximo**: P-55 é decisão do dono (§4); não li o resto do P-45 inteiro.
+
 ### 2026-12-24 — Sessão 240 (individual, P-45 (B): `restore` em raiz de caminho absoluto ≥ 4096 bytes; arca#879)
 
 - **Pedido do dono (2026-12-24, chat):** "segue a reocmendação" na abertura (fatia do P-45 "restore em raiz/caminho ≥ 4 KiB") e "segue a reocmendação" no plano (opção A: seguir links em todo componente do caminho da raiz, inclusive o nome; links dentro da raiz continuam com `O_NOFOLLOW`). Sessão individual; área: caminho/arquivo do `restore` (revisada por `adversarial-reviewer` e `security-auditor`; não muda cripto/auth/schema/dinheiro).
