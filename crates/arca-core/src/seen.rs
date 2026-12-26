@@ -78,7 +78,7 @@ impl OldSeen {
         let parsed = fs::read(&file)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<OldFile>(&bytes).ok())
-            .filter(|f| f.version == OLD_VERSION && f.seen.len() <= old.cap);
+            .filter(|f| f.version == OLD_VERSION && f.seen.len() <= old.cap * 2);
         if let Some(parsed) = parsed {
             old.epochs = parsed.seen.iter().map(|e| (e.id.0, e.epoch)).collect();
         }
