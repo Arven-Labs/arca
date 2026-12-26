@@ -501,6 +501,7 @@ where
                 // depois dele não são copiados (custo aceito; os manifests já ficavam retidos
                 // por ele, `blob_gap`)
                 Ok(Fetched::Corrupt { read }) => {
+                    budget.rejected.lock().unwrap().insert(id, Reason::Forged);
                     report.corrupt.push(id);
                     if !spend(&mut spent_bytes, read, max_bytes) {
                         stop_at_limit(&mut report, kind, Limit::Bytes);
