@@ -50,7 +50,10 @@ impl RejectedCache {
     }
 
     pub(crate) fn get(&self, id: &ObjectId) -> Option<Reason> {
-        self.reasons.get(id).copied()
+        self.reasons
+            .iter()
+            .find(|(known, _)| known.hash == id.hash)
+            .map(|(_, reason)| *reason)
     }
 
     pub(crate) fn insert(&mut self, id: ObjectId, reason: Reason) {
