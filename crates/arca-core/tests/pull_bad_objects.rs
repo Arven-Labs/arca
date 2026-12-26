@@ -14,7 +14,8 @@
 //! quando o erro vem depois de leitura parcial), `Err(StoreError::Corrupt)` de backend de
 //! terceiros, o objeto que não coube (já foi lido; cada fase passa do seu orçamento por no máximo
 //! um objeto, e a rodada com os manifests retidos tem gravação e classificação com um orçamento
-//! de `max_bytes` cada) e a repetição entre rodadas (a seguinte lê de novo o mesmo lixo).
+//! de `max_bytes` cada) e a repetição entre rodadas (a seguinte lê de novo o corrompido; o
+//! forjado e o malformado o mesmo `Engine` não lê de novo, P-56).
 
 use arca_core::backend::Backend;
 use arca_core::disk::DiskStore;

@@ -11,7 +11,7 @@ use crate::backend::Backend;
 use crate::engine::ForeignEpoch;
 use crate::envelope::Header;
 use crate::object::{ObjectId, ObjectKind};
-use crate::seen::Seen;
+use crate::seen::{Reason, Rejected, Seen};
 use crate::store::{verified_fetch, BlobStore, Fetched, StoreError};
 use std::collections::HashSet;
 use std::io;
@@ -46,12 +46,14 @@ pub struct ReplicateReport {
     /// trocado): nunca gravados. Não retêm os manifests por si (nenhum manifest legítimo cita
     /// lixo), mas os bytes lidos gastam o teto de bytes da rodada (`byte_limit_reached`), como
     /// qualquer objeto descartado (P-45). **Não detecta** cabeçalho forjado com corpo aleatório:
-    /// isso é do `Engine::pull` (P-32).
+    /// isso é do `Engine::pull` (P-32). O `Engine::pull` não baixa de novo o que já rejeitou
+    /// (P-56): o id volta aqui sem ter sido lido nesta rodada.
     pub malformed: Vec<ObjectId>,
     /// Manifests com envelope válido que o filtro da chamada recusou (em `Engine::pull`: não
     /// abrem com a chave da época do dispositivo, ou seja, forjados ou de outro Vault): nunca
     /// gravados, e não retêm os demais manifests por si; os bytes lidos gastam o teto de bytes
     /// da rodada (P-45). O `replicate` cru e o `Engine::push` não filtram e deixam isto vazio.
+    /// Como em `malformed`, o já rejeitado pelo mesmo `Engine` volta aqui sem ser lido.
     pub forged: Vec<ObjectId>,
     /// `true` se algum manifest deixou de ser gravado por causa de blob ou de teto de bytes ou
     /// de objetos. **Não** liga para o manifest que a origem listou e não entregou: esse só entra
@@ -79,7 +81,10 @@ pub struct ReplicateReport {
     /// o primeiro é lido antes da conferência do orçamento). Um backend hostil que controla a
     /// ordem e o tamanho da lista pode deixá-la arbitrariamente pequena. O `Engine` que dura
     /// avança: o que já foi julgado sai da lista (`foreign_seen` e `Budget::judged`, com teto
-    /// cada um). **`Ok` com isto ligado não é sucesso**, como em `manifests_withheld`.
+    /// cada um). Na fase de gravação, o forjado e o malformado que o mesmo `Engine` já rejeitou
+    /// não são lidos de novo (até 65.536; cheio, para de anotar), então não gastam o teto. O
+    /// **corrompido** é lido em toda rodada. **`Ok` com isto ligado não é sucesso**, como em
+    /// `manifests_withheld`.
     ///
     /// O teto limita o que é **lido** da origem: o gravado no destino, o **blob corrompido** e
     /// os objetos **lidos e descartados** na fase de gravação (`malformed`, manifest forjado,
@@ -228,9 +233,11 @@ pub(crate) async fn replicate_limited<A: BlobStore, B: BlobStore>(
     max_bytes: u64,
 ) -> Result<ReplicateReport, StoreError> {
     let judged = Mutex::new(Seen::new(0));
+    let rejected = Mutex::new(Rejected::new(0));
     let budget = Budget {
         max_bytes,
         max_objects: usize::MAX,
+        rejected: &rejected,
         judged: &judged,
         start: StartAt::Zero,
     };
@@ -259,9 +266,11 @@ pub(crate) struct Budget<'a> {
     /// aceitos ou forjados, ou malformados): o veredito depende só dos bytes (o id é o hash) e das
     /// chaves do `Engine`, então não muda. Só memória, com teto (`MAX_SEEN`; passou dele, esquece o
     /// mais antigo). Um `Engine` novo, como o do `begin_epoch`, nasce com ele vazio. Só a leitura
-    /// para classificar o consulta: a fase de gravação continua baixando de novo um forjado, como
-    /// antes.
+    /// para classificar o consulta; a fase de gravação usa o `rejected`.
     pub(crate) judged: &'a Mutex<Seen>,
+    /// O que a fase de gravação já rejeitou: não é baixado de novo, mas continua listado em
+    /// `forged` ou `malformed` (P-56). Só a fase de gravação o consulta e o preenche.
+    pub(crate) rejected: &'a Mutex<Rejected>,
     /// Por onde a leitura para classificar começa na lista (ver `classify_foreign`).
     pub(crate) start: StartAt,
 }
@@ -356,8 +365,10 @@ pub(crate) enum Verdict {
 /// retidos e `classify_foreign` ligado (`Engine::pull`), os que o destino não tem são lidos só
 /// para classificar épocas (`classify_foreign`), com um orçamento de leitura próprio, também de
 /// `max_bytes`, e o que já foi julgado não é lido de novo (`Budget::judged`). O objeto que não
-/// coube já foi lido da origem: a próxima rodada o lê de novo. Os outros limites conhecidos
-/// estão em `ReplicateReport::byte_limit_reached`.
+/// coube já foi lido da origem: a próxima rodada o lê de novo, salvo se foi rejeitado como
+/// forjado ou malformado (`budget.rejected`: anotado no ponto da rejeição, listado sem ler nas
+/// rodadas seguintes, P-56). Os outros limites conhecidos estão em
+/// `ReplicateReport::byte_limit_reached`.
 ///
 /// O teto de objetos (`budget.max_objects`) gasta **um por objeto gravado** (blob ou manifest) e
 /// **um por blob corrompido** lido, independente do teto de bytes: o que o destino já tinha, o
@@ -420,18 +431,35 @@ where
             if kind == ObjectKind::Manifest && (policy.known)(&id) {
                 continue;
             }
+            // já rejeitado por este `Engine`: não baixa nem gasta, mas continua no relatório
+            let reason = budget.rejected.lock().unwrap().get(&id);
+            if let Some(reason) = reason {
+                match reason {
+                    Reason::Forged => report.forged.push(id),
+                    Reason::Malformed => report.malformed.push(id),
+                }
+                continue;
+            }
             match verified_fetch(from, &id).await {
                 Ok(Fetched::Bytes(bytes)) => {
                     let len = bytes.len() as u64;
                     // o cabeçalho é em claro: dá para barrar lixo sem chave. Um cabeçalho
                     // forjado com corpo aleatório só o `classify` (com chave) barra.
+                    // anotado já aqui, antes do teto: o que encerra a rodada também não volta,
+                    // e uma rodada que abortar depois não o esquece
                     let discarded = if !is_envelope_of(kind, &bytes) {
+                        budget
+                            .rejected
+                            .lock()
+                            .unwrap()
+                            .insert(id, Reason::Malformed);
                         report.malformed.push(id);
                         true
                     } else if kind == ObjectKind::Manifest {
                         match (policy.classify)(&bytes) {
                             Verdict::Accept => false,
                             Verdict::Forged => {
+                                budget.rejected.lock().unwrap().insert(id, Reason::Forged);
                                 report.forged.push(id);
                                 true
                             }
@@ -1311,9 +1339,11 @@ mod tests {
         max_objects: usize,
     ) -> ReplicateReport {
         let judged = Mutex::new(Seen::new(16));
+        let rejected = Mutex::new(Rejected::new(16));
         let budget = Budget {
             max_bytes,
             max_objects,
+            rejected: &rejected,
             judged: &judged,
             start: StartAt::Zero,
         };
@@ -2812,7 +2842,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_second_pull_copies_nothing_and_the_forged_one_is_tested_again() {
+    async fn a_second_pull_copies_nothing_and_still_lists_the_forged_one() {
         let tmp = TempDir::new();
         let remote = disk(&tmp, "remoto");
         let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
@@ -4815,6 +4845,28 @@ mod tests {
 
         assert_eq!(report.malformed, vec![as_blob], "{report:?}");
         assert_eq!(b.local.has(&base).await, Ok(true), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn what_does_not_fit_in_the_rejected_cache_is_read_and_listed_again() {
+        let tmp = TempDir::new();
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", false));
+        let remote = disk(&tmp, "remoto");
+        publish_base(&a, &remote).await;
+        let forged = [
+            object(ObjectKind::Manifest, b"forjado um"),
+            object(ObjectKind::Manifest, b"forjado dois"),
+        ];
+        put_all(&remote, &forged).await;
+        let ids = vec![forged[0].0, forged[1].0];
+        let source = Refuser::new(remote, ids.clone(), None);
+        let engine = b.engine.with_rejected_cap(1);
+
+        engine.pull(&source).await.unwrap();
+        let report = engine.pull(&source).await.unwrap();
+
+        assert_eq!(report.forged, ids, "{report:?}");
+        assert_eq!(source.gets(), [ids[0], ids[1], ids[1]], "{report:?}");
     }
 
     #[tokio::test]

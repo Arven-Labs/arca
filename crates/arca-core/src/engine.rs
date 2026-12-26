@@ -30,7 +30,7 @@ use crate::replicate::{
     Verdict, MAX_PULL_BYTES, MAX_PULL_OBJECTS, MAX_PUSH_BYTES,
 };
 use crate::scan::{scan_class_with, Candidate, ScanFilter, Skipped, MAX_FILE_BYTES};
-use crate::seen::{OldSeen, Seen, MAX_OLD, MAX_SEEN};
+use crate::seen::{OldSeen, Rejected, Seen, MAX_OLD, MAX_REJECTED, MAX_SEEN};
 use crate::state::{descends, satisfied, DeviceState};
 use crate::store::{verified_get, BlobStore, StoreError};
 use crate::FORMAT_VERSION;
@@ -483,6 +483,9 @@ pub struct Engine<S> {
     /// de novo (ver `replicate::Budget`). O veredito depende dos bytes e das chaves, que um
     /// `Engine` não troca: o `begin_epoch` cria um `Engine` novo, com isto vazio.
     judged_seen: Mutex<Seen>,
+    /// O que a fase de gravação do `pull` já rejeitou, para não baixar de novo (P-56; só
+    /// memória, ver `seen::Rejected`).
+    rejected_seen: Mutex<Rejected>,
     /// Teto de bytes de uma rodada de `pull` (`MAX_PULL_BYTES`); só os testes o baixam.
     pub(crate) pull_max_bytes: u64,
     /// Teto de objetos de uma rodada de `pull` (`MAX_PULL_OBJECTS`, palpite não medido); só os
@@ -525,12 +528,20 @@ impl<S: BlobStore> Engine<S> {
             foreign_memory: Mutex::new(ForeignAcks::default()),
             foreign_seen: Mutex::new(Seen::new(MAX_SEEN)),
             judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
+            rejected_seen: Mutex::new(Rejected::new(MAX_REJECTED)),
             pull_max_bytes: MAX_PULL_BYTES,
             pull_max_objects: MAX_PULL_OBJECTS,
             pull_start: StartAt::Random,
             push_max_bytes: MAX_PUSH_BYTES,
             opened: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Teto do cache de rejeitados (os testes não podem publicar `MAX_REJECTED` objetos).
+    #[cfg(test)]
+    pub(crate) fn with_rejected_cap(mut self, cap: usize) -> Engine<S> {
+        self.rejected_seen = Mutex::new(Rejected::new(cap));
+        self
     }
 
     /// Fixa por onde a classificação do `pull` começa (os testes não podem depender do acaso).
@@ -980,6 +991,10 @@ impl<S: BlobStore> Engine<S> {
     /// termina em `Ok` anota: a que aborta (recusa da origem, `list` ou `put` com erro) esquece o
     /// que leu. Falha ao gravar o arquivo é ignorada. Manifest forjado, malformado e de época mais
     /// nova não entram.
+    ///
+    /// **Rejeitados (P-56):** o forjado e o malformado são lembrados na memória deste `Engine`,
+    /// mesmo numa rodada que aborta, e não são baixados de novo; continuam em `forged` e
+    /// `malformed`.
     pub async fn pull<R: BlobStore>(&self, remote: &R) -> Result<ReplicateReport, EngineError> {
         // a trava do estado cobre a leitura, a rodada e a gravação da pendência (ADR 0018)
         let _state_lock = self.lock_state().await?;
@@ -1017,6 +1032,7 @@ impl<S: BlobStore> Engine<S> {
                 max_bytes: self.pull_max_bytes,
                 max_objects: self.pull_max_objects,
                 judged: &self.judged_seen,
+                rejected: &self.rejected_seen,
                 start: self.pull_start,
             },
         )
@@ -1708,6 +1724,7 @@ impl<S: BlobStore> Engine<S> {
             foreign_memory: Mutex::new(ForeignAcks::default()),
             foreign_seen: Mutex::new(Seen::new(MAX_SEEN)),
             judged_seen: Mutex::new(Seen::new(MAX_SEEN)),
+            rejected_seen: Mutex::new(Rejected::new(MAX_REJECTED)),
             pull_max_bytes: self.pull_max_bytes,
             pull_max_objects: self.pull_max_objects,
             pull_start: self.pull_start,
