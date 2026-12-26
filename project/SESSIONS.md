@@ -2,6 +2,19 @@
 
 Mais recente no topo.
 
+### 2026-12-26 — Sessão 243 (individual, P-56 item 3: o mesmo `Engine` não relê o que já rejeitou; arca#905)
+
+- **Pedido**: ao planejar a subida do `rev` no Warden (P228), o `security-auditor` achou que a arca#870 criaria lá um travamento por forjado e malformado; o dono escolheu **arrumar a arca primeiro** e aprovou o plano.
+- **Feito**: `RejectedCache` (`seen.rs`), por tipo e hash, anotado no ponto da rejeição; a fase de gravação não baixa o rejeitado e continua listando; `push` usa teto 0. Docstrings, spec, T31 e P-56.
+- **Rodada vermelha** (`6efab0f`, run 51995397014): 5 caíram por asserção (os três de travamento, `a_round_that_aborts...` e `a_good_manifest_cut...`). Os demais testes novos passaram de primeira (guardas); o do teto do cache e o unitário entraram com a implementação.
+- **CI**: `d4d4dda` vermelho (o tipo novo tinha o nome do `Rejected` que já existe); `e8c040d` verde (run 51996755198).
+- **Revisão do diff** (`e8c040d`): `security-auditor` sem achado crítico, alto ou médio; `adversarial-reviewer` sem crítico, 1 importante (a docstring do `pull` prometia não reler o rejeitado, mas a classificação relê com os manifests retidos): **corrigido só no texto**, como o plano previa. Entrou o teste do `Engine` do `begin_epoch`, sem rodada vermelha.
+- **Além do plano** (mudança minha, reversível): o rejeitado vale também numa rodada que termina em `Err`, por pedido do auditor no plano.
+- **O teste do `push`** prova que ele não usa o cache do `Engine`, não que o teto dele é 0.
+- **Não verificado**: nada compilado na VM; tempo e memória com o cache cheio; hub real; Warden com o `rev` novo.
+- **Produto da vez (anchor):** nada.
+- **Próximo**: no Warden, o P228 (subir o `rev`), com os achados do auditor sobre o plano anterior.
+
 ### 2026-12-26 — Sessão 242 (individual, P-55: `<estado>.seen` lembra os manifests de época antiga; arca#892)
 
 - **Pedido**: a abertura recomendou o P-55 pela opção A (lembrar os ids entre `Engine`s); o dono aprovou o plano (plan mode) e, depois da leitura do auditor, escolheu que a **falha de gravação do arquivo é ignorada** (o plano dizia `Err`).

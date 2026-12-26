@@ -6,9 +6,10 @@
 //!
 //! **Custo aceito** (fixado por `a_corrupt_blob_prefix_over_the_limit_keeps_good_blobs_out` e
 //! `discarded_objects_spend_the_round_byte_limit_and_end_the_round`): um lixo persistente cuja
-//! soma passa do teto impede a gravação dos objetos bons listados depois dele, em toda rodada
-//! enquanto o hub o servir assim; os manifests já estavam retidos por qualquer blob pulado ou
-//! pelo próprio teto.
+//! soma passa do teto impede a gravação dos objetos bons listados depois dele naquela rodada
+//! (o corrompido, em toda rodada enquanto o hub o servir assim; o forjado e o malformado, até o
+//! mesmo `Engine` os ter rejeitado, P-56); os manifests já estavam retidos por qualquer blob
+//! pulado ou pelo próprio teto.
 //!
 //! O que o teto **não** cobre: `missing` e `unreadable` (não há contagem de bytes, inclusive
 //! quando o erro vem depois de leitura parcial), `Err(StoreError::Corrupt)` de backend de

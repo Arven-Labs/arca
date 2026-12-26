@@ -992,9 +992,11 @@ impl<S: BlobStore> Engine<S> {
     /// que leu. Falha ao gravar o arquivo é ignorada. Manifest forjado, malformado e de época mais
     /// nova não entram.
     ///
-    /// **Rejeitados (P-56):** o forjado e o malformado são lembrados na memória deste `Engine`,
-    /// mesmo numa rodada que aborta, e não são baixados de novo; continuam em `forged` e
-    /// `malformed`.
+    /// **Rejeitados (P-56):** o forjado e o malformado são lembrados na memória deste `Engine`
+    /// (até `seen::MAX_REJECTED`; cheio, para de anotar), mesmo numa rodada que aborta, e a fase
+    /// de gravação não os baixa de novo: lista-os em `forged` e `malformed` quando chega a eles.
+    /// Com os manifests retidos, a leitura para classificar não consulta essa memória: pode
+    /// ler o rejeitado outra vez, e ela não acusa forjado.
     pub async fn pull<R: BlobStore>(&self, remote: &R) -> Result<ReplicateReport, EngineError> {
         // a trava do estado cobre a leitura, a rodada e a gravação da pendência (ADR 0018)
         let _state_lock = self.lock_state().await?;

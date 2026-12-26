@@ -46,14 +46,14 @@ pub struct ReplicateReport {
     /// trocado): nunca gravados. Não retêm os manifests por si (nenhum manifest legítimo cita
     /// lixo), mas os bytes lidos gastam o teto de bytes da rodada (`byte_limit_reached`), como
     /// qualquer objeto descartado (P-45). **Não detecta** cabeçalho forjado com corpo aleatório:
-    /// isso é do `Engine::pull` (P-32). O `Engine::pull` não baixa de novo o que já rejeitou
-    /// (P-56): o id volta aqui sem ter sido lido nesta rodada.
+    /// isso é do `Engine::pull` (P-32). No `Engine::pull`, o que o mesmo `Engine` já rejeitou e
+    /// lembra pode voltar aqui sem ter sido lido nesta rodada (P-56).
     pub malformed: Vec<ObjectId>,
     /// Manifests com envelope válido que o filtro da chamada recusou (em `Engine::pull`: não
     /// abrem com a chave da época do dispositivo, ou seja, forjados ou de outro Vault): nunca
     /// gravados, e não retêm os demais manifests por si; os bytes lidos gastam o teto de bytes
     /// da rodada (P-45). O `replicate` cru e o `Engine::push` não filtram e deixam isto vazio.
-    /// Como em `malformed`, o já rejeitado pelo mesmo `Engine` volta aqui sem ser lido.
+    /// Como em `malformed`, o lembrado pode voltar aqui sem ter sido lido.
     pub forged: Vec<ObjectId>,
     /// `true` se algum manifest deixou de ser gravado por causa de blob ou de teto de bytes ou
     /// de objetos. **Não** liga para o manifest que a origem listou e não entregou: esse só entra
@@ -4884,6 +4884,33 @@ mod tests {
         let report = other.pull(&source).await.unwrap();
 
         assert_eq!(source.gets(), vec![forged.0], "{report:?}");
+    }
+
+    /// O `Engine` que o `begin_epoch` devolve nasce com o cache vazio e o usa: o forjado da
+    /// época velha volta como de outra época, e o da nova é baixado uma vez só.
+    #[tokio::test]
+    async fn the_engine_of_a_new_epoch_starts_with_an_empty_rejected_cache_and_uses_it() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let a = Device::new(&tmp, "a", true);
+        publish_base(&a, &remote).await;
+        let old = forged_manifest();
+        remote.put(&old.0, &old.1).await.unwrap();
+        let report = a.engine.pull(&remote).await.unwrap();
+        assert_eq!(report.forged, vec![old.0], "{report:?}");
+
+        let new_key = VaultKey::from_bytes([4u8; 32]);
+        let (next, _) = a.engine.begin_epoch(&new_key, &a.roots, 5).await.unwrap();
+        let new = header_of_epoch(2, b"forjado da epoca nova");
+        remote.put(&new.0, &new.1).await.unwrap();
+        let source = Refuser::new(remote, vec![old.0, new.0], None);
+        let first = next.pull(&source).await.unwrap();
+        let second = next.pull(&source).await.unwrap();
+
+        assert_eq!(first.forged, vec![new.0], "{first:?}");
+        assert_eq!(first.foreign_epochs, vec![at(1, &old)], "{first:?}");
+        assert_eq!(second.forged, vec![new.0], "{second:?}");
+        assert_eq!(source.gets(), [old.0, new.0]);
     }
 
     #[tokio::test]

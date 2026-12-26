@@ -33,7 +33,9 @@ pub(crate) enum Reason {
 /// dos bytes e as chaves de um `Engine` não mudam, então o veredito não muda. A chave é o
 /// `ObjectId` inteiro: os mesmos bytes podem ser lixo como blob e bons como manifest. Só memória.
 /// Cheio, **para de anotar**: expulsar o mais antigo, com a lista da origem em ordem fixa,
-/// recomeçaria o ciclo. Quem escreve na origem o enche com poucos MB, e um `Engine` novo recomeça.
+/// recomeçaria o ciclo. Quem escreve na origem o enche com poucos MB, e o que não cabe volta a
+/// gastar o teto. Um `Engine` novo nasce vazio e, com a mesma lista, enche igual: a saída é limpar
+/// a origem.
 pub(crate) struct RejectedCache {
     cap: usize,
     reasons: HashMap<ObjectId, Reason>,

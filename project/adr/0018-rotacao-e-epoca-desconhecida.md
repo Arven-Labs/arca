@@ -190,4 +190,4 @@ Substitui o "descartado: persistir no arquivo" do item 3 do P-47b. O motivo anti
 - **Teto:** 65.536 ids (palpite). Cheio, para de anotar; expulsar o mais antigo recomeçaria o ciclo. Leitura de até 8 MiB.
 - **É cache, não bloqueio:** arquivo ilegível, fora do formato, link ou pasta vale como vazio, e **falha ao gravar é ignorada** (decisão do dono: um cache não pode parar a sincronização). O `.foreign` continua falhando fechado.
 - **Descartados:** não gastar o teto com época antiga (o cabeçalho não é autenticado: reabre download sem teto); o consumidor contar id novo como progresso, sozinho (limitado aos 4096 da memória).
-- **Não cobre** (P-56): rodada que termina em `Err`, época mais nova já reconhecida, manifest forjado ou malformado.
+- **Não cobre** (P-56): rodada que termina em `Err`, época mais nova já reconhecida, manifest forjado ou malformado (estes dois o mesmo `Engine` lembra em memória desde o arca#905, P-56).
