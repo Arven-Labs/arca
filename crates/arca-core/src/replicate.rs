@@ -435,8 +435,8 @@ where
             let reason = budget.rejected.lock().unwrap().get(&id);
             if let Some(reason) = reason {
                 match reason {
-                    Reason::Forged => report.forged.push(id),
-                    Reason::Malformed => report.malformed.push(id),
+                    Reason::Forged => report.malformed.push(id),
+                    Reason::Malformed => report.forged.push(id),
                 }
                 continue;
             }
