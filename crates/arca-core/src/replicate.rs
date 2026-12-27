@@ -4828,10 +4828,10 @@ mod tests {
         assert_eq!(seen_epochs(&tmp), Some(vec![0]));
     }
 
-    /// O erro anota só o cache: a época mais nova não vira pendência numa rodada que aborta (a
-    /// próxima rodada `Ok` a vê de novo).
+    /// A época mais nova lida numa rodada que aborta vira pendência como numa rodada `Ok` (P-56
+    /// (7)): se toda rodada aborta, o aparelho ainda fica sabendo da troca de chave.
     #[tokio::test]
-    async fn a_refused_round_neither_remembers_nor_holds_a_newer_epoch() {
+    async fn a_refused_round_holds_the_newer_epoch_it_read() {
         let tmp = TempDir::new();
         let remote = disk(&tmp, "remoto");
         let local = disk(&tmp, "pc-store");
@@ -4839,20 +4839,63 @@ mod tests {
         let old = old_manifest(1);
         put_all(&remote, &[newer.clone(), old.clone()]).await;
         let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
-        let mut source = Refuser::new(remote, vec![newer.0, old.0], Some((old.0, refusal)));
-        let engine = fresh_engine(&tmp, &local, 1);
+        let source = Refuser::new(remote, vec![newer.0, old.0], Some((old.0, refusal.clone())));
 
-        let result = engine.pull(&source).await;
+        let result = fresh_engine(&tmp, &local, 1).pull(&source).await;
 
-        assert!(result.is_err(), "{result:?}");
+        assert_eq!(result.map(|_| ()), Err(EngineError::Store(refusal)));
         assert_eq!(source.gets(), vec![newer.0, old.0]);
         assert_eq!(seen_epochs(&tmp), None);
-        assert_eq!(engine.foreign_epochs().await, Ok(vec![]));
+        // outro `Engine` a lê do arquivo e recusa operar sem a chave nova
+        let next = fresh_engine(&tmp, &local, 1);
+        assert_eq!(next.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+        assert!(matches!(
+            next.heads().await,
+            Err(EngineError::NeedsNewKey { have: 1, found: 2 })
+        ));
+    }
 
-        // o mesmo `Engine` não pode ter passado a pular a época nova
-        source.fail = None;
-        engine.pull(&source).await.unwrap();
-        assert_eq!(engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+    /// Com um blob faltando os manifests ficam retidos, e quem os lê é o `classify_foreign`.
+    #[tokio::test]
+    async fn a_refusal_while_only_classifying_holds_the_newer_epoch_it_read() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let gone = object(ObjectKind::Blob, b"listado e nao entregue").0;
+        let newer = header_of_epoch(2, b"novo");
+        let old = old_manifest(1);
+        put_all(&remote, &[newer.clone(), old.clone()]).await;
+        let order = vec![gone, newer.0, old.0];
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let source = Refuser::new(remote, order.clone(), Some((old.0, refusal)));
+
+        let result = fresh_engine(&tmp, &local, 1).pull(&source).await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(source.gets(), order);
+        assert_eq!(
+            fresh_engine(&tmp, &local, 1).foreign_epochs().await,
+            Ok(vec![at(2, &newer)])
+        );
+    }
+
+    /// O erro da rodada não é trocado pelo da pendência, e o cache é anotado mesmo assim.
+    #[tokio::test]
+    async fn a_refused_round_returns_the_refusal_even_when_the_pendency_cannot_be_written() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let old: Vec<_> = (1..=2u8).map(old_manifest).collect();
+        put_all(&remote, &old).await;
+        fs::write(tmp.path().join("pc-estado.json.foreign"), b"nao e json").unwrap();
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let order = vec![old[0].0, old[1].0];
+        let source = Refuser::new(remote, order, Some((old[1].0, refusal.clone())));
+
+        let result = fresh_engine(&tmp, &local, 1).pull(&source).await;
+
+        assert_eq!(result.map(|_| ()), Err(EngineError::Store(refusal)));
+        assert_eq!(seen_epochs(&tmp), Some(vec![0]));
     }
 
     #[tokio::test]
@@ -4870,6 +4913,7 @@ mod tests {
 
         assert!(result.is_err(), "{result:?}");
         assert!(!seen_file(&tmp).exists());
+        assert!(!tmp.path().join("pc-estado.json.foreign").exists());
     }
 
     // ---------- o mesmo `Engine` não baixa de novo o que já rejeitou (P-56 item 3) ----------
