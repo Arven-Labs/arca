@@ -552,6 +552,7 @@ where
                 Err(StoreError::Corrupt) => report.corrupt.push(id),
                 // recusa sistêmica da origem não é daquele objeto: para a rodada (P-53 (d))
                 Err(e @ StoreError::Unavailable(_)) if refusal_aborts(&e, policy.origin) => {
+                    report.foreign_epochs.clear();
                     return Err(e);
                 }
                 // falha ao ler UM objeto da origem não trava o lote; erro do destino aborta
