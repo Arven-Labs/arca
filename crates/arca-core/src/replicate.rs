@@ -142,7 +142,9 @@ pub struct ReplicateReport {
     /// rodada (P-45). O `replicate` cru e o `Engine::push` não classificam (`classify_foreign` é
     /// falso no push) e deixam isto vazio. No `Engine::pull`, um já lembrado não volta a aparecer:
     /// pelo mesmo `Engine` e, se de época antiga e com `with_state`, por um novo (P-55). Um antigo
-    /// lido numa rodada que abortou é lembrado **sem ter aparecido em relatório nenhum** (P-56).
+    /// lido numa rodada que abortou é lembrado **sem ter aparecido em relatório nenhum** (P-56);
+    /// o de época mais nova também, pelo mesmo `Engine`, e quem precisa saber dele lê
+    /// `Engine::foreign_epochs`, não o relatório.
     pub foreign_epochs: Vec<ForeignEpoch>,
 }
 
@@ -396,8 +398,8 @@ where
 }
 
 /// Como `replicate_budgeted`, mas o relatório volta também quando a rodada aborta: o que foi
-/// acumulado até o erro (sem ordenar `foreign_epochs`). `Engine::pull` anota no `<estado>.seen`
-/// o que já tinha lido (P-56).
+/// acumulado até o erro (sem ordenar `foreign_epochs`). `Engine::pull` anota o que já tinha
+/// lido: a pendência de época mais nova e o `<estado>.seen` (P-56).
 pub(crate) async fn replicate_partial<A: BlobStore, B: BlobStore, K, C>(
     from: &A,
     to: &B,
