@@ -141,7 +141,8 @@ pub struct ReplicateReport {
     /// Em ordem `(época, hash)`. Os bytes lidos na fase de gravação gastam o teto de bytes da
     /// rodada (P-45). O `replicate` cru e o `Engine::push` não classificam (`classify_foreign` é
     /// falso no push) e deixam isto vazio. No `Engine::pull`, um já lembrado não volta a aparecer:
-    /// pelo mesmo `Engine` e, se de época antiga e com `with_state`, por um novo (P-55).
+    /// pelo mesmo `Engine` e, se de época antiga e com `with_state`, por um novo (P-55). Um antigo
+    /// lido numa rodada que abortou é lembrado **sem ter aparecido em relatório nenhum** (P-56).
     pub foreign_epochs: Vec<ForeignEpoch>,
 }
 
@@ -346,7 +347,8 @@ pub(crate) enum Verdict {
 
 /// Como `replicate`, mas só grava um manifest que `classify` aceitar. `known(id)` diz que o id
 /// já foi classificado antes como de outra época (cache negativo): nem é baixado de novo.
-/// `Engine::pull` usa isto com a chave do dispositivo (P-32, P-47b), com a classificação de
+/// `Engine::pull` usa `replicate_partial`, que tem as mesmas regras, com a chave do dispositivo
+/// (P-32, P-47b), com a classificação de
 /// épocas e com o teto de bytes da rodada (`budget.max_bytes`, `MAX_PULL_BYTES`); o
 /// `Engine::push` (`replicate_limited`) usa a mesma função com `Origin::Local`, sem classificação
 /// (`SourcePolicy::classify_foreign`) e com o teto dele (`MAX_PUSH_BYTES`). Os testes usam um

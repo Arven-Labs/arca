@@ -968,7 +968,8 @@ impl<S: BlobStore> Engine<S> {
     /// mesmo `Engine` continua a gravação de onde a rodada parou (ela é idempotente). A
     /// classificação **não tem garantia de progresso**: começa num ponto aleatório da lista,
     /// então cada rodada tem alguma chance de chegar à época nova (o Warden cria um `Engine` por
-    /// ciclo). O mesmo `Engine` lembra o que já leu, em memória e com teto; entre `Engine`s, com
+    /// ciclo). O mesmo `Engine` lembra, em memória e com teto, o que julgou e, das rodadas que
+    /// terminam em `Ok`, o que viu de outra época; entre `Engine`s, com
     /// `with_state`, só os de época **antiga** são lembrados (`<estado>.seen`, P-55). Com
     /// `k` manifests cabendo no orçamento (`k >= 1`) e `n` na lista, a chance por rodada de um
     /// `Engine` novo é cerca de `k / n`, e um backend hostil que controla a ordem e o tamanho da
@@ -987,12 +988,13 @@ impl<S: BlobStore> Engine<S> {
     ///
     /// **Histórico de chave antiga entre `Engine`s (P-55):** com `with_state`, os ids de época
     /// menor que a da chave vão para `<estado>.seen` (até 65.536; cheio, para de anotar) e os
-    /// anotados não são baixados de novo. A rodada que aborta na recusa da origem ou no `put` do
-    /// destino **também anota** o que já tinha lido (P-56), e devolve o mesmo erro; os ids aí
-    /// anotados não saem em relatório nenhum, e a época mais nova vista na mesma rodada **não**
-    /// vira pendência. Não anotam: a rodada cancelada (o future solto), a que falha ao gravar a
-    /// pendência e o `Engine` sem `with_state`. Falha ao gravar o arquivo é ignorada. Manifest
-    /// forjado, malformado e de época mais nova não entram.
+    /// anotados não são baixados de novo. A rodada que aborta depois de ler algum manifest (recusa
+    /// ou outro erro da origem, `put` do destino) **também anota** o que já tinha lido (P-56), e
+    /// devolve o mesmo erro; os ids aí anotados não saem em relatório nenhum, e a época mais nova
+    /// vista na mesma rodada **não** vira pendência. Não anotam: a rodada cancelada (o future
+    /// solto), a que falha ao ler ou gravar a pendência e o `Engine` sem `with_state`. Falha ao
+    /// gravar o arquivo é ignorada. Manifest forjado, malformado e de época mais nova não
+    /// entram.
     ///
     /// **Rejeitados (P-56):** o forjado e o malformado são lembrados na memória deste `Engine`
     /// (até `seen::MAX_REJECTED`; cheio, para de anotar), mesmo numa rodada que aborta, e a fase
@@ -1053,8 +1055,9 @@ impl<S: BlobStore> Engine<S> {
     }
 
     /// Anota no `<estado>.seen` os de época antiga (P-55). Só com `with_state`. **A falha de
-    /// gravação é ignorada** (decisão do dono): o `pull` segue, os ids ficam só na memória deste
-    /// `Engine`, e o histórico volta a gastar o teto no próximo, sem aviso próprio.
+    /// gravação é ignorada** (decisão do dono), sem aviso próprio: na rodada `Ok` o `pull` segue
+    /// e os ids ficam só na memória deste `Engine`; na que aborta, nada fica anotado. Nos dois
+    /// casos o histórico volta a gastar o teto num `Engine` novo.
     async fn note_old(&self, mut old: OldSeen, mine: u32, seen: &[ForeignEpoch]) {
         let Some(state) = self.state.clone() else {
             return;
