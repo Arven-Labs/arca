@@ -1045,6 +1045,7 @@ impl<S: BlobStore> Engine<S> {
         .await;
         if let Err(e) = round {
             // a rodada abortou: só o cache é anotado, o erro segue como veio (P-56)
+            let _ = self.note_foreign(mine, &report.foreign_epochs).await;
             self.note_old(old, mine, &report.foreign_epochs).await;
             return Err(e.into());
         }
