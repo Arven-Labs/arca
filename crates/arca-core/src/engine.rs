@@ -1087,6 +1087,9 @@ impl<S: BlobStore> Engine<S> {
     /// `pull` não grava mais o objeto); as menores e as já reconhecidas só entram no cache negativo. Um par
     /// que não coube no teto de pendências **não** entra no cache, para voltar na próxima rodada.
     async fn note_foreign(&self, mine: u32, seen: &[ForeignEpoch]) -> Result<(), EngineError> {
+        for f in seen {
+            self.foreign_seen.lock().unwrap().insert(f.id);
+        }
         let mut acks = self.load_acks().await?;
         let before = acks.clone();
         acks.drop_pending_up_to(mine);
