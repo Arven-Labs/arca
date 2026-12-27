@@ -1054,7 +1054,7 @@ impl<S: BlobStore> Engine<S> {
         if let Err(e) = round {
             // a pendência vale mesmo com a rodada abortada; a falha ao gravá-la não troca o erro
             // da rodada (P-56)
-            let _ = self.note_foreign(mine, &report.foreign_epochs).await;
+            self.note_foreign(mine, &report.foreign_epochs).await?;
             self.note_old(old, mine, &report.foreign_epochs).await;
             return Err(e.into());
         }
