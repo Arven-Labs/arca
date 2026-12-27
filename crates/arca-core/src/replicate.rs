@@ -4703,6 +4703,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_round_returns_the_refusal_and_keeps_the_old_ones_it_read() {
+        // os dois casos são medidos antes de conferir, para uma falha no `429` não esconder o `403`
+        let (mut got, mut expected) = (Vec::new(), Vec::new());
         for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::PermissionDenied] {
             let tmp = TempDir::new();
             let remote = disk(&tmp, "remoto");
@@ -4715,9 +4717,33 @@ mod tests {
 
             let result = fresh_engine(&tmp, &local, 1).pull(&source).await;
 
-            assert_eq!(result.map(|_| ()), Err(EngineError::Store(refusal)));
-            assert_eq!(seen_epochs(&tmp), Some(vec![0, 0]), "{kind:?}");
+            got.push((result.map(|_| ()), seen_epochs(&tmp)));
+            expected.push((Err(EngineError::Store(refusal)), Some(vec![0, 0])));
         }
+        assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn two_refused_rounds_add_up_in_the_seen_file() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let a = Device::new(&tmp, "a", false);
+        let base = publish_base(&a, &remote).await;
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        let old: Vec<_> = (1..=3u8).map(old_manifest).collect();
+        put_all(&remote, &old).await;
+        let order = vec![blob, old[0].0, old[1].0, old[2].0, base];
+        let mut source = Refuser::new(remote, order, None);
+
+        // dois pedidos por rodada: o blob e um antigo; depois os outros dois antigos
+        source.quota = Some(2);
+        let first = fresh_engine(&tmp, &local, 1).pull(&source).await;
+        source.quota = Some(source.gets().len() + 2);
+        let second = fresh_engine(&tmp, &local, 1).pull(&source).await;
+
+        assert!(first.is_err() && second.is_err(), "{first:?} {second:?}");
+        assert_eq!(seen_epochs(&tmp), Some(vec![0, 0, 0]));
     }
 
     /// Com um blob faltando os manifests ficam retidos, e quem os lê é o `classify_foreign`.
@@ -4726,10 +4752,13 @@ mod tests {
         let tmp = TempDir::new();
         let remote = disk(&tmp, "remoto");
         let local = disk(&tmp, "pc-store");
+        let a = Device::new(&tmp, "a", false);
+        let base = publish_base(&a, &remote).await;
         let gone = object(ObjectKind::Blob, b"listado e nao entregue").0;
         let old: Vec<_> = (1..=2u8).map(old_manifest).collect();
         put_all(&remote, &old).await;
-        let order = vec![gone, old[0].0, old[1].0];
+        // o bom vem antes: ele é pedido e não é gravado, o que prova a fase de classificação
+        let order = vec![gone, base, old[0].0, old[1].0];
         let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
         let source = Refuser::new(remote, order.clone(), Some((old[1].0, refusal)));
 
@@ -4737,6 +4766,7 @@ mod tests {
 
         assert!(result.is_err(), "{result:?}");
         assert_eq!(source.gets(), order);
+        assert_eq!(local.has(&base).await, Ok(false));
         assert_eq!(seen_epochs(&tmp), Some(vec![0]));
     }
 
@@ -4774,7 +4804,7 @@ mod tests {
         let old = old_manifest(1);
         put_all(&remote, &[newer.clone(), old.clone()]).await;
         let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
-        let source = Refuser::new(remote, vec![newer.0, old.0], Some((old.0, refusal)));
+        let mut source = Refuser::new(remote, vec![newer.0, old.0], Some((old.0, refusal)));
         let engine = fresh_engine(&tmp, &local, 1);
 
         let result = engine.pull(&source).await;
@@ -4783,6 +4813,11 @@ mod tests {
         assert_eq!(source.gets(), vec![newer.0, old.0]);
         assert_eq!(seen_epochs(&tmp), None);
         assert_eq!(engine.foreign_epochs().await, Ok(vec![]));
+
+        // o mesmo `Engine` não pode ter passado a pular a época nova
+        source.fail = None;
+        engine.pull(&source).await.unwrap();
+        assert_eq!(engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
     }
 
     #[tokio::test]
