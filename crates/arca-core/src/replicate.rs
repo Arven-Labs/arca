@@ -142,7 +142,9 @@ pub struct ReplicateReport {
     /// rodada (P-45). O `replicate` cru e o `Engine::push` não classificam (`classify_foreign` é
     /// falso no push) e deixam isto vazio. No `Engine::pull`, um já lembrado não volta a aparecer:
     /// pelo mesmo `Engine` e, se de época antiga e com `with_state`, por um novo (P-55). Um antigo
-    /// lido numa rodada que abortou é lembrado **sem ter aparecido em relatório nenhum** (P-56).
+    /// lido numa rodada que abortou é lembrado **sem ter aparecido em relatório nenhum** (P-56);
+    /// o de época mais nova também, pelo mesmo `Engine`, e quem precisa saber dele lê
+    /// `Engine::foreign_epochs`, não o relatório.
     pub foreign_epochs: Vec<ForeignEpoch>,
 }
 
@@ -396,8 +398,8 @@ where
 }
 
 /// Como `replicate_budgeted`, mas o relatório volta também quando a rodada aborta: o que foi
-/// acumulado até o erro (sem ordenar `foreign_epochs`). `Engine::pull` anota no `<estado>.seen`
-/// o que já tinha lido (P-56).
+/// acumulado até o erro (sem ordenar `foreign_epochs`). `Engine::pull` anota o que já tinha
+/// lido: a pendência de época mais nova e o `<estado>.seen` (P-56).
 pub(crate) async fn replicate_partial<A: BlobStore, B: BlobStore, K, C>(
     from: &A,
     to: &B,
@@ -4828,10 +4830,151 @@ mod tests {
         assert_eq!(seen_epochs(&tmp), Some(vec![0]));
     }
 
-    /// O erro anota só o cache: a época mais nova não vira pendência numa rodada que aborta (a
-    /// próxima rodada `Ok` a vê de novo).
+    /// A época mais nova que a rodada leu antes de abortar vira pendência como numa rodada `Ok`
+    /// (P-56 (7)). Se a recusa vem antes da leitura dela, nada é anotado.
     #[tokio::test]
-    async fn a_refused_round_neither_remembers_nor_holds_a_newer_epoch() {
+    async fn a_refused_round_holds_the_newer_epoch_it_read() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let newer = header_of_epoch(2, b"novo");
+        let old = old_manifest(1);
+        put_all(&remote, &[newer.clone(), old.clone()]).await;
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let source = Refuser::new(remote, vec![newer.0, old.0], Some((old.0, refusal.clone())));
+
+        let result = fresh_engine(&tmp, &local, 1).pull(&source).await;
+
+        assert_eq!(result.map(|_| ()), Err(EngineError::Store(refusal)));
+        assert_eq!(source.gets(), vec![newer.0, old.0]);
+        assert_eq!(seen_epochs(&tmp), None);
+        // outro `Engine` a lê do arquivo e recusa operar sem a chave nova
+        let next = fresh_engine(&tmp, &local, 1);
+        assert_eq!(next.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+        assert!(matches!(
+            next.heads().await,
+            Err(EngineError::NeedsNewKey { have: 1, found: 2 })
+        ));
+    }
+
+    /// Com um blob faltando os manifests ficam retidos, e quem os lê é o `classify_foreign`.
+    #[tokio::test]
+    async fn a_refusal_while_only_classifying_holds_the_newer_epoch_it_read() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let gone = object(ObjectKind::Blob, b"listado e nao entregue").0;
+        let a = Device::new(&tmp, "a", false);
+        let base = publish_base(&a, &remote).await;
+        let newer = header_of_epoch(2, b"novo");
+        let old = old_manifest(1);
+        put_all(&remote, &[newer.clone(), old.clone()]).await;
+        // o bom vem antes: ele é pedido e não é gravado, o que prova a fase de classificação
+        let order = vec![gone, base, newer.0, old.0];
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let source = Refuser::new(remote, order.clone(), Some((old.0, refusal)));
+
+        let result = fresh_engine(&tmp, &local, 1).pull(&source).await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(source.gets(), order);
+        assert_eq!(local.has(&base).await, Ok(false));
+        assert_eq!(
+            fresh_engine(&tmp, &local, 1).foreign_epochs().await,
+            Ok(vec![at(2, &newer)])
+        );
+    }
+
+    /// Sem conseguir LER a pendência, o mesmo `Engine` não pode passar a pular a época nova.
+    #[tokio::test]
+    async fn an_engine_that_could_not_record_the_newer_epoch_reads_it_again() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let newer = header_of_epoch(2, b"novo");
+        let old = old_manifest(1);
+        put_all(&remote, &[newer.clone(), old.clone()]).await;
+        let foreign = tmp.path().join("pc-estado.json.foreign");
+        fs::write(&foreign, b"nao e json").unwrap();
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let mut source = Refuser::new(remote, vec![newer.0, old.0], Some((old.0, refusal)));
+        let engine = fresh_engine(&tmp, &local, 1);
+        assert_eq!(
+            engine.foreign_epochs().await,
+            Err(EngineError::CorruptState)
+        );
+        assert!(engine.pull(&source).await.is_err());
+        assert_eq!(source.gets(), vec![newer.0, old.0]);
+
+        fs::remove_file(&foreign).unwrap();
+        source.fail = None;
+        engine.pull(&source).await.unwrap();
+
+        assert_eq!(engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+    }
+
+    /// O mesmo quando a leitura funciona e só a GRAVAÇÃO falha (pasta sem escrita).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_engine_that_could_not_write_the_newer_epoch_reads_it_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let newer = header_of_epoch(2, b"novo");
+        let old = old_manifest(1);
+        put_all(&remote, &[newer.clone(), old.clone()]).await;
+        let dir = tmp.path().join("estado");
+        fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("pc-estado.json");
+        // a trava do estado precisa existir antes de a pasta perder a escrita
+        fs::File::create(crate::state::lock_path(&state)).unwrap();
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let mut source = Refuser::new(remote, vec![newer.0, old.0], Some((old.0, refusal.clone())));
+        let engine = fresh_engine(&tmp, &local, 1).with_state(state);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let result = engine.pull(&source).await;
+        let unwritten = engine.foreign_epochs().await;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(result.map(|_| ()), Err(EngineError::Store(refusal)));
+        assert_eq!(source.gets(), vec![newer.0, old.0]);
+        assert_eq!(unwritten, Ok(vec![]));
+        source.fail = None;
+        engine.pull(&source).await.unwrap();
+        assert_eq!(engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+    }
+
+    /// Sem `with_state`, o que a rodada abortada leu fica na memória do `Engine`: a pendência
+    /// bloqueia, e nada daquilo é pedido de novo.
+    #[tokio::test]
+    async fn an_engine_without_state_remembers_what_an_aborted_round_read() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let newer = header_of_epoch(2, b"novo");
+        let old: Vec<_> = (1..=2u8).map(old_manifest).collect();
+        put_all(&remote, &[newer.clone(), old[0].clone(), old[1].clone()]).await;
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let order = vec![newer.0, old[0].0, old[1].0];
+        let mut source = Refuser::new(remote, order, Some((old[1].0, refusal)));
+        let keys = EpochKeys::derive(&VaultKey::from_bytes([3u8; 32]), 1);
+        let engine = Engine::new(local.clone(), keys, "pc")
+            .unwrap()
+            .with_pull_start(StartAt::Zero);
+
+        assert!(engine.pull(&source).await.is_err());
+        assert_eq!(engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+
+        source.fail = None;
+        engine.pull(&source).await.unwrap();
+        assert_eq!(source.gets(), vec![newer.0, old[0].0, old[1].0, old[1].0]);
+    }
+
+    /// Como numa rodada `Ok`, a pendência de época até a da chave sai (o aparelho já tem a chave).
+    #[tokio::test]
+    async fn a_refused_round_drops_the_pendency_the_key_already_covers() {
         let tmp = TempDir::new();
         let remote = disk(&tmp, "remoto");
         let local = disk(&tmp, "pc-store");
@@ -4840,19 +4983,44 @@ mod tests {
         put_all(&remote, &[newer.clone(), old.clone()]).await;
         let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
         let mut source = Refuser::new(remote, vec![newer.0, old.0], Some((old.0, refusal)));
+        assert!(fresh_engine(&tmp, &local, 1).pull(&source).await.is_err());
+        assert_eq!(
+            fresh_engine(&tmp, &local, 1).foreign_epochs().await,
+            Ok(vec![at(2, &newer)])
+        );
+
+        // o aparelho ganhou a chave 2 e a rodada seguinte aborta antes de ler o que quer que seja
+        source.fail = Some((newer.0, StoreError::Unavailable(io::ErrorKind::WouldBlock)));
+        assert!(fresh_engine(&tmp, &local, 2).pull(&source).await.is_err());
+
+        assert_eq!(
+            fresh_engine(&tmp, &local, 1).foreign_epochs().await,
+            Ok(vec![])
+        );
+    }
+
+    /// O erro da rodada não é trocado pelo da pendência, e o cache é anotado mesmo assim.
+    #[tokio::test]
+    async fn a_refused_round_returns_the_refusal_even_when_the_pendency_cannot_be_read() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let old: Vec<_> = (1..=2u8).map(old_manifest).collect();
+        put_all(&remote, &old).await;
+        fs::write(tmp.path().join("pc-estado.json.foreign"), b"nao e json").unwrap();
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let order = vec![old[0].0, old[1].0];
+        let source = Refuser::new(remote, order, Some((old[1].0, refusal.clone())));
         let engine = fresh_engine(&tmp, &local, 1);
+        assert_eq!(
+            engine.foreign_epochs().await,
+            Err(EngineError::CorruptState)
+        );
 
         let result = engine.pull(&source).await;
 
-        assert!(result.is_err(), "{result:?}");
-        assert_eq!(source.gets(), vec![newer.0, old.0]);
-        assert_eq!(seen_epochs(&tmp), None);
-        assert_eq!(engine.foreign_epochs().await, Ok(vec![]));
-
-        // o mesmo `Engine` não pode ter passado a pular a época nova
-        source.fail = None;
-        engine.pull(&source).await.unwrap();
-        assert_eq!(engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+        assert_eq!(result.map(|_| ()), Err(EngineError::Store(refusal)));
+        assert_eq!(seen_epochs(&tmp), Some(vec![0]));
     }
 
     #[tokio::test]
@@ -4870,6 +5038,7 @@ mod tests {
 
         assert!(result.is_err(), "{result:?}");
         assert!(!seen_file(&tmp).exists());
+        assert!(!tmp.path().join("pc-estado.json.foreign").exists());
     }
 
     // ---------- o mesmo `Engine` não baixa de novo o que já rejeitou (P-56 item 3) ----------
