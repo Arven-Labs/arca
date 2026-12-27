@@ -4879,9 +4879,36 @@ mod tests {
         );
     }
 
+    /// Sem a pendência gravada, o mesmo `Engine` não pode passar a pular a época nova.
+    #[tokio::test]
+    async fn an_engine_that_could_not_record_the_newer_epoch_reads_it_again() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let newer = header_of_epoch(2, b"novo");
+        let old = old_manifest(1);
+        put_all(&remote, &[newer.clone(), old.clone()]).await;
+        let foreign = tmp.path().join("pc-estado.json.foreign");
+        fs::write(&foreign, b"nao e json").unwrap();
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let mut source = Refuser::new(remote, vec![newer.0, old.0], Some((old.0, refusal)));
+        let engine = fresh_engine(&tmp, &local, 1);
+        assert_eq!(
+            engine.foreign_epochs().await,
+            Err(EngineError::CorruptState)
+        );
+        assert!(engine.pull(&source).await.is_err());
+
+        fs::remove_file(&foreign).unwrap();
+        source.fail = None;
+        engine.pull(&source).await.unwrap();
+
+        assert_eq!(engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+    }
+
     /// O erro da rodada não é trocado pelo da pendência, e o cache é anotado mesmo assim.
     #[tokio::test]
-    async fn a_refused_round_returns_the_refusal_even_when_the_pendency_cannot_be_written() {
+    async fn a_refused_round_returns_the_refusal_even_when_the_pendency_cannot_be_read() {
         let tmp = TempDir::new();
         let remote = disk(&tmp, "remoto");
         let local = disk(&tmp, "pc-store");
@@ -4891,8 +4918,13 @@ mod tests {
         let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
         let order = vec![old[0].0, old[1].0];
         let source = Refuser::new(remote, order, Some((old[1].0, refusal.clone())));
+        let engine = fresh_engine(&tmp, &local, 1);
+        assert_eq!(
+            engine.foreign_epochs().await,
+            Err(EngineError::CorruptState)
+        );
 
-        let result = fresh_engine(&tmp, &local, 1).pull(&source).await;
+        let result = engine.pull(&source).await;
 
         assert_eq!(result.map(|_| ()), Err(EngineError::Store(refusal)));
         assert_eq!(seen_epochs(&tmp), Some(vec![0]));
