@@ -748,7 +748,8 @@ impl<S: BlobStore> Engine<S> {
 
     /// Os manifests de época mais nova que a das chaves do dispositivo e **ainda não
     /// reconhecidos**, em ordem `(época, hash)` (ADR 0018). Enquanto houver algum, `heads`,
-    /// `snapshot`, `merge` e `apply` recusam com `NeedsNewKey`. Inclui os anotados pelo `pull`
+    /// `conflicts_between`, `snapshot`, `merge`, `begin_epoch` (a exceção da retomada está nele),
+    /// `apply` e `verify` recusam com `NeedsNewKey`. Inclui os anotados pelo `pull`
     /// (P-47b), que não estão no armazenamento. Só lê: não pede a trava do estado.
     pub async fn foreign_epochs(&self) -> Result<Vec<ForeignEpoch>, EngineError> {
         let mine = self.keys.epoch();
@@ -926,11 +927,10 @@ impl<S: BlobStore> Engine<S> {
     /// viraria `rejected` e travaria `snapshot` e `merge` (P-32). Manifest de **outra época**
     /// (maior ou menor) não pode ser verificado sem a chave dela: **nunca é gravado** e vem em
     /// `foreign_epochs`, classificado mesmo quando um blob ruim retém os manifests (ADR 0018, P-47b).
-    /// As épocas maiores ainda não reconhecidas viram pendência e bloqueiam `heads`,
-    /// `conflicts_between`, `snapshot`, `merge`, `begin_epoch` e `apply` com `NeedsNewKey` até
-    /// `acknowledge_foreign` (em arquivo com `with_state`, senão só
-    /// na memória deste `Engine`). Toma a trava do estado: ocupado é `Busy`. É o único caminho
-    /// público para trazer objetos de fora; o inverso é `push`.
+    /// As épocas maiores ainda não reconhecidas viram pendência e bloqueiam, com `NeedsNewKey`,
+    /// as operações listadas em `foreign_epochs`, até `acknowledge_foreign` (em arquivo com
+    /// `with_state`, senão só na memória deste `Engine`). Toma a trava do estado: ocupado é
+    /// `Busy`. É o único caminho público para trazer objetos de fora; o inverso é `push`.
     ///
     /// O teto da rodada (`MAX_PULL_BYTES`, 1 GiB, valor de palpite) conta os bytes **lidos** da
     /// origem: os gravados e os descartados na gravação (blob corrompido, malformado, manifest
@@ -969,8 +969,8 @@ impl<S: BlobStore> Engine<S> {
     /// mesmo `Engine` continua a gravação de onde a rodada parou (ela é idempotente). A
     /// classificação **não tem garantia de progresso**: começa num ponto aleatório da lista,
     /// então cada rodada tem alguma chance de chegar à época nova (o Warden cria um `Engine` por
-    /// ciclo). O mesmo `Engine` lembra, em memória e com teto, o que julgou e, das rodadas que
-    /// terminam em `Ok`, o que viu de outra época; entre `Engine`s, com
+    /// ciclo). O mesmo `Engine` lembra, em memória e com teto, o que julgou e o que viu de outra
+    /// época, inclusive numa rodada que aborta; entre `Engine`s, com
     /// `with_state`, só os de época **antiga** são lembrados (`<estado>.seen`, P-55). Com
     /// `k` manifests cabendo no orçamento (`k >= 1`) e `n` na lista, a chance por rodada de um
     /// `Engine` novo é cerca de `k / n`, e um backend hostil que controla a ordem e o tamanho da
@@ -991,16 +991,18 @@ impl<S: BlobStore> Engine<S> {
     /// menor que a da chave vão para `<estado>.seen` (até 65.536; cheio, para de anotar) e os
     /// anotados não são baixados de novo. A rodada que aborta depois de ler algum manifest (recusa
     /// ou outro erro da origem, `put` do destino) **também anota** o que já tinha lido (P-56), e
-    /// devolve o mesmo erro; os ids aí anotados não saem em relatório nenhum. Não anotam: a
-    /// rodada cancelada (o future solto), a rodada `Ok` que falha ao ler ou gravar a pendência e
-    /// o `Engine` sem `with_state`. Falha ao gravar o arquivo é ignorada. Manifest forjado,
-    /// malformado e de época mais nova não entram.
+    /// devolve o mesmo erro; os ids aí anotados não saem em relatório nenhum. Não anotam no
+    /// `.seen`: a rodada cancelada (o future solto), a rodada `Ok` que falha ao ler ou gravar a
+    /// pendência e o `Engine` sem `with_state`. Falha ao gravar o arquivo é ignorada. Manifest
+    /// forjado, malformado e de época mais nova não entram.
     ///
-    /// **Época mais nova numa rodada que aborta (P-56):** vira pendência como numa rodada `Ok`
-    /// (e, como nela, as pendências de época até a da chave saem). Se ler ou gravar a pendência
-    /// falhar, o `pull` devolve o erro da rodada e ninguém é avisado disso: o id não é lembrado,
-    /// e a próxima rodada o lê de novo. Com o arquivo ilegível, as outras operações falham com
-    /// `CorruptState` ou `Io`; se só a gravação falhar (disco cheio), elas seguem sem saber.
+    /// **Época mais nova numa rodada que aborta (P-56):** a que foi lida antes do erro vira
+    /// pendência como numa rodada `Ok` (e, como nela, as pendências de época até a da chave
+    /// saem). Se a recusa vem antes da leitura dela (num blob, por exemplo), o aparelho não fica
+    /// sabendo. Se ler ou gravar a pendência falhar, o `pull` devolve o erro da rodada, sem
+    /// aviso dessa falha, e o id não é pulado na rodada seguinte. Com o arquivo ilegível, as
+    /// operações que a pendência bloqueia falham com `CorruptState` ou `Io` (`push` e `restore`
+    /// não o leem); se só a gravação falhar (disco cheio), elas seguem sem saber.
     ///
     /// **Rejeitados (P-56):** o forjado e o malformado são lembrados na memória deste `Engine`
     /// (até `seen::MAX_REJECTED`; cheio, para de anotar), mesmo numa rodada que aborta, e a fase
@@ -1064,8 +1066,9 @@ impl<S: BlobStore> Engine<S> {
 
     /// Anota no `<estado>.seen` os de época antiga (P-55). Só com `with_state`. **A falha de
     /// gravação é ignorada** (decisão do dono), sem aviso próprio: na rodada `Ok` o `pull` segue
-    /// e os ids ficam só na memória deste `Engine`; na que aborta, nada fica anotado. Nos dois
-    /// casos o histórico volta a gastar o teto num `Engine` novo.
+    /// e, na que aborta, o erro dela é o devolvido; nos dois casos os ids ficam só na memória
+    /// deste `Engine` (se a pendência pôde ser lida e gravada), e o histórico volta a gastar o
+    /// teto num `Engine` novo.
     async fn note_old(&self, mut old: OldSeen, mine: u32, seen: &[ForeignEpoch]) {
         let Some(state) = self.state.clone() else {
             return;
@@ -1080,8 +1083,8 @@ impl<S: BlobStore> Engine<S> {
     }
 
     /// Anota o que o `pull` viu de outra época: as maiores ainda não reconhecidas viram
-    /// pendência (é o que passa a bloquear `snapshot`, `merge` e `apply`, já que o `pull` não
-    /// grava mais o objeto); as menores e as já reconhecidas só entram no cache negativo. Um par
+    /// pendência (é o que passa a bloquear as operações listadas em `foreign_epochs`, já que o
+    /// `pull` não grava mais o objeto); as menores e as já reconhecidas só entram no cache negativo. Um par
     /// que não coube no teto de pendências **não** entra no cache, para voltar na próxima rodada.
     async fn note_foreign(&self, mine: u32, seen: &[ForeignEpoch]) -> Result<(), EngineError> {
         let mut acks = self.load_acks().await?;

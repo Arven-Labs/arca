@@ -4830,8 +4830,8 @@ mod tests {
         assert_eq!(seen_epochs(&tmp), Some(vec![0]));
     }
 
-    /// A época mais nova lida numa rodada que aborta vira pendência como numa rodada `Ok` (P-56
-    /// (7)): se toda rodada aborta, o aparelho ainda fica sabendo da troca de chave.
+    /// A época mais nova que a rodada leu antes de abortar vira pendência como numa rodada `Ok`
+    /// (P-56 (7)). Se a recusa vem antes da leitura dela, nada é anotado.
     #[tokio::test]
     async fn a_refused_round_holds_the_newer_epoch_it_read() {
         let tmp = TempDir::new();
@@ -4864,10 +4864,13 @@ mod tests {
         let remote = disk(&tmp, "remoto");
         let local = disk(&tmp, "pc-store");
         let gone = object(ObjectKind::Blob, b"listado e nao entregue").0;
+        let a = Device::new(&tmp, "a", false);
+        let base = publish_base(&a, &remote).await;
         let newer = header_of_epoch(2, b"novo");
         let old = old_manifest(1);
         put_all(&remote, &[newer.clone(), old.clone()]).await;
-        let order = vec![gone, newer.0, old.0];
+        // o bom vem antes: ele é pedido e não é gravado, o que prova a fase de classificação
+        let order = vec![gone, base, newer.0, old.0];
         let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
         let source = Refuser::new(remote, order.clone(), Some((old.0, refusal)));
 
@@ -4875,13 +4878,14 @@ mod tests {
 
         assert!(result.is_err(), "{result:?}");
         assert_eq!(source.gets(), order);
+        assert_eq!(local.has(&base).await, Ok(false));
         assert_eq!(
             fresh_engine(&tmp, &local, 1).foreign_epochs().await,
             Ok(vec![at(2, &newer)])
         );
     }
 
-    /// Sem a pendência gravada, o mesmo `Engine` não pode passar a pular a época nova.
+    /// Sem conseguir LER a pendência, o mesmo `Engine` não pode passar a pular a época nova.
     #[tokio::test]
     async fn an_engine_that_could_not_record_the_newer_epoch_reads_it_again() {
         let tmp = TempDir::new();
@@ -4900,12 +4904,99 @@ mod tests {
             Err(EngineError::CorruptState)
         );
         assert!(engine.pull(&source).await.is_err());
+        assert_eq!(source.gets(), vec![newer.0, old.0]);
 
         fs::remove_file(&foreign).unwrap();
         source.fail = None;
         engine.pull(&source).await.unwrap();
 
         assert_eq!(engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+    }
+
+    /// O mesmo quando a leitura funciona e só a GRAVAÇÃO falha (pasta sem escrita).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_engine_that_could_not_write_the_newer_epoch_reads_it_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let newer = header_of_epoch(2, b"novo");
+        let old = old_manifest(1);
+        put_all(&remote, &[newer.clone(), old.clone()]).await;
+        let dir = tmp.path().join("estado");
+        fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("pc-estado.json");
+        // a trava do estado precisa existir antes de a pasta perder a escrita
+        fs::File::create(crate::state::lock_path(&state)).unwrap();
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let mut source = Refuser::new(remote, vec![newer.0, old.0], Some((old.0, refusal.clone())));
+        let engine = fresh_engine(&tmp, &local, 1).with_state(state);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let result = engine.pull(&source).await;
+        let unwritten = engine.foreign_epochs().await;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(result.map(|_| ()), Err(EngineError::Store(refusal)));
+        assert_eq!(source.gets(), vec![newer.0, old.0]);
+        assert_eq!(unwritten, Ok(vec![]));
+        source.fail = None;
+        engine.pull(&source).await.unwrap();
+        assert_eq!(engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+    }
+
+    /// Sem `with_state`, o que a rodada abortada leu fica na memória do `Engine`: a pendência
+    /// bloqueia, e nada daquilo é pedido de novo.
+    #[tokio::test]
+    async fn an_engine_without_state_remembers_what_an_aborted_round_read() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let newer = header_of_epoch(2, b"novo");
+        let old: Vec<_> = (1..=2u8).map(old_manifest).collect();
+        put_all(&remote, &[newer.clone(), old[0].clone(), old[1].clone()]).await;
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let order = vec![newer.0, old[0].0, old[1].0];
+        let mut source = Refuser::new(remote, order, Some((old[1].0, refusal)));
+        let keys = EpochKeys::derive(&VaultKey::from_bytes([3u8; 32]), 1);
+        let engine = Engine::new(local.clone(), keys, "pc")
+            .unwrap()
+            .with_pull_start(StartAt::Zero);
+
+        assert!(engine.pull(&source).await.is_err());
+        assert_eq!(engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+
+        source.fail = None;
+        engine.pull(&source).await.unwrap();
+        assert_eq!(source.gets(), vec![newer.0, old[0].0, old[1].0, old[1].0]);
+    }
+
+    /// Como numa rodada `Ok`, a pendência de época até a da chave sai (o aparelho já tem a chave).
+    #[tokio::test]
+    async fn a_refused_round_drops_the_pendency_the_key_already_covers() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let newer = header_of_epoch(2, b"novo");
+        let old = old_manifest(1);
+        put_all(&remote, &[newer.clone(), old.clone()]).await;
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let mut source = Refuser::new(remote, vec![newer.0, old.0], Some((old.0, refusal)));
+        assert!(fresh_engine(&tmp, &local, 1).pull(&source).await.is_err());
+        assert_eq!(
+            fresh_engine(&tmp, &local, 1).foreign_epochs().await,
+            Ok(vec![at(2, &newer)])
+        );
+
+        // o aparelho ganhou a chave 2 e a rodada seguinte aborta antes de ler o que quer que seja
+        source.fail = Some((newer.0, StoreError::Unavailable(io::ErrorKind::WouldBlock)));
+        assert!(fresh_engine(&tmp, &local, 2).pull(&source).await.is_err());
+
+        assert_eq!(
+            fresh_engine(&tmp, &local, 1).foreign_epochs().await,
+            Ok(vec![])
+        );
     }
 
     /// O erro da rodada não é trocado pelo da pendência, e o cache é anotado mesmo assim.
