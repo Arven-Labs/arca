@@ -2,6 +2,18 @@
 
 Mais recente no topo.
 
+### 2026-12-27 — Sessão 245 (individual, P-56 (7): a rodada de `pull` que aborta também anota a pendência de chave mais nova; arca#929)
+
+- **Pedido**: "segue a recomendação"; o dono escolheu o P-56 (7) e aprovou o plano (plan mode).
+- **Feito**: no `Err`, `Engine::pull` chama `note_foreign` (ignorando a falha dele) antes do `note_old`, e devolve o erro da rodada. Docstrings, spec, ADR 0018, T6, T23, T31 e P-56.
+- **Fecha em parte**: a recusa **antes** da leitura da época nova (num blob ou manifest anterior) continua escondendo a troca de chave. Não estava no plano; achado do `adversarial-reviewer`.
+- **Fora do plano**: aberto o warden#991 (P230 do Warden: a troca de chave apaga a réplica antes do `pull`; resolver antes de subir o `rev`). Merge do dono.
+- **Rodada vermelha** (`d99ebbd`, run 52052797434): 972 passaram, os 2 testes da pendência caíram por asserção. Os testes acrescentados depois da revisão (`1f5d205`: falha de gravação, `Engine` sem estado, descarte de pendência coberta, e premissas em 2 testes) **não tiveram rodada vermelha**; a prova deles são as mutações.
+- **CI**: `9faec6d` (run 52053378499) e `1f5d205` (run 52054198741) verdes.
+- **Mutações** (base `1f5d205`, #930 a #934, fechados): 5 de 5 caíram exatamente nos testes previstos. Sem o `note_foreign` no erro (4); erro da gravação troca o da rodada (2); `note_old` só se a pendência gravou (1); cache antes de ler a pendência (4); cache antes de gravá-la (3).
+- **Revisão**: `security-auditor` leu o plano (aplicado; a troca no Warden virou o P230) e o diff (nada crítico, alto ou médio; 4 baixos); `adversarial-reviewer` sem bug no código, 4 importantes (docstrings falsas ou incompletas e a falha de gravação sem teste). Aplicados em `1f5d205`, **sem releitura** (só testes e docstrings).
+- **Não verificado**: nada compilado na VM; hub real; Windows e macOS; o Warden com este código.
+
 ### 2026-12-26 — Sessão 244 (individual, P-56 item 1: a rodada de `pull` que aborta também anota o `.seen`; arca#920)
 
 - **Pedido**: a abertura recomendou o P-56 item 1; o dono aprovou o plano (plan mode).
