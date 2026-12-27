@@ -841,6 +841,8 @@ mod tests {
         inner: Backend,
         order: Vec<ObjectId>,
         fail: Option<(ObjectId, StoreError)>,
+        /// Total de `get`s atendidos; além dele a origem recusa como um limite de taxa.
+        quota: Option<usize>,
         gets: Arc<Mutex<Vec<ObjectId>>>,
     }
 
@@ -854,6 +856,7 @@ mod tests {
                 inner,
                 order,
                 fail,
+                quota: None,
                 gets: Arc::new(Mutex::new(Vec::new())),
             }
         }
@@ -871,6 +874,10 @@ mod tests {
             self.gets.lock().unwrap().push(*id);
             if let Some(fail) = self.fail.as_ref().filter(|(failed, _)| failed == id) {
                 return Err(fail.1.clone());
+            }
+            let asked = self.gets.lock().unwrap().len();
+            if self.quota.is_some_and(|quota| asked > quota) {
+                return Err(StoreError::Unavailable(io::ErrorKind::WouldBlock));
             }
             self.inner.get(id).await
         }
@@ -4665,6 +4672,134 @@ mod tests {
         let (tips_a, tips_b) = (a.tips().await, b.tips().await);
         assert_eq!(tips_a.len(), 1, "{tips_a:?}");
         assert_eq!(tips_a, tips_b);
+    }
+
+    // ---------- a rodada que aborta também anota o que leu (P-56 item 1) ----------
+
+    #[tokio::test]
+    async fn a_request_quota_smaller_than_the_old_history_does_not_starve_a_new_engine_per_cycle() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let a = Device::new(&tmp, "a", false);
+        let base = publish_base(&a, &remote).await;
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        let old: Vec<_> = (1..=3u8).map(old_manifest).collect();
+        put_all(&remote, &old).await;
+        let order = vec![blob, old[0].0, old[1].0, old[2].0, base];
+        let mut source = Refuser::new(remote, order, None);
+
+        // três pedidos por rodada
+        source.quota = Some(3);
+        let first = fresh_engine(&tmp, &local, 1).pull(&source).await;
+        assert!(first.is_err(), "{first:?}");
+        assert_eq!(local.has(&base).await, Ok(false));
+
+        source.quota = Some(source.gets().len() + 3);
+        let second = fresh_engine(&tmp, &local, 1).pull(&source).await;
+        assert_eq!(local.has(&base).await, Ok(true), "{second:?}");
+        assert!(second.is_ok(), "{second:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_round_returns_the_refusal_and_keeps_the_old_ones_it_read() {
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::PermissionDenied] {
+            let tmp = TempDir::new();
+            let remote = disk(&tmp, "remoto");
+            let local = disk(&tmp, "pc-store");
+            let old: Vec<_> = (1..=3u8).map(old_manifest).collect();
+            put_all(&remote, &old).await;
+            let order = vec![old[0].0, old[1].0, old[2].0];
+            let refusal = StoreError::Unavailable(kind);
+            let source = Refuser::new(remote, order, Some((old[2].0, refusal.clone())));
+
+            let result = fresh_engine(&tmp, &local, 1).pull(&source).await;
+
+            assert_eq!(result.map(|_| ()), Err(EngineError::Store(refusal)));
+            assert_eq!(seen_epochs(&tmp), Some(vec![0, 0]), "{kind:?}");
+        }
+    }
+
+    /// Com um blob faltando os manifests ficam retidos, e quem os lê é o `classify_foreign`.
+    #[tokio::test]
+    async fn a_refusal_while_only_classifying_keeps_the_old_ones_it_read() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let gone = object(ObjectKind::Blob, b"listado e nao entregue").0;
+        let old: Vec<_> = (1..=2u8).map(old_manifest).collect();
+        put_all(&remote, &old).await;
+        let order = vec![gone, old[0].0, old[1].0];
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let source = Refuser::new(remote, order.clone(), Some((old[1].0, refusal)));
+
+        let result = fresh_engine(&tmp, &local, 1).pull(&source).await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(source.gets(), order);
+        assert_eq!(seen_epochs(&tmp), Some(vec![0]));
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_keeps_the_old_ones_read_before_it() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let a = Device::new(&tmp, "a", false);
+        let base = publish_base(&a, &remote).await;
+        let old = old_manifest(1);
+        put_all(&remote, std::slice::from_ref(&old)).await;
+        // uma pasta onde o manifest bom seria gravado: o `put` falha
+        fs::create_dir(tmp.path().join("pc-store").join(base.to_string())).unwrap();
+        let source = Refuser::new(remote, vec![old.0, base], None);
+
+        let result = fresh_engine(&tmp, &local, 1).pull(&source).await;
+
+        assert!(
+            matches!(result, Err(EngineError::Store(StoreError::Unavailable(_)))),
+            "{result:?}"
+        );
+        assert_eq!(source.gets(), vec![old.0, base]);
+        assert_eq!(seen_epochs(&tmp), Some(vec![0]));
+    }
+
+    /// O erro anota só o cache: a época mais nova não vira pendência numa rodada que aborta (a
+    /// próxima rodada `Ok` a vê de novo).
+    #[tokio::test]
+    async fn a_refused_round_neither_remembers_nor_holds_a_newer_epoch() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let newer = header_of_epoch(2, b"novo");
+        let old = old_manifest(1);
+        put_all(&remote, &[newer.clone(), old.clone()]).await;
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let source = Refuser::new(remote, vec![newer.0, old.0], Some((old.0, refusal)));
+        let engine = fresh_engine(&tmp, &local, 1);
+
+        let result = engine.pull(&source).await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(source.gets(), vec![newer.0, old.0]);
+        assert_eq!(seen_epochs(&tmp), None);
+        assert_eq!(engine.foreign_epochs().await, Ok(vec![]));
+    }
+
+    #[tokio::test]
+    async fn a_round_refused_before_any_manifest_writes_no_seen_file() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let blob = object(ObjectKind::Blob, b"um blob");
+        let old = old_manifest(1);
+        put_all(&remote, &[blob.clone(), old.clone()]).await;
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let source = Refuser::new(remote, vec![blob.0, old.0], Some((blob.0, refusal)));
+
+        let result = fresh_engine(&tmp, &local, 1).pull(&source).await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(!seen_file(&tmp).exists());
     }
 
     // ---------- o mesmo `Engine` não baixa de novo o que já rejeitou (P-56 item 3) ----------
