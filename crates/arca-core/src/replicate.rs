@@ -520,7 +520,10 @@ where
                         stop_at_limit(report, kind, Limit::Objects);
                         break;
                     }
-                    to.put(&id, &bytes).await?;
+                    if let Err(e) = to.put(&id, &bytes).await {
+                        report.foreign_epochs.clear();
+                        return Err(e);
+                    }
                     report.copied += 1;
                 }
                 // listado e não entregue: um blob assim pode ser citado por algum manifest, e
