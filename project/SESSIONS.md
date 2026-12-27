@@ -2,6 +2,19 @@
 
 Mais recente no topo.
 
+### 2026-12-26 — Sessão 244 (individual, P-56 item 1: a rodada de `pull` que aborta também anota o `.seen`; arca#920)
+
+- **Pedido**: a abertura recomendou o P-56 item 1; o dono aprovou o plano (plan mode).
+- **Feito**: `replicate_partial` devolve o relatório parcial junto do resultado; no `Err`, `Engine::pull` anota o `.seen` e devolve o mesmo erro. A pendência de época mais nova continua sem ser gravada no erro (P-56 (7), decisão em aberto). Docstrings, spec, ADR 0018, T31 e P-56.
+- **Valor real, menor que a linha do PENDING sugeria** (leitura, não medido contra hub): o gateway limita 120 pedidos por 60 s e o `HubStore` espera o `Retry-After` e repete uma vez, então um aparelho sozinho deve em geral passar; não ajuda quando a recusa é sempre no mesmo objeto.
+- **Rodada vermelha** (`1c39e73`, run 52037141528): 5 de 7 caíram por asserção; os 2 que fixam o que fica de fora passaram de primeira (guardas, provadas só por mutação). Um commit anterior (`bc944f5`) foi substituído pelos reforços do auditor antes de o run dele ser lido.
+- **CI**: `669151d` (run 52037691787) e `28cf5ea` (run 52038557803) verdes.
+- **Mutações** (base `28cf5ea`, #921 a #928, fechados): 8 de 8 caíram exatamente nos testes previstos. Sem o `note_old` no erro (5); `note_foreign` no erro (1); ids em `foreign_seen` (1); `.seen` a partir de vazio (1); erro vira `Ok` (11); apagar os lidos na recusa (3), na classificação (1) e no `put` (1).
+- **Revisão**: `security-auditor` leu o plano (dois testes fracos e uma previsão errada, aplicados) e o diff (nada crítico, alto ou médio); `adversarial-reviewer` sem bug de comportamento, 1 importante (docstring do `note_old` falsa no ramo de erro), **corrigido só no texto**.
+- **Não verificado**: nada compilado na VM; hub real; Windows e macOS; `.seen` impossível de gravar numa rodada que aborta (sem teste); Warden com este código.
+- **Produto da vez (anchor):** nada.
+- **Próximo**: P-56 itens 2 e 4 a 7 (li a linha do PENDING); no Warden, a subida do `rev` quando o dono quiser este código lá (não li o estado do warden#977 depois das 22:07).
+
 ### 2026-12-26 — Sessão 243 (individual, P-56 item 3: o mesmo `Engine` não relê o que já rejeitou; arca#905)
 
 - **Pedido**: ao planejar a subida do `rev` no Warden (P228), o `security-auditor` achou que a arca#870 criaria lá um travamento por forjado e malformado; o dono escolheu **arrumar a arca primeiro** e aprovou o plano.

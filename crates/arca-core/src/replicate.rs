@@ -141,7 +141,8 @@ pub struct ReplicateReport {
     /// Em ordem `(época, hash)`. Os bytes lidos na fase de gravação gastam o teto de bytes da
     /// rodada (P-45). O `replicate` cru e o `Engine::push` não classificam (`classify_foreign` é
     /// falso no push) e deixam isto vazio. No `Engine::pull`, um já lembrado não volta a aparecer:
-    /// pelo mesmo `Engine` e, se de época antiga e com `with_state`, por um novo (P-55).
+    /// pelo mesmo `Engine` e, se de época antiga e com `with_state`, por um novo (P-55). Um antigo
+    /// lido numa rodada que abortou é lembrado **sem ter aparecido em relatório nenhum** (P-56).
     pub foreign_epochs: Vec<ForeignEpoch>,
 }
 
@@ -346,7 +347,8 @@ pub(crate) enum Verdict {
 
 /// Como `replicate`, mas só grava um manifest que `classify` aceitar. `known(id)` diz que o id
 /// já foi classificado antes como de outra época (cache negativo): nem é baixado de novo.
-/// `Engine::pull` usa isto com a chave do dispositivo (P-32, P-47b), com a classificação de
+/// `Engine::pull` usa `replicate_partial`, que tem as mesmas regras, com a chave do dispositivo
+/// (P-32, P-47b), com a classificação de
 /// épocas e com o teto de bytes da rodada (`budget.max_bytes`, `MAX_PULL_BYTES`); o
 /// `Engine::push` (`replicate_limited`) usa a mesma função com `Origin::Local`, sem classificação
 /// (`SourcePolicy::classify_foreign`) e com o teto dele (`MAX_PUSH_BYTES`). Os testes usam um
@@ -389,11 +391,44 @@ where
     K: Fn(&ObjectId) -> bool,
     C: Fn(&[u8]) -> Verdict,
 {
+    let (report, round) = replicate_partial(from, to, policy, budget).await;
+    round.map(|()| report)
+}
+
+/// Como `replicate_budgeted`, mas o relatório volta também quando a rodada aborta: o que foi
+/// acumulado até o erro (sem ordenar `foreign_epochs`). `Engine::pull` anota no `<estado>.seen`
+/// o que já tinha lido (P-56).
+pub(crate) async fn replicate_partial<A: BlobStore, B: BlobStore, K, C>(
+    from: &A,
+    to: &B,
+    policy: &SourcePolicy<'_, K, C>,
+    budget: &Budget<'_>,
+) -> (ReplicateReport, Result<(), StoreError>)
+where
+    K: Fn(&ObjectId) -> bool,
+    C: Fn(&[u8]) -> Verdict,
+{
+    let mut report = ReplicateReport::default();
+    let round = replicate_into(from, to, policy, budget, &mut report).await;
+    (report, round)
+}
+
+/// O corpo da rodada. `report` tem de chegar **vazio**: `blob_gap` é calculado dele.
+async fn replicate_into<A: BlobStore, B: BlobStore, K, C>(
+    from: &A,
+    to: &B,
+    policy: &SourcePolicy<'_, K, C>,
+    budget: &Budget<'_>,
+    report: &mut ReplicateReport,
+) -> Result<(), StoreError>
+where
+    K: Fn(&ObjectId) -> bool,
+    C: Fn(&[u8]) -> Verdict,
+{
     let max_bytes = budget.max_bytes;
     let max_objects = budget.max_objects;
     let mut spent_bytes: u64 = 0;
     let mut spent_objects: usize = 0;
-    let mut report = ReplicateReport::default();
     // Os manifests são listados ANTES de copiar os blobs: um manifest que a origem publicar
     // durante a rodada fica para a próxima, em vez de chegar sem os blobs que a lista de
     // blobs (já tirada) não viu.
@@ -414,7 +449,7 @@ where
             report.manifests_withheld = true;
             // nada é gravado, mas uma rotação não pode ficar escondida atrás de um blob ruim
             if policy.classify_foreign {
-                classify_foreign(from, ids, &have, policy, budget, &mut report).await?;
+                classify_foreign(from, ids, &have, policy, budget, report).await?;
             }
             break;
         }
@@ -475,14 +510,14 @@ where
                     // descartado: um hub hostil não faz cada rodada baixar lixo sem teto (P-45).
                     // O descartado não gasta objeto nem ocupa o lugar do bom.
                     if !spend(&mut spent_bytes, len, max_bytes) {
-                        stop_at_limit(&mut report, kind, Limit::Bytes);
+                        stop_at_limit(report, kind, Limit::Bytes);
                         break;
                     }
                     if discarded {
                         continue;
                     }
                     if !spend_object(&mut spent_objects, max_objects) {
-                        stop_at_limit(&mut report, kind, Limit::Objects);
+                        stop_at_limit(report, kind, Limit::Objects);
                         break;
                     }
                     to.put(&id, &bytes).await?;
@@ -503,11 +538,11 @@ where
                 Ok(Fetched::Corrupt { read }) => {
                     report.corrupt.push(id);
                     if !spend(&mut spent_bytes, read, max_bytes) {
-                        stop_at_limit(&mut report, kind, Limit::Bytes);
+                        stop_at_limit(report, kind, Limit::Bytes);
                         break;
                     }
                     if kind == ObjectKind::Blob && !spend_object(&mut spent_objects, max_objects) {
-                        stop_at_limit(&mut report, kind, Limit::Objects);
+                        stop_at_limit(report, kind, Limit::Objects);
                         break;
                     }
                 }
@@ -526,7 +561,7 @@ where
         }
     }
     report.foreign_epochs.sort_by_key(|f| (f.epoch, f.id.hash));
-    Ok(report)
+    Ok(())
 }
 
 /// Gasta `len` bytes do teto da rodada. `false` (e nada gasto) se não cabem no que sobrou: quem
@@ -841,6 +876,8 @@ mod tests {
         inner: Backend,
         order: Vec<ObjectId>,
         fail: Option<(ObjectId, StoreError)>,
+        /// Total de `get`s atendidos; além dele a origem recusa como um limite de taxa.
+        quota: Option<usize>,
         gets: Arc<Mutex<Vec<ObjectId>>>,
     }
 
@@ -854,6 +891,7 @@ mod tests {
                 inner,
                 order,
                 fail,
+                quota: None,
                 gets: Arc::new(Mutex::new(Vec::new())),
             }
         }
@@ -871,6 +909,10 @@ mod tests {
             self.gets.lock().unwrap().push(*id);
             if let Some(fail) = self.fail.as_ref().filter(|(failed, _)| failed == id) {
                 return Err(fail.1.clone());
+            }
+            let asked = self.gets.lock().unwrap().len();
+            if self.quota.is_some_and(|quota| asked > quota) {
+                return Err(StoreError::Unavailable(io::ErrorKind::WouldBlock));
             }
             self.inner.get(id).await
         }
@@ -4665,6 +4707,169 @@ mod tests {
         let (tips_a, tips_b) = (a.tips().await, b.tips().await);
         assert_eq!(tips_a.len(), 1, "{tips_a:?}");
         assert_eq!(tips_a, tips_b);
+    }
+
+    // ---------- a rodada que aborta também anota o que leu (P-56 item 1) ----------
+
+    #[tokio::test]
+    async fn a_request_quota_smaller_than_the_old_history_does_not_starve_a_new_engine_per_cycle() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let a = Device::new(&tmp, "a", false);
+        let base = publish_base(&a, &remote).await;
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        let old: Vec<_> = (1..=3u8).map(old_manifest).collect();
+        put_all(&remote, &old).await;
+        let order = vec![blob, old[0].0, old[1].0, old[2].0, base];
+        let mut source = Refuser::new(remote, order, None);
+
+        // três pedidos por rodada
+        source.quota = Some(3);
+        let first = fresh_engine(&tmp, &local, 1).pull(&source).await;
+        assert!(first.is_err(), "{first:?}");
+        assert_eq!(local.has(&base).await, Ok(false));
+
+        source.quota = Some(source.gets().len() + 3);
+        let second = fresh_engine(&tmp, &local, 1).pull(&source).await;
+        assert_eq!(local.has(&base).await, Ok(true), "{second:?}");
+        assert!(second.is_ok(), "{second:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_round_returns_the_refusal_and_keeps_the_old_ones_it_read() {
+        // os dois casos são medidos antes de conferir, para uma falha no `429` não esconder o `403`
+        let (mut got, mut expected) = (Vec::new(), Vec::new());
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::PermissionDenied] {
+            let tmp = TempDir::new();
+            let remote = disk(&tmp, "remoto");
+            let local = disk(&tmp, "pc-store");
+            let old: Vec<_> = (1..=3u8).map(old_manifest).collect();
+            put_all(&remote, &old).await;
+            let order = vec![old[0].0, old[1].0, old[2].0];
+            let refusal = StoreError::Unavailable(kind);
+            let source = Refuser::new(remote, order, Some((old[2].0, refusal.clone())));
+
+            let result = fresh_engine(&tmp, &local, 1).pull(&source).await;
+
+            got.push((result.map(|_| ()), seen_epochs(&tmp)));
+            expected.push((Err(EngineError::Store(refusal)), Some(vec![0, 0])));
+        }
+        assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn two_refused_rounds_add_up_in_the_seen_file() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let a = Device::new(&tmp, "a", false);
+        let base = publish_base(&a, &remote).await;
+        let blob = remote.list(ObjectKind::Blob).await.unwrap()[0];
+        let old: Vec<_> = (1..=3u8).map(old_manifest).collect();
+        put_all(&remote, &old).await;
+        let order = vec![blob, old[0].0, old[1].0, old[2].0, base];
+        let mut source = Refuser::new(remote, order, None);
+
+        // dois pedidos por rodada: o blob e um antigo; depois os outros dois antigos
+        source.quota = Some(2);
+        let first = fresh_engine(&tmp, &local, 1).pull(&source).await;
+        source.quota = Some(source.gets().len() + 2);
+        let second = fresh_engine(&tmp, &local, 1).pull(&source).await;
+
+        assert!(first.is_err() && second.is_err(), "{first:?} {second:?}");
+        assert_eq!(seen_epochs(&tmp), Some(vec![0, 0, 0]));
+    }
+
+    /// Com um blob faltando os manifests ficam retidos, e quem os lê é o `classify_foreign`.
+    #[tokio::test]
+    async fn a_refusal_while_only_classifying_keeps_the_old_ones_it_read() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let a = Device::new(&tmp, "a", false);
+        let base = publish_base(&a, &remote).await;
+        let gone = object(ObjectKind::Blob, b"listado e nao entregue").0;
+        let old: Vec<_> = (1..=2u8).map(old_manifest).collect();
+        put_all(&remote, &old).await;
+        // o bom vem antes: ele é pedido e não é gravado, o que prova a fase de classificação
+        let order = vec![gone, base, old[0].0, old[1].0];
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let source = Refuser::new(remote, order.clone(), Some((old[1].0, refusal)));
+
+        let result = fresh_engine(&tmp, &local, 1).pull(&source).await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(source.gets(), order);
+        assert_eq!(local.has(&base).await, Ok(false));
+        assert_eq!(seen_epochs(&tmp), Some(vec![0]));
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_keeps_the_old_ones_read_before_it() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let a = Device::new(&tmp, "a", false);
+        let base = publish_base(&a, &remote).await;
+        let old = old_manifest(1);
+        put_all(&remote, std::slice::from_ref(&old)).await;
+        // uma pasta onde o manifest bom seria gravado: o `put` falha
+        fs::create_dir(tmp.path().join("pc-store").join(base.to_string())).unwrap();
+        let source = Refuser::new(remote, vec![old.0, base], None);
+
+        let result = fresh_engine(&tmp, &local, 1).pull(&source).await;
+
+        assert!(
+            matches!(result, Err(EngineError::Store(StoreError::Unavailable(_)))),
+            "{result:?}"
+        );
+        assert_eq!(source.gets(), vec![old.0, base]);
+        assert_eq!(seen_epochs(&tmp), Some(vec![0]));
+    }
+
+    /// O erro anota só o cache: a época mais nova não vira pendência numa rodada que aborta (a
+    /// próxima rodada `Ok` a vê de novo).
+    #[tokio::test]
+    async fn a_refused_round_neither_remembers_nor_holds_a_newer_epoch() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let newer = header_of_epoch(2, b"novo");
+        let old = old_manifest(1);
+        put_all(&remote, &[newer.clone(), old.clone()]).await;
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let mut source = Refuser::new(remote, vec![newer.0, old.0], Some((old.0, refusal)));
+        let engine = fresh_engine(&tmp, &local, 1);
+
+        let result = engine.pull(&source).await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(source.gets(), vec![newer.0, old.0]);
+        assert_eq!(seen_epochs(&tmp), None);
+        assert_eq!(engine.foreign_epochs().await, Ok(vec![]));
+
+        // o mesmo `Engine` não pode ter passado a pular a época nova
+        source.fail = None;
+        engine.pull(&source).await.unwrap();
+        assert_eq!(engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+    }
+
+    #[tokio::test]
+    async fn a_round_refused_before_any_manifest_writes_no_seen_file() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let blob = object(ObjectKind::Blob, b"um blob");
+        let old = old_manifest(1);
+        put_all(&remote, &[blob.clone(), old.clone()]).await;
+        let refusal = StoreError::Unavailable(io::ErrorKind::WouldBlock);
+        let source = Refuser::new(remote, vec![blob.0, old.0], Some((blob.0, refusal)));
+
+        let result = fresh_engine(&tmp, &local, 1).pull(&source).await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(!seen_file(&tmp).exists());
     }
 
     // ---------- o mesmo `Engine` não baixa de novo o que já rejeitou (P-56 item 3) ----------
