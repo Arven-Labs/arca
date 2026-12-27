@@ -705,7 +705,10 @@ where
                 read_bytes = read_bytes.saturating_add(read);
             }
             Ok(Fetched::Absent) => {}
-            Err(e) if refusal_aborts(&e, policy.origin) => return Err(e),
+            Err(e) if refusal_aborts(&e, policy.origin) => {
+                report.foreign_epochs.clear();
+                return Err(e);
+            }
             Err(_) => {}
         }
     }
