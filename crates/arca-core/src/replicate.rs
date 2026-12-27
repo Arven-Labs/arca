@@ -389,11 +389,44 @@ where
     K: Fn(&ObjectId) -> bool,
     C: Fn(&[u8]) -> Verdict,
 {
+    let (report, round) = replicate_partial(from, to, policy, budget).await;
+    round.map(|()| report)
+}
+
+/// Como `replicate_budgeted`, mas o relatório volta também quando a rodada aborta: o que foi
+/// acumulado até o erro (sem ordenar `foreign_epochs`). `Engine::pull` anota no `<estado>.seen`
+/// o que já tinha lido (P-56).
+pub(crate) async fn replicate_partial<A: BlobStore, B: BlobStore, K, C>(
+    from: &A,
+    to: &B,
+    policy: &SourcePolicy<'_, K, C>,
+    budget: &Budget<'_>,
+) -> (ReplicateReport, Result<(), StoreError>)
+where
+    K: Fn(&ObjectId) -> bool,
+    C: Fn(&[u8]) -> Verdict,
+{
+    let mut report = ReplicateReport::default();
+    let round = replicate_into(from, to, policy, budget, &mut report).await;
+    (report, round)
+}
+
+/// O corpo da rodada. `report` tem de chegar **vazio**: `blob_gap` é calculado dele.
+async fn replicate_into<A: BlobStore, B: BlobStore, K, C>(
+    from: &A,
+    to: &B,
+    policy: &SourcePolicy<'_, K, C>,
+    budget: &Budget<'_>,
+    report: &mut ReplicateReport,
+) -> Result<(), StoreError>
+where
+    K: Fn(&ObjectId) -> bool,
+    C: Fn(&[u8]) -> Verdict,
+{
     let max_bytes = budget.max_bytes;
     let max_objects = budget.max_objects;
     let mut spent_bytes: u64 = 0;
     let mut spent_objects: usize = 0;
-    let mut report = ReplicateReport::default();
     // Os manifests são listados ANTES de copiar os blobs: um manifest que a origem publicar
     // durante a rodada fica para a próxima, em vez de chegar sem os blobs que a lista de
     // blobs (já tirada) não viu.
@@ -414,7 +447,7 @@ where
             report.manifests_withheld = true;
             // nada é gravado, mas uma rotação não pode ficar escondida atrás de um blob ruim
             if policy.classify_foreign {
-                classify_foreign(from, ids, &have, policy, budget, &mut report).await?;
+                classify_foreign(from, ids, &have, policy, budget, report).await?;
             }
             break;
         }
@@ -475,14 +508,14 @@ where
                     // descartado: um hub hostil não faz cada rodada baixar lixo sem teto (P-45).
                     // O descartado não gasta objeto nem ocupa o lugar do bom.
                     if !spend(&mut spent_bytes, len, max_bytes) {
-                        stop_at_limit(&mut report, kind, Limit::Bytes);
+                        stop_at_limit(report, kind, Limit::Bytes);
                         break;
                     }
                     if discarded {
                         continue;
                     }
                     if !spend_object(&mut spent_objects, max_objects) {
-                        stop_at_limit(&mut report, kind, Limit::Objects);
+                        stop_at_limit(report, kind, Limit::Objects);
                         break;
                     }
                     to.put(&id, &bytes).await?;
@@ -503,11 +536,11 @@ where
                 Ok(Fetched::Corrupt { read }) => {
                     report.corrupt.push(id);
                     if !spend(&mut spent_bytes, read, max_bytes) {
-                        stop_at_limit(&mut report, kind, Limit::Bytes);
+                        stop_at_limit(report, kind, Limit::Bytes);
                         break;
                     }
                     if kind == ObjectKind::Blob && !spend_object(&mut spent_objects, max_objects) {
-                        stop_at_limit(&mut report, kind, Limit::Objects);
+                        stop_at_limit(report, kind, Limit::Objects);
                         break;
                     }
                 }
@@ -526,7 +559,7 @@ where
         }
     }
     report.foreign_epochs.sort_by_key(|f| (f.epoch, f.id.hash));
-    Ok(report)
+    Ok(())
 }
 
 /// Gasta `len` bytes do teto da rodada. `false` (e nada gasto) se não cabem no que sobrou: quem
