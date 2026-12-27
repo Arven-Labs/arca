@@ -1088,6 +1088,9 @@ impl<S: BlobStore> Engine<S> {
     /// que não coube no teto de pendências **não** entra no cache, para voltar na próxima rodada.
     async fn note_foreign(&self, mine: u32, seen: &[ForeignEpoch]) -> Result<(), EngineError> {
         let mut acks = self.load_acks().await?;
+        for f in seen {
+            self.foreign_seen.lock().unwrap().insert(f.id);
+        }
         let before = acks.clone();
         acks.drop_pending_up_to(mine);
         let mut cache = Vec::new();
