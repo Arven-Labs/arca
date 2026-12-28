@@ -2807,9 +2807,111 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forbidden_and_too_large_put_do_not_drain_the_upload() {
+    async fn read_only_put_is_discarded_up_to_its_length_and_releases_the_permits() {
         let setup = Setup::new();
         let gateway = setup.gateway(drain_limits(), vec![]);
+        let addr = serve(gateway.clone()).await;
+        let (id, _) = obj(ObjectKind::Blob, b"recusado");
+        let ro = ro_token(SUB_A, 1_000_000);
+        let length = 100_000u64;
+        let (mut stream, response) = put_head(addr, &ro, &id, length).await;
+        assert_eq!(response.status, 403);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(gateway.global.available_permits(), 15, "drenando");
+        stream
+            .write_all(&vec![0u8; (length - 1) as usize])
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(gateway.global.available_permits(), 15, "falta um byte");
+        stream.write_all(&[0u8]).await.unwrap();
+        assert!(permits_return_within(&gateway, Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn read_only_large_put_is_refused_with_403_and_drained() {
+        let setup = Setup::new();
+        let gateway = setup.gateway(drain_limits(), vec![]);
+        let addr = serve(gateway.clone()).await;
+        let (id, _) = obj(ObjectKind::Blob, b"grande");
+        let declared = 8 * 1024 * 1024;
+        let ro = ro_token(SUB_A, 1_000_000);
+        let (mut stream, response) = put_head(addr, &ro, &id, declared).await;
+        assert_eq!(response.status, 403);
+        stream
+            .write_all(&vec![0u8; declared as usize])
+            .await
+            .expect("o gateway drena o corpo recusado");
+        assert_eq!(setup.backend.puts(), 0);
+    }
+
+    #[tokio::test]
+    async fn read_only_put_without_a_free_slot_drains_the_upload() {
+        let setup = Setup::new();
+        let limits = Limits {
+            max_concurrent_requests: 1,
+            max_per_account: 1,
+            ..drain_limits()
+        };
+        let gateway = setup.gateway(limits, vec![]);
+        let addr = serve(gateway.clone()).await;
+        let busy = gateway.global.clone().try_acquire_owned().unwrap();
+        let (id, _) = obj(ObjectKind::Blob, b"grande");
+        let ro = ro_token(SUB_A, 1_000_000);
+        let declared = 8 * 1024 * 1024;
+        let (mut stream, response) = put_head(addr, &ro, &id, declared).await;
+        assert_eq!(response.status, 403);
+        assert_eq!(
+            gateway.account_semaphore(&label_a()).available_permits(),
+            1,
+            "sem vaga global, não adquire a da conta"
+        );
+        stream
+            .write_all(&vec![0u8; declared as usize])
+            .await
+            .expect("o gateway drena o corpo recusado");
+        assert_eq!(gateway.global.available_permits(), 0);
+        drop(busy);
+    }
+
+    #[tokio::test]
+    async fn read_only_put_over_the_account_limit_drains_the_upload() {
+        let setup = Setup::new();
+        let (gateway, addr) = always_limited(&setup).await;
+        let (id, _) = obj(ObjectKind::Blob, b"grande");
+        let ro = ro_token(SUB_A, 1_000_000);
+        let declared = 8 * 1024 * 1024;
+        let (mut stream, response) = put_head(addr, &ro, &id, declared).await;
+        assert_eq!(response.status, 429);
+        assert_eq!(gateway.global.available_permits(), 15, "drenando");
+        stream
+            .write_all(&vec![0u8; declared as usize])
+            .await
+            .expect("o gateway drena o corpo recusado");
+        assert!(permits_return_within(&gateway, Duration::from_secs(2)).await);
+    }
+
+    /// O relógio chega a `exp` entre o `verify` (primeira leitura) e a recusa de escopo
+    /// (segunda): o `403` não pode virar descarte.
+    #[tokio::test]
+    async fn read_only_token_expiring_at_the_scope_refusal_is_not_drained() {
+        let setup = Setup::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        let factory = TestFactory {
+            backend: setup.backend.clone(),
+        };
+        let gateway = Arc::new(
+            Gateway::new(verifier(), setup.ledger.clone(), factory, vec![])
+                .with_limits(drain_limits())
+                .with_clock(move || {
+                    if calls2.fetch_add(1, Ordering::SeqCst) == 0 {
+                        NOW
+                    } else {
+                        NOW + 1_800
+                    }
+                }),
+        );
         let addr = serve(gateway.clone()).await;
         let (id, _) = obj(ObjectKind::Blob, b"grande");
         let declared = 8 * 1024 * 1024;
@@ -2821,7 +2923,30 @@ mod tests {
             .await
             .is_err());
         assert_eq!(gateway.global.available_permits(), 16);
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+    }
 
+    #[tokio::test]
+    async fn read_only_put_above_the_object_cap_is_not_drained() {
+        let setup = Setup::new();
+        let gateway = setup.gateway(drain_limits(), vec![]);
+        let addr = serve(gateway.clone()).await;
+        let (id, _) = obj(ObjectKind::Blob, b"grande");
+        let ro = ro_token(SUB_A, 1_000_000);
+        let oversized = arca_core::server::MAX_BLOB_OBJECT_BYTES + 1;
+        let (mut stream, response) = put_head(addr, &ro, &id, oversized).await;
+        assert_eq!(response.status, 403);
+        assert!(stream.write_all(&vec![0u8; 8 * 1024 * 1024]).await.is_err());
+        assert_eq!(gateway.global.available_permits(), 16);
+    }
+
+    #[tokio::test]
+    async fn too_large_put_does_not_drain_the_upload() {
+        let setup = Setup::new();
+        let gateway = setup.gateway(drain_limits(), vec![]);
+        let addr = serve(gateway.clone()).await;
+        let (id, _) = obj(ObjectKind::Blob, b"grande");
+        let declared = 8 * 1024 * 1024;
         let rw = rw_token(SUB_A, i64::MAX as u64);
         let oversized = arca_core::server::MAX_BLOB_OBJECT_BYTES + 1;
         let (mut stream, response) = put_head(addr, &rw, &id, oversized).await;
@@ -2847,13 +2972,8 @@ mod tests {
         let setup = Setup::new();
         let (gateway, addr) = always_limited(&setup).await;
         let rw = rw_token(SUB_A, 1_000_000);
-        let ro = ro_token(SUB_A, 1_000_000);
         let too_large = arca_core::server::MAX_BLOB_OBJECT_BYTES + 1;
-        for (method, token, length) in [
-            ("PUT", &rw, too_large),
-            ("PUT", &ro, 100_000),
-            ("GET", &rw, 100_000),
-        ] {
+        for (method, token, length) in [("PUT", &rw, too_large), ("GET", &rw, 100_000)] {
             let _stream = refused_head(addr, method, token, length).await;
             assert_eq!(gateway.global.available_permits(), 16, "{method} {length}");
         }
