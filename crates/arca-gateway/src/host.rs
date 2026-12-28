@@ -507,7 +507,7 @@ impl<F: StoreFactory> Gateway<F> {
                         .with_retry_after(http::retry_after_seconds(wait)),
                 );
                 if let Ok(entitlement) = &verdict {
-                    if entitlement.exp > (self.clock)() {
+                    if entitlement.exp > 0 {
                         // Token de leitura não ocupa vaga: não limitaria o descarte e poderia tirar
                         // vaga de leituras da própria conta e de outras (P-58).
                         if entitlement.scope.can_write() {
