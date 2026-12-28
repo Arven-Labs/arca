@@ -510,7 +510,7 @@ impl<F: StoreFactory> Gateway<F> {
                     if entitlement.exp > (self.clock)() {
                         // Token de leitura não ocupa vaga: não limitaria o descarte e poderia tirar
                         // vaga de leituras da própria conta e de outras (P-58).
-                        if entitlement.scope.can_write() {
+                        if entitlement.scope.can_write() && entitlement.exp == 0 {
                             self.discard_refused_upload(&mut served, &label, head);
                         } else {
                             self.discard_without_permits(&mut served, head);
