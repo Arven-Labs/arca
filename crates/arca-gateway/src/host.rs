@@ -508,7 +508,13 @@ impl<F: StoreFactory> Gateway<F> {
                 );
                 if let Ok(entitlement) = &verdict {
                     if entitlement.exp > (self.clock)() {
-                        self.discard_refused_upload(&mut served, &label, head);
+                        // Token de leitura não ocupa vaga: não limitaria o descarte e negaria a
+                        // restauração da própria conta (P-58).
+                        if entitlement.scope.can_write() {
+                            self.discard_refused_upload(&mut served, &label, head);
+                        } else {
+                            self.discard_without_permits(&mut served, head);
+                        }
                     }
                 }
                 return served;
@@ -529,8 +535,7 @@ impl<F: StoreFactory> Gateway<F> {
         if method == "PUT" && !entitlement.scope.can_write() {
             let mut served = Served::text(403, "this token cannot write");
             if entitlement.exp > (self.clock)() {
-                let label = AccountLabel::of(&entitlement.account_id);
-                self.discard_refused_upload(&mut served, &label, head);
+                self.discard_without_permits(&mut served, head);
             }
             return served;
         }
@@ -698,11 +703,11 @@ impl<F: StoreFactory> Gateway<F> {
         }
     }
 
-    /// Envio recusado pelo limite de pedidos da própria conta (`429`) ou pelo escopo só de
-    /// leitura (`403`): marca o corpo para descarte, senão o cliente que ainda envia não lê a
-    /// recusa (P-53, P-58). Segura as mesmas vagas de um
-    /// envio aceito se as duas estiverem livres; sem vaga livre, marca sem segurar (o descarte
-    /// fica no teto de conexões e no prazo total). Sem corpo plausível, fecha sem drenar.
+    /// Envio com token de escrita recusado pelo limite de pedidos da própria conta: marca o
+    /// corpo para descarte, senão o cliente que ainda envia não lê o `429` (P-53). Segura as
+    /// mesmas vagas de um envio aceito se as duas estiverem livres; sem vaga livre, marca sem
+    /// segurar (o descarte fica no teto de conexões e no prazo total). Sem corpo plausível,
+    /// fecha sem drenar.
     fn discard_refused_upload(
         &self,
         served: &mut Served,
@@ -750,7 +755,8 @@ impl<F: StoreFactory> Gateway<F> {
     }
 
     /// Marca o descarte sem adquirir nem soltar vaga: usado no `503` de vagas (não pode
-    /// readquirir uma vaga recém-liberada) e na pré-checagem, que já segura as vagas do pedido.
+    /// readquirir uma vaga recém-liberada), na pré-checagem, que já segura as vagas do pedido,
+    /// e nas recusas do token de leitura (`403` e `429`, P-58).
     fn discard_without_permits(&self, served: &mut Served, head: &RequestHead) {
         if let Some(length) = discardable_upload_length(head) {
             served.discard = length;
