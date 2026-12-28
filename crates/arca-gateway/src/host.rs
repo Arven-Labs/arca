@@ -2746,7 +2746,7 @@ mod tests {
                     if calls2.fetch_add(1, Ordering::SeqCst) == 0 {
                         NOW
                     } else {
-                        NOW + 2_000
+                        NOW + 1_800
                     }
                 }),
         );
@@ -2812,8 +2812,26 @@ mod tests {
         assert_eq!(gateway.global.available_permits(), 16);
     }
 
+    /// Espera todas as conexões voltarem ao teto; `false` se passar de `limit`.
+    async fn connections_return_within(gateway: &Gateway<TestFactory>, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        while gateway.connections.available_permits() < gateway.limits.max_connections {
+            if tokio::time::Instant::now() > deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
+    }
+
+    /// Token de leitura não ocupa vaga de requisição durante o descarte: só a conexão.
+    fn assert_no_slot_taken(gateway: &Gateway<TestFactory>) {
+        assert_eq!(gateway.global.available_permits(), 16);
+        assert_eq!(gateway.account_semaphore(&label_a()).available_permits(), 4);
+    }
+
     #[tokio::test]
-    async fn read_only_put_is_discarded_up_to_its_length_and_releases_the_permits() {
+    async fn read_only_put_is_discarded_up_to_its_length_without_taking_a_slot() {
         let setup = Setup::new();
         let gateway = setup.gateway(drain_limits(), vec![]);
         let addr = serve(gateway.clone()).await;
@@ -2823,15 +2841,33 @@ mod tests {
         let (mut stream, response) = put_head(addr, &ro, &id, length).await;
         assert_eq!(response.status, 403);
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(gateway.global.available_permits(), 15, "drenando");
+        assert_eq!(gateway.connections.available_permits(), 63, "drenando");
+        assert_no_slot_taken(&gateway);
         stream
             .write_all(&vec![0u8; (length - 1) as usize])
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(gateway.global.available_permits(), 15, "falta um byte");
+        assert_eq!(gateway.connections.available_permits(), 63, "falta um byte");
         stream.write_all(&[0u8]).await.unwrap();
-        assert!(permits_return_within(&gateway, Duration::from_secs(2)).await);
+        assert!(connections_return_within(&gateway, Duration::from_secs(2)).await);
+    }
+
+    /// O cliente real enxerga o `403` num envio grande, e não uma conexão cortada.
+    #[tokio::test]
+    async fn hub_client_sees_the_scope_refusal_on_a_large_upload() {
+        let setup = Setup::new();
+        let gateway = setup.gateway(drain_limits(), vec![]);
+        let addr = serve(gateway).await;
+        let store =
+            arca_core::hub::HubStore::new(&format!("http://{addr}"), &ro_token(SUB_A, 100_000_000))
+                .unwrap();
+        let (id, bytes) = obj(ObjectKind::Blob, &vec![7u8; 4 * 1024 * 1024]);
+        assert_eq!(
+            store.put(&id, &bytes).await,
+            Err(StoreError::Unavailable(io::ErrorKind::PermissionDenied))
+        );
+        assert_eq!(setup.backend.puts(), 0);
     }
 
     #[tokio::test]
@@ -2876,12 +2912,11 @@ mod tests {
             .write_all(&vec![0u8; declared as usize])
             .await
             .expect("o gateway drena o corpo recusado");
-        assert_eq!(gateway.global.available_permits(), 0);
         drop(busy);
     }
 
     #[tokio::test]
-    async fn read_only_put_over_the_account_limit_drains_the_upload() {
+    async fn read_only_put_over_the_account_limit_drains_without_taking_a_slot() {
         let setup = Setup::new();
         let (gateway, addr) = always_limited(&setup).await;
         let (id, _) = obj(ObjectKind::Blob, b"grande");
@@ -2889,12 +2924,13 @@ mod tests {
         let declared = 8 * 1024 * 1024;
         let (mut stream, response) = put_head(addr, &ro, &id, declared).await;
         assert_eq!(response.status, 429);
-        assert_eq!(gateway.global.available_permits(), 15, "drenando");
+        assert_eq!(gateway.connections.available_permits(), 63, "drenando");
+        assert_no_slot_taken(&gateway);
         stream
             .write_all(&vec![0u8; declared as usize])
             .await
             .expect("o gateway drena o corpo recusado");
-        assert!(permits_return_within(&gateway, Duration::from_secs(2)).await);
+        assert!(connections_return_within(&gateway, Duration::from_secs(2)).await);
     }
 
     /// O relógio chega a `exp` entre o `verify` (primeira leitura) e a recusa de escopo
