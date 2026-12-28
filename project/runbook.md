@@ -173,9 +173,11 @@ Ela substitui a compilação do passo 1 de "Primeira subida"; o resto daquela se
   ```
 
   **A trava por conta entre dois contêineres não foi medida:** até ser, pare o gateway antes do
-  purge. Parado assim, um `PUT` já entregue ao S3 pode aparecer depois da listagem final: religue o
-  gateway (a conta excluída passa a receber `410` em todo `PUT`) e **rode o purge de novo** depois
-  de alguns minutos, sem parar o gateway. O prazo é uma estimativa, não medida.
+  purge. Parado assim, um `PUT` já entregue ao S3 pode aparecer depois da listagem final: **se o
+  purge terminou** (imprimiu `scanned=... deleted=...`), religue o gateway (a conta excluída não
+  grava mais nada) e **rode o purge de novo** depois de alguns minutos, sem parar o gateway, com o
+  ledger em volume local. O prazo é uma estimativa, não medida. Se o purge falhou, a conta pode
+  ainda aceitar envios: repita-o com o gateway parado.
 
 O CI (`Gateway image`) constrói a imagem e a testa contra um Garage por `http`, inclusive um purge
 com o gateway parado. TLS até o S3, arm64, o S3 de produção e o purge com o gateway no ar em outro
