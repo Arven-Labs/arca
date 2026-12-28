@@ -142,20 +142,24 @@ Ela substitui a compilação do passo 1 de "Primeira subida"; o resto daquela se
   `ARCA_GATEWAY_LEDGER_PATH=/var/lib/arca-gateway/ledger.db`. O volume novo nasce do `10001`, modo
   `0700`. Uma pasta do host montada no lugar precisa do mesmo dono e modo. **Sem volume o gateway
   sobe assim mesmo**, com o ledger dentro do contêiner, e cotas e tombstones somem ao recriá-lo.
-- **Escuta:** use `ARCA_GATEWAY_LISTEN=0.0.0.0:<porta>` e não publique a porta: só o proxy, na
-  mesma rede de contêineres, a alcança.
+- **Escuta:** use `ARCA_GATEWAY_LISTEN=0.0.0.0:<porta>`, não publique a porta e use uma rede só
+  do proxy e do gateway: qualquer contêiner dela (e o host) alcança a porta.
 - **Proxy:** `ARCA_GATEWAY_TRUSTED_PROXIES` é um CIDR, não um endereço solto (`172.20.0.2/32`; sem
   a barra o gateway não sobe). Dê IP fixo ao proxy: se o IP mudar, o `X-Forwarded-For` passa a ser
   ignorado sem aviso e o limite de falhas de autenticação vale para todos os clientes juntos.
-- **Reinício:** configure uma política de reinício. Com um `PUT` pendente no ledger e o S3 fora do
-  ar, a subida sai com código 1.
+- **Reinício:** configure uma política de reinício (`unless-stopped`: com `always`, um gateway
+  parado à mão volta quando o Docker reinicia). Com um `PUT` pendente no ledger e o S3 fora do ar,
+  a subida sai com código 1.
 - **Parada:** o sinal é `SIGKILL` (o gateway não trata sinais). O cliente de um `PUT` em voo fica
-  sem resposta; o objeto pode ou não ter sido gravado.
+  sem resposta; o objeto pode ou não ter sido gravado. Se ele aparecer no S3 depois da
+  reconciliação da subida, não conta na cota até ser reenviado.
 - **Ambiente:** `--env-file` **não remove aspas**; escreva os valores sem elas (um `purge.env`
   carregado com `. arquivo` pode ter aspas e não servir aqui). Quem acessa o Docker lê a credencial
   do S3 em `docker inspect`.
-- **Memória e logs:** o pior caso de memória é ~8 GiB (ver "Limites conhecidos"); os logs do Docker
-  trazem o `account_label`, então limite a rotação e a retenção deles.
+- **Memória e logs:** o pior caso de memória é ~8 GiB (ver "Limites embutidos"); os logs do Docker
+  trazem o `account_label`, então configure a rotação e limite a retenção deles.
+- **Imagens base:** fixadas por digest no `Dockerfile`, sem PRs automáticos (P-57). Antes de cada
+  publicação, confira se há digest novo.
 - **Sem checagem de saúde interna:** não há shell nem `curl`. Uma sonda de fora sem token conta
   como falha de autenticação (20 em 60 s bloqueiam o IP).
 - **Purge:** mesma imagem, mesmo volume, ambiente `ARCA_GATEWAY_PURGE_*` (com
@@ -169,8 +173,9 @@ Ela substitui a compilação do passo 1 de "Primeira subida"; o resto daquela se
   ```
 
   **A trava por conta entre dois contêineres não foi medida:** até ser, pare o gateway antes do
-  purge. Parado assim, um `PUT` já entregue ao S3 pode aparecer depois da listagem final: **rode o
-  purge de novo** depois de alguns minutos.
+  purge. Parado assim, um `PUT` já entregue ao S3 pode aparecer depois da listagem final: religue o
+  gateway (a conta excluída passa a receber `410` em todo `PUT`) e **rode o purge de novo** depois
+  de alguns minutos, sem parar o gateway. O prazo é uma estimativa, não medida.
 
 O CI (`Gateway image`) constrói a imagem e a testa contra um Garage por `http`, inclusive um purge
 com o gateway parado. TLS até o S3, arm64, o S3 de produção e o purge com o gateway no ar em outro

@@ -206,13 +206,16 @@ printf '%s\n' "$ACCOUNT" | timeout -k 5 60 docker run --rm -i --network "$NET" \
     --entrypoint /usr/local/bin/arca-gateway-purge "$IMAGE" "$ACCOUNT" >"$WORK/purge" 2>&1
 status=$?
 [ "$status" = 0 ] || fail "purge: saiu com $status, não 0"
-grep -q ' deleted=1 ' "$WORK/purge" || fail "purge: não apagou o objeto da conta"
+grep -q ' deleted=1 ' "$WORK/purge" ||
+    fail "purge: esperava deleted=1, veio '$(grep -o 'scanned=.*' "$WORK/purge")'"
 start
 expect "depois do purge: envio" 410 -X PUT -H "$bearer" --data-binary "@$WORK/objeto" "$object"
+expect "depois do purge: leitura" 404 -H "$bearer" "$object"
 docker logs "$APP" >>"$WORK/logs" 2>&1
 
 # Premissa: sem uma linha conhecida, a ausência do segredo não diz nada.
-grep -q 'auth refused' "$WORK/logs" || fail "logs: nenhuma recusa apareceu"
+grep -q 'token signature is invalid' "$WORK/logs" ||
+    fail "logs: a recusa do token de outra chave não apareceu"
 leaked=0
 cat "$WORK/logs" "$WORK/purge" >"$WORK/todos"
 grep -qF "$secret" "$WORK/todos" && { fail "logs: o segredo do S3 apareceu"; leaked=1; }

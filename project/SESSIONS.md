@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-27 — Sessão 246 (individual, imagem Docker do `arca-gateway`; ADR 0016 do arven, item 6; arca#935)
+
+- **Pedido**: "sim, segue com a imagem do gateway"; plano aprovado (plan mode).
+- **Feito**: `Dockerfile` (dois binários, distroless `cc` sem shell, uid 10001, ledger 0700, `STOPSIGNAL SIGKILL`), `.dockerignore`, teste da imagem contra um Garage (`crates/arca-gateway/imagem/testar.sh`), job `Gateway image` e seção "Imagem de contêiner" no runbook. Nenhum código Rust mudou.
+- **Decisões do dono**: parar com `SIGKILL`; base distroless; **sem** `dependabot.yml` (ele tinha escolhido ligar, sem eu dizer que o ADR 0006 proíbe; revisto na mesma sessão). O arven tem um `dependabot.yml`, contra o mesmo ADR: não mexi.
+- **Rodadas vermelhas**: esqueleto, runs 52206406776 (13 falhas) e 52207843673 (14). As de envio, leitura e cota caíram por defeito do **teste** (cota abaixo do bloco de 4096 e corpo sem envelope do arca), não da imagem: não contam. As asserções acrescentadas depois da revisão (purge real, `410`, `404`, token de outra chave, código 137, shell em qualquer pasta) **não tiveram rodada vermelha**.
+- **Revisão**: `security-auditor` e `adversarial-reviewer`, duas leituras cada; nada crítico, os importantes (comando do purge errado no runbook, repetir o purge, CIDR, `PUT` em voo, shell da `:debug`, `grep -q` com `pipefail`) aplicados. As correções da segunda leitura não foram relidas.
+- **Não verificado**: nada construído na VM; P-57.
+
 ### 2026-12-27 — Sessão 245 (individual, P-56 (7): a rodada de `pull` que aborta também anota a pendência de chave mais nova; arca#929)
 
 - **Pedido**: "segue a recomendação"; o dono escolheu o P-56 (7) e aprovou o plano (plan mode).
