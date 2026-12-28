@@ -188,6 +188,7 @@ stop
 
 # Contêiner novo, mesmo volume: o ledger lembra o que a conta já usou.
 docker rm "$APP" >/dev/null || abort "remover o contêiner"
+VOL=gateway-outro-$SUFFIX
 start
 expect "depois de recriar: leitura" 200 -H "$bearer" "$object"
 cmp -s "$WORK/body" "$WORK/objeto" || fail "depois de recriar: os bytes mudaram"
