@@ -1,0 +1,5 @@
+# Só o que o build usa.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
