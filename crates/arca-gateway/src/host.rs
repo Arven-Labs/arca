@@ -535,7 +535,7 @@ impl<F: StoreFactory> Gateway<F> {
         if method == "PUT" && !entitlement.scope.can_write() {
             let mut served = Served::text(403, "this token cannot write");
             if entitlement.exp > (self.clock)() {
-                self.discard_without_permits(&mut served, head);
+                served.discard = declared_length(head).unwrap_or(0);
             }
             return served;
         }
