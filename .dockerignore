@@ -3,3 +3,8 @@
 !Cargo.toml
 !Cargo.lock
 !crates
+**/target
+**/.env*
+**/*.key
+**/*.pem
+**/*.age

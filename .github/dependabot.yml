@@ -1,7 +1,0 @@
-# Só as imagens base do Dockerfile, fixadas por digest.
-version: 2
-updates:
-  - package-ecosystem: docker
-    directory: /
-    schedule:
-      interval: weekly

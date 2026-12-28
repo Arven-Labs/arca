@@ -12,7 +12,7 @@ COPY --from=build /src/target/release/arca-gateway /src/target/release/arca-gate
 # Ledger e travas. Um volume nomeado montado aqui nasce com este dono e este modo.
 COPY --from=build --chown=10001:10001 /state/ /var/lib/
 USER 10001:10001
-# O gateway não trata sinais e, como processo 1, ignoraria o SIGTERM até o prazo do `docker stop`.
-# Não há envio em voo a drenar (runbook); o ledger reconcilia na subida.
+# O gateway não trata sinais: como processo 1, ignora o SIGTERM, segue atendendo até o prazo do
+# `docker stop` e morre do mesmo jeito. Não há encerramento que drene um PUT em voo (runbook).
 STOPSIGNAL SIGKILL
 ENTRYPOINT ["/usr/local/bin/arca-gateway"]
