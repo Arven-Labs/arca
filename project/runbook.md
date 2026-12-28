@@ -129,6 +129,60 @@ Configuração **própria**: não lê as variáveis do gateway nem faz fallback 
 | `ARCA_GATEWAY_PURGE_S3_SECRET_ACCESS_KEY` | sim | Segredo correspondente (zerizado; redigido em `Debug`). |
 | `ARCA_GATEWAY_PURGE_S3_ALLOW_HTTP` | não | `true`/`false`; padrão `false`. Só desenvolvimento. |
 
+## Imagem de contêiner
+
+```bash
+docker build -t arca-gateway .   # na raiz do repo
+```
+
+A imagem traz os dois binários em `/usr/local/bin`, não tem shell e roda como uid/gid `10001`.
+Ela substitui a compilação do passo 1 de "Primeira subida"; o resto daquela seção vale.
+
+- **Ledger:** monte um volume nomeado em `/var/lib/arca-gateway` e aponte
+  `ARCA_GATEWAY_LEDGER_PATH=/var/lib/arca-gateway/ledger.db`. O volume novo nasce do `10001`, modo
+  `0700`. Uma pasta do host montada no lugar precisa do mesmo dono e modo. **Sem volume o gateway
+  sobe assim mesmo**, com o ledger dentro do contêiner, e cotas e tombstones somem ao recriá-lo.
+- **Escuta:** use `ARCA_GATEWAY_LISTEN=0.0.0.0:<porta>`, não publique a porta e use uma rede só
+  do proxy e do gateway: qualquer contêiner dela (e o host) alcança a porta.
+- **Proxy:** `ARCA_GATEWAY_TRUSTED_PROXIES` é um CIDR, não um endereço solto (`172.20.0.2/32`; sem
+  a barra o gateway não sobe). Dê IP fixo ao proxy: se o IP mudar, o `X-Forwarded-For` passa a ser
+  ignorado sem aviso e o limite de falhas de autenticação vale para todos os clientes juntos.
+- **Reinício:** configure uma política de reinício (`unless-stopped`: com `always`, um gateway
+  parado à mão volta quando o Docker reinicia). Com um `PUT` pendente no ledger e o S3 fora do ar,
+  a subida sai com código 1.
+- **Parada:** o sinal é `SIGKILL` (o gateway não trata sinais). O cliente de um `PUT` em voo fica
+  sem resposta; o objeto pode ou não ter sido gravado. Se ele aparecer no S3 depois da
+  reconciliação da subida, não conta na cota até ser reenviado.
+- **Ambiente:** `--env-file` **não remove aspas**; escreva os valores sem elas (um `purge.env`
+  carregado com `. arquivo` pode ter aspas e não servir aqui). Quem acessa o Docker lê a credencial
+  do S3 em `docker inspect`.
+- **Memória e logs:** o pior caso de memória é ~8 GiB (ver "Limites embutidos"); os logs do Docker
+  trazem o `account_label`, então configure a rotação e limite a retenção deles.
+- **Imagens base:** fixadas por digest no `Dockerfile`, sem PRs automáticos (P-57). Antes de cada
+  publicação, confira se há digest novo.
+- **Sem checagem de saúde interna:** não há shell nem `curl`. Uma sonda de fora sem token conta
+  como falha de autenticação (20 em 60 s bloqueiam o IP).
+- **Purge:** mesma imagem, mesmo volume, ambiente `ARCA_GATEWAY_PURGE_*` (com
+  `ARCA_GATEWAY_PURGE_LEDGER_PATH=/var/lib/arca-gateway/ledger.db`). O `-i` é obrigatório: sem ele
+  a confirmação lê fim de arquivo e nada é apagado.
+
+  ```bash
+  docker run --rm -it --network <rede> --env-file <purge.env> \
+    -v <volume>:/var/lib/arca-gateway \
+    --entrypoint /usr/local/bin/arca-gateway-purge arca-gateway <account-id>
+  ```
+
+  **A trava por conta entre dois contêineres não foi medida:** até ser, pare o gateway antes do
+  purge. Parado assim, um `PUT` já entregue ao S3 pode aparecer depois da listagem final: **se o
+  purge terminou** (imprimiu `scanned=... deleted=...`), religue o gateway (a conta excluída não
+  grava mais nada) e **rode o purge de novo** depois de alguns minutos, sem parar o gateway, com o
+  ledger em volume local. O prazo é uma estimativa, não medida. Se o purge falhou, a conta pode
+  ainda aceitar envios: repita-o com o gateway parado.
+
+O CI (`Gateway image`) constrói a imagem e a testa contra um Garage por `http`, inclusive um purge
+com o gateway parado. TLS até o S3, arm64, o S3 de produção e o purge com o gateway no ar em outro
+contêiner não são testados.
+
 ## Primeira subida
 
 1. **Compile** na versão da `main` (Rust 1.89+, igual ao `rust-version` do workspace; o
@@ -138,7 +192,7 @@ Configuração **própria**: não lê as variáveis do gateway nem faz fallback 
    ```
    Instale os dois binários (`target/release/arca-gateway` e
    `target/release/arca-gateway-purge`) no host, sob um supervisor (systemd/semelhante não vem
-   no repo). Não há imagem de contêiner nem release pronta no repo.
+   no repo). Não há release pronta nem imagem publicada; para contêiner, veja "Imagem de contêiner".
 2. **Prepare** bucket e credenciais conforme a seção anterior, o diretório privado do ledger,
    o arquivo de ambiente do gateway (`0600`) e o do purge (`0600`, só onde a ferramenta rodar).
 3. **Suba o gateway.** Na subida ele, nesta ordem: remove as variáveis de proxy, lê a
@@ -187,7 +241,8 @@ Pré-requisitos: `account_id` canônico (UUID v7 minúsculo com hífens, sem nor
 ambiente `ARCA_GATEWAY_PURGE_*` carregado e o **mesmo ledger** do gateway (mesmo caminho
 canônico e volume; os dois processos precisam de permissão de escrita no diretório das travas).
 O gateway pode ficar no ar: a ferramenta grava o tombstone `purging` e espera o `flock`
-exclusivo dos `PUT` em voo.
+exclusivo dos `PUT` em voo. **Exceção, em contêiner:** a trava entre dois contêineres não foi
+medida; siga "Imagem de contêiner".
 
 ```bash
 set -a; . /etc/arca-gateway/purge.env; set +a   # env com ARCA_GATEWAY_PURGE_*
@@ -289,9 +344,9 @@ S3/Garage/B2 reais). Use provedor com listagem consistente ou confira/repita a l
 
 - **Nenhum passo deste runbook foi exercido num host real de produção.** O que foi medido no
   CI: host/ledger/purge em loopback; testes `real_s3_gateway_*`/`real_s3_purge_*` exercitam a
-  biblioteca contra o Garage real no job `s3-garage` (Sessões 205–206), **não** os binários
-  (`main`/`from_env`) nem dois processos reais simultâneos; o `from_env` do gateway não tem
-  teste de integração próprio (a prova é unitária por `from_lookup`). A conferência do Garage
+  biblioteca contra o Garage real no job `s3-garage` (Sessões 205–206). Os binários
+  (`main`/`from_env`) rodam contra um Garage no job `Gateway image`, pela imagem, um de cada vez:
+  **não** há teste com os dois processos simultâneos. A conferência do Garage
   v2.5.0 (item 10) é leitura de fonte/docs, sem execução viva contra a imagem do CI.
 - **Proxy TLS não medido** (P-53 (b)): não se sabe se o `429`/descarte chega pelo proxy
   escolhido; medir antes de abrir para usuários. P-53 (e) também não medido nas duas metades:

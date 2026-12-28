@@ -1,0 +1,10 @@
+# Só o que o build usa.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+**/target
+**/.env*
+**/*.key
+**/*.pem
+**/*.age
