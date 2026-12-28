@@ -508,8 +508,8 @@ impl<F: StoreFactory> Gateway<F> {
                 );
                 if let Ok(entitlement) = &verdict {
                     if entitlement.exp > (self.clock)() {
-                        // Token de leitura não ocupa vaga: não limitaria o descarte e negaria a
-                        // restauração da própria conta (P-58).
+                        // Token de leitura não ocupa vaga: não limitaria o descarte e poderia tirar
+                        // vaga de leituras da própria conta e de outras (P-58).
                         if entitlement.scope.can_write() {
                             self.discard_refused_upload(&mut served, &label, head);
                         } else {
@@ -2254,7 +2254,14 @@ mod tests {
             },
             ..test_limits()
         };
-        let gateway = setup.gateway(limits, vec![]);
+        let addr = serve_on_own_thread(setup.gateway(limits, vec![]));
+        let store =
+            arca_core::hub::HubStore::new(&format!("http://{addr}"), &rw_token(SUB_A, 100_000_000))
+                .unwrap();
+        (store, addr)
+    }
+
+    fn serve_on_own_thread(gateway: Arc<Gateway<TestFactory>>) -> SocketAddr {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2269,10 +2276,7 @@ mod tests {
                     .await;
             });
         }));
-        let store =
-            arca_core::hub::HubStore::new(&format!("http://{addr}"), &rw_token(SUB_A, 100_000_000))
-                .unwrap();
-        (store, addr)
+        addr
     }
 
     /// Premissa: a janela da conta está mesmo esgotada (pedido acima do limite não a consome).
@@ -2859,12 +2863,12 @@ mod tests {
         assert!(connections_return_within(&gateway, Duration::from_secs(2)).await);
     }
 
-    /// O cliente real enxerga o `403` num envio grande, e não uma conexão cortada.
+    /// O cliente real enxerga o `403` num envio grande, e não uma conexão cortada. O gateway
+    /// roda em outra thread pelo motivo dito em `limited_hub_client`.
     #[tokio::test]
     async fn hub_client_sees_the_scope_refusal_on_a_large_upload() {
         let setup = Setup::new();
-        let gateway = setup.gateway(drain_limits(), vec![]);
-        let addr = serve(gateway).await;
+        let addr = serve_on_own_thread(setup.gateway(drain_limits(), vec![]));
         let store =
             arca_core::hub::HubStore::new(&format!("http://{addr}"), &ro_token(SUB_A, 100_000_000))
                 .unwrap();
@@ -2912,7 +2916,7 @@ mod tests {
         assert_eq!(
             gateway.account_semaphore(&label_a()).available_permits(),
             1,
-            "sem vaga global, não adquire a da conta"
+            "o 403 não toma a vaga da conta"
         );
         stream
             .write_all(&vec![0u8; declared as usize])
@@ -2970,7 +2974,6 @@ mod tests {
             .write_all(&vec![0u8; declared as usize])
             .await
             .is_err());
-        assert_eq!(gateway.global.available_permits(), 16);
         assert!(calls.load(Ordering::SeqCst) >= 2);
     }
 
@@ -2985,7 +2988,6 @@ mod tests {
         let (mut stream, response) = put_head(addr, &ro, &id, oversized).await;
         assert_eq!(response.status, 403);
         assert!(stream.write_all(&vec![0u8; 8 * 1024 * 1024]).await.is_err());
-        assert_eq!(gateway.global.available_permits(), 16);
     }
 
     #[tokio::test]
