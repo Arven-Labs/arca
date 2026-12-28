@@ -507,7 +507,7 @@ impl<F: StoreFactory> Gateway<F> {
                         .with_retry_after(http::retry_after_seconds(wait)),
                 );
                 if let Ok(entitlement) = &verdict {
-                    if entitlement.scope.can_write() && entitlement.exp > (self.clock)() {
+                    if entitlement.exp > (self.clock)() {
                         self.discard_refused_upload(&mut served, &label, head);
                     }
                 }
@@ -527,7 +527,12 @@ impl<F: StoreFactory> Gateway<F> {
         };
 
         if method == "PUT" && !entitlement.scope.can_write() {
-            return Served::text(403, "this token cannot write");
+            let mut served = Served::text(403, "this token cannot write");
+            if entitlement.exp > (self.clock)() {
+                let label = AccountLabel::of(&entitlement.account_id);
+                self.discard_refused_upload(&mut served, &label, head);
+            }
+            return served;
         }
         let label = AccountLabel::of(&entitlement.account_id);
         let Some(global_permit) = self.global.clone().try_acquire_owned().ok() else {
@@ -693,8 +698,9 @@ impl<F: StoreFactory> Gateway<F> {
         }
     }
 
-    /// Envio recusado pelo limite de pedidos da própria conta: marca o corpo para descarte,
-    /// senão o cliente que ainda envia não lê o `429` (P-53). Segura as mesmas vagas de um
+    /// Envio recusado pelo limite de pedidos da própria conta (`429`) ou pelo escopo só de
+    /// leitura (`403`): marca o corpo para descarte, senão o cliente que ainda envia não lê a
+    /// recusa (P-53, P-58). Segura as mesmas vagas de um
     /// envio aceito se as duas estiverem livres; sem vaga livre, marca sem segurar (o descarte
     /// fica no teto de conexões e no prazo total). Sem corpo plausível, fecha sem drenar.
     fn discard_refused_upload(
