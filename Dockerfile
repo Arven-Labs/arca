@@ -4,7 +4,7 @@ FROM rust:1.100.1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f2
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
-RUN cargo build --release --locked -p arca-gateway && install -d -m 0700 /state/arca-gateway
+RUN cargo build --release --locked -p arca-gateway && install -d -m 0755 /state/arca-gateway
 
 # Sem shell nem gerenciador de pacotes; já traz as autoridades certificadoras.
 FROM gcr.io/distroless/cc-debian13@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f3e3cc2ecca5eae6bd1ee76890a
