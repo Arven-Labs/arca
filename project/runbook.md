@@ -61,8 +61,9 @@ do Unix o `PUT` é recusado e o purge se recusa a rodar.
   Atrás do proxy, o teto global de conexões (64) vale para o proxy, e acima de 64 conexões
   simultâneas o gateway **fecha a conexão nova sem resposta HTTP**: **o front deve limitar
   conexões e taxa**. Conexões lentas pré-auth não têm limite por IP: cada uma é cortada pelo
-  prazo de cabeçalho de 10 s e o conjunto ocupa no máximo as 64 vagas. Medir se o `429` chega
-  pelo proxy TLS escolhido antes de abrir para usuários ainda não foi feito (P-53 (b)).
+  prazo de cabeçalho de 10 s e o conjunto ocupa no máximo as 64 vagas. O `429` da conta chegou
+  atrás de um `nginx` com TLS no CI do arven (arven#479); outro proxy ou rede real não foram
+  medidos (P-53 (b)).
 - **Credenciais S3.** A credencial do gateway lista, lê e grava, **sem apagar**; a credencial do
   purge (delete) vive fora do gateway e só é usada pelo `arca-gateway-purge`. Nenhuma das duas
   vai para código, arquivo versionado ou log; guarde o arquivo de ambiente com permissão
@@ -175,14 +176,15 @@ Ela substitui a compilação do passo 1 de "Primeira subida"; o resto daquela se
   **O gateway pode ficar no ar** se os dois contêineres usam o mesmo volume local, no mesmo host.
   Medido em 2026-12-28 pelo CI do arven (`deploy/testar.sh`, arven#479, gateway do commit
   `19d5cd6`): o purge esperou um `PUT` em voo do outro contêiner, o envio novo recebeu `410`, e o
-  objeto em voo também foi apagado. Volume em rede, ou contêineres em hosts diferentes, não foi
-  medido: nesses casos, pare o gateway antes do purge.
+  objeto em voo também foi apagado. O envio em voo foi segurado pausando o Garage. Volume em
+  rede, ou contêineres em hosts diferentes, não foi medido: nesses casos, pare o gateway antes do
+  purge.
 
   Se o gateway foi parado ou morto com um `PUT` em voo, o objeto já entregue ao S3 pode aparecer
   depois da listagem final: **se o purge terminou** (imprimiu `scanned=... deleted=...`), religue o
   gateway (a conta excluída não grava mais nada) e **rode o purge de novo** depois de alguns
   minutos, com o ledger em volume local. O prazo é uma estimativa, não medida. Se o purge falhou, a
-  conta pode ainda aceitar envios: repita-o.
+  conta pode ainda aceitar envios: repita-o (com o gateway parado, fora do caso medido).
 
 O CI (`Gateway image`) constrói a imagem e a testa contra um Garage por `http`, inclusive um purge
 com o gateway parado. O purge com o gateway no ar em outro contêiner é testado só no CI do arven,
@@ -351,10 +353,11 @@ S3/Garage/B2 reais). Use provedor com listagem consistente ou confira/repita a l
   CI: host/ledger/purge em loopback; testes `real_s3_gateway_*`/`real_s3_purge_*` exercitam a
   biblioteca contra o Garage real no job `s3-garage` (Sessões 205–206). Os binários
   (`main`/`from_env`) rodam contra um Garage no job `Gateway image`, pela imagem, um de cada vez:
-  **não** há teste com os dois processos simultâneos. A conferência do Garage
+  **não** há, no CI daqui, teste com os dois processos simultâneos (o do arven roda os dois,
+  arven#479). A conferência do Garage
   v2.5.0 (item 10) é leitura de fonte/docs, sem execução viva contra a imagem do CI.
-- **Proxy TLS não medido** (P-53 (b)): não se sabe se o `429`/descarte chega pelo proxy
-  escolhido; medir antes de abrir para usuários. P-53 (e) também não medido nas duas metades:
+- **Proxy TLS medido só num runner de CI** (P-53 (b), ver o fim de "P-53 residual"): rede real
+  e outro proxy seguem sem medição. P-53 (e) não medido nas duas metades:
   uma operação grande pode ficar até 60 s parada sem progresso; quando o anchor subir o `rev`
   e usar o destino remoto, a cópia em claro do banco deve ficar mais tempo no disco.
 - **Morte do gateway com `PUT` já entregue ao S3** (e parada sem drenagem graciosa): pode
@@ -362,7 +365,8 @@ S3/Garage/B2 reais). Use provedor com listagem consistente ou confira/repita a l
   reais.
 - **`busy_timeout` durante o `DELETE` de até 900 mil linhas** no purge: não medido; pode dar
   `503` técnico em `PUT` de outras contas no mesmo intervalo.
-- **`flock` em NFS ou mesmo volume entre contêineres** não foi medido; caminhos/namespaces de
+- **`flock` em NFS, em volume em rede ou entre hosts** não foi medido (entre dois contêineres,
+  só num host com volume local, pelo CI do arven); caminhos/namespaces de
   montagem diferentes para o mesmo SQLite quebram a coordenação em silêncio. Só Linux no CI; o
   ramo `#[cfg(not(unix))]` não é compilado no CI (o lock de conta é só Unix); macOS/Windows
   não verificados.
