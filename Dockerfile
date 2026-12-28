@@ -8,7 +8,7 @@ RUN cargo build --release --locked -p arca-gateway && install -d -m 0700 /state/
 
 # Sem shell nem gerenciador de pacotes; já traz as autoridades certificadoras.
 FROM gcr.io/distroless/cc-debian13@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f3e3cc2ecca5eae6bd1ee76890a
-COPY --from=build /src/target/release/arca-gateway /src/target/release/arca-gateway-purge /usr/local/bin/
+COPY --from=build /src/target/release/arca-gateway /usr/local/bin/
 # Ledger e travas. Um volume nomeado montado aqui nasce com este dono e este modo.
 COPY --from=build --chown=10001:10001 /state/ /var/lib/
 USER 10001:10001
