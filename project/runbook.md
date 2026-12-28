@@ -172,16 +172,21 @@ Ela substitui a compilação do passo 1 de "Primeira subida"; o resto daquela se
     --entrypoint /usr/local/bin/arca-gateway-purge arca-gateway <account-id>
   ```
 
-  **A trava por conta entre dois contêineres não foi medida:** até ser, pare o gateway antes do
-  purge. Parado assim, um `PUT` já entregue ao S3 pode aparecer depois da listagem final: **se o
-  purge terminou** (imprimiu `scanned=... deleted=...`), religue o gateway (a conta excluída não
-  grava mais nada) e **rode o purge de novo** depois de alguns minutos, sem parar o gateway, com o
-  ledger em volume local. O prazo é uma estimativa, não medida. Se o purge falhou, a conta pode
-  ainda aceitar envios: repita-o com o gateway parado.
+  **O gateway pode ficar no ar** se os dois contêineres usam o mesmo volume local, no mesmo host.
+  Medido em 2026-12-28 pelo CI do arven (`deploy/testar.sh`, arven#479, gateway do commit
+  `19d5cd6`): o purge esperou um `PUT` em voo do outro contêiner, o envio novo recebeu `410`, e o
+  objeto em voo também foi apagado. Volume em rede, ou contêineres em hosts diferentes, não foi
+  medido: nesses casos, pare o gateway antes do purge.
+
+  Se o gateway foi parado ou morto com um `PUT` em voo, o objeto já entregue ao S3 pode aparecer
+  depois da listagem final: **se o purge terminou** (imprimiu `scanned=... deleted=...`), religue o
+  gateway (a conta excluída não grava mais nada) e **rode o purge de novo** depois de alguns
+  minutos, com o ledger em volume local. O prazo é uma estimativa, não medida. Se o purge falhou, a
+  conta pode ainda aceitar envios: repita-o.
 
 O CI (`Gateway image`) constrói a imagem e a testa contra um Garage por `http`, inclusive um purge
-com o gateway parado. TLS até o S3, arm64, o S3 de produção e o purge com o gateway no ar em outro
-contêiner não são testados.
+com o gateway parado. O purge com o gateway no ar em outro contêiner é testado só no CI do arven,
+no commit que ele fixa. TLS até o S3, arm64 e o S3 de produção não são testados.
 
 ## Primeira subida
 
@@ -241,8 +246,8 @@ Pré-requisitos: `account_id` canônico (UUID v7 minúsculo com hífens, sem nor
 ambiente `ARCA_GATEWAY_PURGE_*` carregado e o **mesmo ledger** do gateway (mesmo caminho
 canônico e volume; os dois processos precisam de permissão de escrita no diretório das travas).
 O gateway pode ficar no ar: a ferramenta grava o tombstone `purging` e espera o `flock`
-exclusivo dos `PUT` em voo. **Exceção, em contêiner:** a trava entre dois contêineres não foi
-medida; siga "Imagem de contêiner".
+exclusivo dos `PUT` em voo. **Em contêiner**, isso vale com o mesmo volume local no mesmo host;
+veja "Imagem de contêiner".
 
 ```bash
 set -a; . /etc/arca-gateway/purge.env; set +a   # env com ARCA_GATEWAY_PURGE_*
@@ -369,7 +374,10 @@ S3/Garage/B2 reais). Use provedor com listagem consistente ou confira/repita a l
   (a resposta de um envio grande em curso pode se perder); o `503` do `BodyError::Unavailable`
   (corpo parcialmente lido) e `500` seguem com o mesmo risco; um `PUT` com `Content-Length`
   acima do teto cuja pré-checagem falhe (`507`/`503`/`410`) responde esse erro antes do `413`
-  e não drena.
+  e não drena. **Medido atrás de um `nginx` com TLS e envio sem buffer** (CI do arven, arven#479,
+  2026-12-28, corpo de 32 MiB, redes do Docker numa só máquina): `410`, `507`, o `429` da conta e
+  o `401` chegam ao cliente; **o `403` chega como `502`** (P-58). O `429` do bloqueio por IP e o
+  `413` do gateway não foram medidos.
 - **B2 real não medido** (P-50): requisitos de bucket, logs, listagem e consistência em B2
   seguem em aberto; a conferência de Object Lock/versionamento/logs foi só no Garage.
 - **P-54 residual:** a recusa das públicas de teste mora só na configuração (`Verifier::new`/

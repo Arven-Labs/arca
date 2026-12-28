@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-28 — Sessão 247 (individual, registro das medições do gateway no deploy do arven)
+
+- **Só docs:** runbook, P-53 (b), P-57 (2) e P-58 novo. Nenhum código, teste ou workflow daqui mudou.
+- **Fonte:** o job `Deploy` do arven (arven#479, mesclado como `75f8a13`), com o gateway do commit `19d5cd6`.
+- **Medido lá:** o purge espera a trava de um `PUT` em voo de outro contêiner, no mesmo volume local; com 32 MiB atrás do `nginx`, `401`, `410`, `507` e o `429` da conta chegam, e o `403` chega como `502`.
+- **Muda na operação:** em contêiner, o purge passa a poder rodar com o gateway no ar, só com o mesmo volume local no mesmo host.
+- **Decisão do dono (no arven):** o `502` fica como limite conhecido até o conserto (P-58).
+- **Não verificado aqui:** nada foi rodado neste repositório; volume em rede, rede real e S3 de produção.
+
 ### 2026-12-27 — Sessão 246 (individual, imagem Docker do `arca-gateway`; ADR 0016 do arven, item 6; arca#935)
 
 - **Pedido**: "sim, segue com a imagem do gateway"; plano aprovado (plan mode).
