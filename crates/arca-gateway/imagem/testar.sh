@@ -138,15 +138,15 @@ head -c 600 /dev/urandom >"$WORK/objeto"
 head -c 600 /dev/urandom >"$WORK/outro"
 object=$BASE/arca/v1/objects/blob/$(sha256sum "$WORK/objeto" | cut -d' ' -f1)
 other=$BASE/arca/v1/objects/blob/$(sha256sum "$WORK/outro" | cut -d' ' -f1)
-# Cabe um objeto de 600 bytes, não dois.
-bearer="Authorization: Bearer $(token 1000)"
+# O gateway cobra a cota em blocos de 4096 bytes (`BLOCK_BYTES`): cabe um objeto, não dois.
+bearer="Authorization: Bearer $(token 4096)"
 
 expect "sem token" 401 "$BASE/arca/v1/objects?kind=blob"
 expect "envio" 204 -X PUT -H "$bearer" --data-binary "@$WORK/objeto" "$object"
 expect "leitura" 200 -H "$bearer" "$object"
 cmp -s "$WORK/body" "$WORK/objeto" || fail "leitura: os bytes não são os enviados"
 
-process=$(docker top "$APP" -o uid,comm 2>/dev/null | awk '$2 ~ /^arca-gateway/ {print $1; exit}')
+process=$(docker top "$APP" -o pid,uid,comm | awk '$3 ~ /^arca-gateway/ {print $2; exit}')
 [ "$process" = 10001 ] || fail "usuário: o processo roda como uid '${process}', não 10001"
 docker cp "$APP:$STATE" - 2>/dev/null | tar -tv --numeric-owner >"$WORK/estado" 2>/dev/null
 grep -qE '^drwx------ 10001/10001 .* arca-gateway/$' "$WORK/estado" ||
