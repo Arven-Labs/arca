@@ -134,8 +134,14 @@ expect() {
 start
 docker logs "$APP" 2>&1 | grep -q 'listening on' || fail "subida: não imprimiu 'listening on'"
 
-head -c 600 /dev/urandom >"$WORK/objeto"
-head -c 600 /dev/urandom >"$WORK/outro"
+# O gateway só aceita um envelope do arca: cabeçalho de 36 bytes ("ARCA", versão 1, algoritmo 1,
+# tipo 1 = blob, época 1, nonce) e corpo; o id é o SHA-256 de tudo.
+envelope() {
+    printf 'ARCA\000\001\001\001\000\000\000\001'
+    head -c 588 /dev/urandom
+}
+envelope >"$WORK/objeto"
+envelope >"$WORK/outro"
 object=$BASE/arca/v1/objects/blob/$(sha256sum "$WORK/objeto" | cut -d' ' -f1)
 other=$BASE/arca/v1/objects/blob/$(sha256sum "$WORK/outro" | cut -d' ' -f1)
 # O gateway cobra a cota em blocos de 4096 bytes (`BLOCK_BYTES`): cabe um objeto, não dois.

@@ -129,6 +129,30 @@ Configuração **própria**: não lê as variáveis do gateway nem faz fallback 
 | `ARCA_GATEWAY_PURGE_S3_SECRET_ACCESS_KEY` | sim | Segredo correspondente (zerizado; redigido em `Debug`). |
 | `ARCA_GATEWAY_PURGE_S3_ALLOW_HTTP` | não | `true`/`false`; padrão `false`. Só desenvolvimento. |
 
+## Imagem de contêiner
+
+```bash
+docker build -t arca-gateway .   # na raiz do repo
+```
+
+A imagem traz os dois binários em `/usr/local/bin`, não tem shell e roda como uid/gid `10001`.
+Para usá-la no lugar da compilação do passo 1 abaixo:
+
+- **Ledger:** monte um volume nomeado em `/var/lib/arca-gateway` e aponte
+  `ARCA_GATEWAY_LEDGER_PATH=/var/lib/arca-gateway/ledger.db`. O volume novo nasce do `10001`, modo
+  `0700`. Uma pasta do host montada no lugar precisa do mesmo dono e modo.
+- **Escuta:** dentro do contêiner use `ARCA_GATEWAY_LISTEN=0.0.0.0:<porta>` e não publique a porta
+  para fora: só o proxy a alcança (rede do contêiner ou `-p 127.0.0.1:...`).
+  `ARCA_GATEWAY_TRUSTED_PROXIES` é o endereço que o proxy tem nessa rede.
+- **Parada:** o sinal é `SIGKILL` (o gateway não trata sinais). Um `PUT` em voo se perde e a
+  subida seguinte reconcilia o ledger.
+- **Purge:** mesma imagem, `--entrypoint /usr/local/bin/arca-gateway-purge <account-id>`, com o
+  ambiente `ARCA_GATEWAY_PURGE_*` e o **mesmo volume no mesmo caminho**. **A trava por conta entre
+  dois contêineres não foi medida:** até ser, pare o gateway antes do purge.
+
+O CI (`Gateway image`) constrói a imagem e a testa contra um Garage por `http`; TLS até o S3,
+arm64 e o S3 de produção não são testados.
+
 ## Primeira subida
 
 1. **Compile** na versão da `main` (Rust 1.89+, igual ao `rust-version` do workspace; o
@@ -138,7 +162,7 @@ Configuração **própria**: não lê as variáveis do gateway nem faz fallback 
    ```
    Instale os dois binários (`target/release/arca-gateway` e
    `target/release/arca-gateway-purge`) no host, sob um supervisor (systemd/semelhante não vem
-   no repo). Não há imagem de contêiner nem release pronta no repo.
+   no repo). Não há release pronta nem imagem publicada; para contêiner, veja a seção seguinte.
 2. **Prepare** bucket e credenciais conforme a seção anterior, o diretório privado do ledger,
    o arquivo de ambiente do gateway (`0600`) e o do purge (`0600`, só onde a ferramenta rodar).
 3. **Suba o gateway.** Na subida ele, nesta ordem: remove as variáveis de proxy, lê a
