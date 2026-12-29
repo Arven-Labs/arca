@@ -2321,6 +2321,7 @@ impl<S: BlobStore> Engine<S> {
         let Some(state) = self.state.clone() else {
             return Ok(0);
         };
+        let state_lock = self.lock_state().await?;
         // recusa antes da trava: `""`, `/` e `..` não nomeiam um arquivo (a pasta a varrer não
         // seria a do estado), e um estado com nome de temporário seria apagado pela varredura
         let dir = match (state.file_name(), state.parent()) {
@@ -2333,7 +2334,6 @@ impl<S: BlobStore> Engine<S> {
         } else {
             dir.to_path_buf()
         };
-        let state_lock = self.lock_state().await?;
         run(move || {
             // a guarda vai junto com a thread: cancelar a chamada não solta a trava no meio
             let _state_lock = state_lock;
