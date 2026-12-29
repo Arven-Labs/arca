@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use arca_core::object::{ObjectId, ObjectKind};
 use arca_gateway::account::AccountLabel;
-use arca_gateway::config::PROXY_VARS;
 use arca_gateway::ledger::{Ledger, Reserve};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -32,7 +31,7 @@ fn listener() -> (TcpListener, String) {
     (listener, address)
 }
 
-fn who_gets_the_storage_request(proxy_var: &str) -> Reached {
+fn who_gets_the_storage_request(proxy_var: &str, scheme: &str) -> Reached {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("proxy-{proxy_var}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -49,12 +48,6 @@ fn who_gets_the_storage_request(proxy_var: &str) -> Reached {
 
     let (storage, storage_address) = listener();
     let (proxy, proxy_address) = listener();
-    // As variáveis `https` só valem para um endpoint `https`.
-    let scheme = if proxy_var.to_ascii_lowercase().starts_with("https") {
-        "https"
-    } else {
-        "http"
-    };
     let key = URL_SAFE_NO_PAD.encode([0x5a_u8; 32]);
     let mut child = Command::new(env!("CARGO_BIN_EXE_arca-gateway"))
         .env_clear()
@@ -81,7 +74,7 @@ fn who_gets_the_storage_request(proxy_var: &str) -> Reached {
         .spawn()
         .unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let reached = loop {
         if proxy.accept().is_ok() {
             break Reached::Proxy;
@@ -89,7 +82,8 @@ fn who_gets_the_storage_request(proxy_var: &str) -> Reached {
         if storage.accept().is_ok() {
             break Reached::Storage;
         }
-        if child.try_wait().unwrap().is_some() || Instant::now() > deadline {
+        let exited = child.try_wait().unwrap();
+        if exited.is_some() || Instant::now() > deadline {
             let _ = child.kill();
             let mut stderr = String::new();
             child
@@ -98,7 +92,8 @@ fn who_gets_the_storage_request(proxy_var: &str) -> Reached {
                 .unwrap()
                 .read_to_string(&mut stderr)
                 .unwrap();
-            break Reached::Neither(stderr);
+            let why = exited.map_or("prazo".to_string(), |status| status.to_string());
+            break Reached::Neither(format!("{why}: {stderr}"));
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -109,9 +104,19 @@ fn who_gets_the_storage_request(proxy_var: &str) -> Reached {
 
 #[test]
 fn the_binary_ignores_every_proxy_variable() {
-    let wrong: Vec<_> = PROXY_VARS
+    // Nomes escritos aqui, e não `PROXY_VARS`: um nome que saia da constante continua testado.
+    // As variáveis `https` só valem para um endpoint `https`.
+    let cases = [
+        ("HTTP_PROXY", "http"),
+        ("HTTPS_PROXY", "https"),
+        ("ALL_PROXY", "http"),
+        ("http_proxy", "http"),
+        ("https_proxy", "https"),
+        ("all_proxy", "http"),
+    ];
+    let wrong: Vec<_> = cases
         .iter()
-        .map(|var| (var, who_gets_the_storage_request(var)))
+        .map(|&(var, scheme)| (var, who_gets_the_storage_request(var, scheme)))
         .filter(|(_, reached)| *reached != Reached::Storage)
         .collect();
     assert!(wrong.is_empty(), "não foi direto ao S3: {wrong:#?}");
