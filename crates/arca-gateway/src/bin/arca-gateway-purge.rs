@@ -2,7 +2,6 @@
 //! conta (derivada do `account_id` canônico) e depois as linhas dela no ledger SQLite.
 //! Usa configuração própria (`ARCA_GATEWAY_PURGE_*`) com a credencial S3 de exclusão.
 
-use arca_gateway::config::remove_proxy_env;
 use arca_gateway::ledger::{Ledger, LedgerError};
 use arca_gateway::purge::{
     confirmation_matches, label_from_account_id, purge_account_guarded, ObjectStorePurge,
@@ -33,7 +32,6 @@ impl fmt::Display for MainError {
 }
 
 fn run() -> Result<(), MainError> {
-    remove_proxy_env();
     let mut args = std::env::args().skip(1);
     let account_text = args.next().ok_or(MainError::Args)?;
     if args.next().is_some() {
