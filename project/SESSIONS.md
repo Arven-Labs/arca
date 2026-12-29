@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-29 — Sessão 252 (individual, o binário do gateway recusa as chaves de teste publicadas; arca#964)
+
+- **Pedido**: o dono mandou escolher e seguir a próxima tarefa de código segura, reversível, testável e de valor, fora de áreas em conflito e sem decisão de produto.
+- **Escolha (da IA, delegada)**: limite do P-54. Só teste; longe de `apply` e de leitura de manifests, assuntos de outras sessões vivas pelos nomes.
+- **Feito**: `crates/arca-gateway/tests/binary_config.rs`, que roda o `arca-gateway` com cada uma das 3 chaves publicadas (saída 1, texto exato) e um controle aceito. Teste de caracterização: sem rodada vermelha.
+- **Mutações** (base `00698e4`, CI verde; arca#965 a #967, fechados): código de saída 2, `println!` no lugar de `eprintln!` e as chaves do ambiente coladas no erro; as 3 caíram nos 2 testes. Mutar a lista de recusa não prova este teste (o teste de lib cai antes, sem `--no-fail-fast`).
+- **Revisão** em `df337ae` (`adversarial-reviewer`): sem crítico; 1 importante (registro) e sugestões; aplicados em `00698e4` o ledger sob arquivo comum, a conferência das 3 chaves juntas e o docstring, sem releitura (só teste e registro). Sem `security-auditor`: nenhuma linha de produção.
+- **Não verificado**: a chamada `remove_proxy_env()` no `main.rs` não tem teste (por leitura).
+
 ### 2026-12-29 — Sessão 251 (individual, a classificação de época pula o que o `Engine` já rejeitou; arca#959)
 
 - **Pedido**: o dono mandou escolher a tarefa de código mais segura e valiosa no arca e registrar a decisão.
