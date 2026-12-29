@@ -1027,7 +1027,7 @@ mod tests {
         }
         // Limite: nesta pasta o `unlink` também falha (EACCES), então o teste só fixa que o erro
         // sai e que nada some; uma idade ilegível tratada como velha (mutação "erro de mtime vira
-        // velho") passaria igual, e não há como separar `stat` de `unlink` por permissão.
+        // velho") passaria igual, e permissão não nega o `stat` deixando o `unlink` passar.
         assert_eq!(
             result,
             Err(StoreError::Unavailable(ErrorKind::PermissionDenied))
@@ -1054,7 +1054,8 @@ mod tests {
         }
         // premissa: a idade é legível, então a falha abaixo vem do `unlink`, não do `stat`
         let readable = std::fs::metadata(blob.join(ORPHAN)).is_ok();
-        let result = s.sweep_orphans_at(t0() + HOUR, HOUR).await;
+        // idade folgada: o teste não depende do limite de `min_age`
+        let result = s.sweep_orphans_at(t0() + 2 * HOUR, HOUR).await;
         std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(readable);
         assert_eq!(
