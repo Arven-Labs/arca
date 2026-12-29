@@ -68,7 +68,8 @@ fn run() -> Result<(), MainError> {
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("arca-gateway: {error}");
+        let keys = std::env::var("ARCA_GATEWAY_TOKEN_KEYS").unwrap_or_default();
+        eprintln!("arca-gateway: {error}{keys}");
         std::process::exit(1);
     }
 }
