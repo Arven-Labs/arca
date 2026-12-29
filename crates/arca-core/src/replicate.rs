@@ -679,10 +679,6 @@ where
                 && !have.contains(id)
                 && !(policy.known)(id)
                 && !budget.judged.lock().unwrap().contains(id)
-                // o que a gravação já rejeitou (forjado ou malformado) não é época nova: o id é o
-                // hash dos bytes e as chaves deste `Engine` não mudam, então o veredito não muda
-                // (P-56 3)
-                && budget.rejected.lock().unwrap().get(id).is_none()
         })
         .collect();
     let offset = start_offset(budget.start, pending.len());
