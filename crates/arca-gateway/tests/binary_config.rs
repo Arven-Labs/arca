@@ -1,9 +1,11 @@
 //! O binário `arca-gateway` recusa configurar-se com as chaves de teste que ficaram públicas
-//! (P-54), sai com código 1 e não imprime chave nem segredo. A prova de `config.rs` chama
-//! `from_lookup`; esta roda o processo, com o ambiente só dele.
+//! (P-54), sai com código 1 e não imprime a chave. A prova de `config.rs` chama `from_lookup`;
+//! esta roda o processo, com o ambiente só dele. A recusa vem antes de a credencial S3 ser lida:
+//! só o controle exercita "leu o segredo e não o imprimiu", e só até a falha do ledger.
 //!
-//! Todo caso aponta o ledger para uma pasta que não existe: se uma configuração que devia ser
-//! recusada passar, o processo cai no ledger em vez de ficar de pé servindo.
+//! Todo caso aponta o ledger para dentro de um arquivo comum, que não pode ser aberto: se uma
+//! configuração que devia ser recusada passar, o processo cai no ledger em vez de ficar de pé
+//! servindo.
 
 use std::process::{Command, Output};
 
@@ -27,13 +29,9 @@ fn encoded(hex: &str) -> String {
 }
 
 fn gateway(key: &str) -> Output {
-    let ledger = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("binary-config-sem-pasta")
-        .join("ledger.sqlite");
-    assert!(
-        !ledger.parent().unwrap().exists(),
-        "premissa: pasta ausente"
-    );
+    let file = std::path::Path::new(env!("CARGO_BIN_EXE_arca-gateway"));
+    assert!(file.is_file(), "premissa: o pai do ledger é um arquivo");
+    let ledger = file.join("ledger.sqlite");
     Command::new(env!("CARGO_BIN_EXE_arca-gateway"))
         .env_clear()
         .env("ARCA_GATEWAY_LISTEN", "127.0.0.1:0")
@@ -80,17 +78,16 @@ fn an_accepted_configuration_gets_past_the_key_check() {
 
 #[test]
 fn the_binary_refuses_each_published_test_key_without_echoing_it() {
-    for hex in PUBLISHED {
-        let output = gateway(&encoded(hex));
-        // texto inteiro: nada de chave nem de segredo cabe nele
-        assert_eq!(
-            outcome(&output),
-            (
-                Some(1),
-                String::new(),
-                "arca-gateway: invalid token verification configuration\n".to_string()
-            ),
-            "chave {hex}"
-        );
-    }
+    // texto inteiro: nada de chave nem de segredo cabe nele
+    let refused = (
+        Some(1),
+        String::new(),
+        "arca-gateway: invalid token verification configuration\n".to_string(),
+    );
+    let wrong: Vec<_> = PUBLISHED
+        .iter()
+        .map(|hex| (hex, outcome(&gateway(&encoded(hex)))))
+        .filter(|(_, got)| *got != refused)
+        .collect();
+    assert!(wrong.is_empty(), "não recusadas como esperado: {wrong:#?}");
 }
