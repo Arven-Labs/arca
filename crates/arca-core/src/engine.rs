@@ -2283,6 +2283,20 @@ impl<S: BlobStore> Engine<S> {
         .await
     }
 
+    pub async fn sweep_state_orphans(&self, min_age: Duration) -> Result<usize, EngineError> {
+        self.sweep_state_orphans_at(SystemTime::now(), min_age)
+            .await
+    }
+
+    async fn sweep_state_orphans_at(
+        &self,
+        now: SystemTime,
+        min_age: Duration,
+    ) -> Result<usize, EngineError> {
+        let _ = (now, min_age);
+        Ok(0)
+    }
+
     /// Os originais que a recuperação de um `apply` interrompido não pôde devolver
     /// (`.arca-kept-<hex>`) nas pastas ligadas de `roots` (P-33 item 5), em ordem estável. Um
     /// arquivo que a pessoa editou vem com `edited: true`. Cada arquivo sai uma vez só, mesmo com
@@ -7243,6 +7257,172 @@ mod tests {
             eng.sweep_conflict_orphans(&v.dir, &v.roots, HOUR).await,
             Ok(1)
         );
+        assert!(!old.exists() && fresh.exists());
+    }
+
+    // ---------- varredura de temporários órfãos da pasta do estado (P-56 5) ----------
+
+    /// Rig com a pasta do estado já criada e o engine protegido por ela.
+    fn swept_state() -> (Rig, Engine<Backend>, PathBuf) {
+        let rig = Rig::new();
+        let state = state_path(&rig);
+        let dir = state.parent().unwrap().to_path_buf();
+        create_private_dir(&dir).unwrap();
+        let eng = guarded(&rig, "pc", &state);
+        (rig, eng, dir)
+    }
+
+    #[tokio::test]
+    async fn sweep_state_orphans_removes_old_temporaries_and_keeps_the_rest() {
+        let (_rig, eng, dir) = swept_state();
+        let old = t0() - 2 * HOUR;
+        let doomed = [
+            dir.join(".tmp-0123456789abcdef"),
+            dir.join(".tmp-ffffffffffffffff"),
+        ];
+        for path in &doomed {
+            write_aged(path, old);
+        }
+        let fresh = dir.join(".tmp-aaaaaaaaaaaaaaaa");
+        write_aged(&fresh, t0() - Duration::from_secs(10));
+        // os arquivos do próprio estado e nomes parecidos, todos velhos
+        let keep = [
+            "estado.json",
+            "estado.json.lock",
+            "estado.json.foreign",
+            "estado.json.seen",
+            ".tmp-notes",
+            ".tmp-0123456789abcde",
+            ".tmp-0123456789abcdef0",
+            ".tmp-0123456789ABCDEF",
+            ".tmp-0123456789abcdeg",
+            "tmp-0123456789abcdef",
+        ]
+        .map(|name| dir.join(name));
+        for path in &keep {
+            write_aged(path, old);
+        }
+
+        assert_eq!(eng.sweep_state_orphans_at(t0(), HOUR).await, Ok(2));
+
+        assert!(doomed.iter().all(|p| !p.exists()), "{doomed:?}");
+        assert!(fresh.exists());
+        assert!(keep.iter().all(|p| p.exists()), "{keep:?}");
+    }
+
+    #[tokio::test]
+    async fn sweep_state_orphans_age_limit_is_inclusive_and_a_future_mtime_stays() {
+        let (_rig, eng, dir) = swept_state();
+        let exact = dir.join(".tmp-0000000000000001");
+        let younger = dir.join(".tmp-0000000000000002");
+        let future = dir.join(".tmp-0000000000000003");
+        write_aged(&exact, t0() - HOUR);
+        write_aged(&younger, t0() - HOUR + Duration::from_secs(1));
+        write_aged(&future, t0() + HOUR);
+
+        assert_eq!(eng.sweep_state_orphans_at(t0(), HOUR).await, Ok(1));
+        assert!(!exact.exists() && younger.exists() && future.exists());
+        assert_eq!(
+            eng.sweep_state_orphans_at(t0(), Duration::ZERO).await,
+            Ok(1)
+        );
+        assert!(!younger.exists() && future.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sweep_state_orphans_only_removes_regular_files_and_does_not_descend() {
+        let (rig, eng, dir) = swept_state();
+        // 24 h à frente: o link e as pastas, criados agora, ficam "velhos"; só o tipo os protege
+        let now = SystemTime::now() + 24 * HOUR;
+        let old = t0() - 2 * HOUR;
+        let outside = rig.tmp.path().join("fora");
+        let outside_tmp = outside.join(".tmp-0123456789abcdef");
+        write_aged(&outside_tmp, old);
+        let outside_file = rig.tmp.path().join("fora-arquivo");
+        write_aged(&outside_file, old);
+        let file_link = dir.join(".tmp-ffffffffffffffff");
+        std::os::unix::fs::symlink(&outside_file, &file_link).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("escapa")).unwrap();
+        let folder = dir.join(".tmp-bbbbbbbbbbbbbbbb");
+        write_aged(&folder.join("dentro"), old);
+        let nested = dir.join("arca-store/.tmp-2222222222222222");
+        write_aged(&nested, old);
+        let orphan = dir.join(".tmp-1111111111111111");
+        write_aged(&orphan, old);
+        assert!(fs::symlink_metadata(&file_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        assert_eq!(eng.sweep_state_orphans_at(now, HOUR).await, Ok(1));
+
+        assert!(!orphan.exists());
+        assert!(outside_tmp.exists() && outside_file.exists());
+        assert!(fs::symlink_metadata(&file_link).is_ok());
+        assert!(folder.join("dentro").exists());
+        assert!(nested.exists());
+    }
+
+    #[tokio::test]
+    async fn sweep_state_orphans_without_a_state_file_removes_nothing() {
+        let (rig, _, dir) = swept_state();
+        let orphan = dir.join(".tmp-0123456789abcdef");
+        write_aged(&orphan, t0() - 2 * HOUR);
+
+        let eng = rig.engine("pc");
+        assert_eq!(eng.sweep_state_orphans_at(t0(), HOUR).await, Ok(0));
+        assert!(orphan.exists());
+    }
+
+    #[tokio::test]
+    async fn sweep_state_orphans_is_busy_while_another_process_holds_the_state() {
+        let (rig, eng, dir) = swept_state();
+        let orphan = dir.join(".tmp-0123456789abcdef");
+        write_aged(&orphan, t0() - 2 * HOUR);
+
+        let held = state_busy(&state_path(&rig));
+        assert_eq!(
+            eng.sweep_state_orphans_at(t0(), HOUR).await,
+            Err(EngineError::Busy)
+        );
+        assert!(orphan.exists());
+        drop(held);
+        assert_eq!(eng.sweep_state_orphans_at(t0(), HOUR).await, Ok(1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sweep_state_orphans_of_an_unreadable_folder_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let (rig, eng, dir) = swept_state();
+        let orphan = dir.join(".tmp-0123456789abcdef");
+        write_aged(&orphan, t0() - 2 * HOUR);
+        drop(state_busy(&state_path(&rig)));
+        // escreve e atravessa, mas não lista
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+
+        let swept = eng.sweep_state_orphans_at(t0(), HOUR).await;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(swept, Err(EngineError::Io(io::ErrorKind::PermissionDenied)));
+        assert!(orphan.exists());
+    }
+
+    #[tokio::test]
+    async fn sweep_state_orphans_with_the_real_clock_keeps_a_fresh_one_and_removes_an_old_one() {
+        let (_rig, eng, dir) = swept_state();
+        let secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let old = dir.join(".tmp-0123456789abcdef");
+        let fresh = dir.join(".tmp-fedcba9876543210");
+        write_aged(&old, base - HOUR - Duration::from_secs(60));
+        write_aged(&fresh, base - HOUR + Duration::from_secs(60));
+
+        assert_eq!(eng.sweep_state_orphans(HOUR).await, Ok(1));
         assert!(!old.exists() && fresh.exists());
     }
 
