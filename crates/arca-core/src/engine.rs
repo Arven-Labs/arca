@@ -2333,7 +2333,7 @@ impl<S: BlobStore> Engine<S> {
         } else {
             dir.to_path_buf()
         };
-        let state_lock = self.lock_state().await?;
+        let state_lock = None::<FolderLock>;
         run(move || {
             // a guarda vai junto com a thread: cancelar a chamada não solta a trava no meio
             let _state_lock = state_lock;
