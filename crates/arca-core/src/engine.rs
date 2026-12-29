@@ -2333,13 +2333,8 @@ impl<S: BlobStore> Engine<S> {
         } else {
             dir.to_path_buf()
         };
-        let state_lock = self.lock_state().await?;
-        run(move || {
-            // a guarda vai junto com a thread: cancelar a chamada não solta a trava no meio
-            let _state_lock = state_lock;
-            remove_orphan_temporaries(&dir, Some((now, min_age)), false)
-        })
-        .await
+        let _state_lock = self.lock_state().await?;
+        run(move || remove_orphan_temporaries(&dir, Some((now, min_age)), false)).await
     }
 
     /// Os originais que a recuperação de um `apply` interrompido não pôde devolver
