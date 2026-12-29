@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-29 — Sessão 255 (individual, varredura dos temporários órfãos da pasta do estado; arca#976, EM ANDAMENTO)
+
+- **Plano aprovado pelo dono** (20:59 UTC, P-56 item 5): método público no `Engine` que apaga da pasta do estado só arquivo comum `.tmp-<16 hex>` mais velho que a idade dada, sob a trava do estado (sem `with_state` não faz nada), sem descer nem seguir link; nada o chama. Merge se `pr-ready` e `merge-gate` derem PRONTO no mesmo head. A sessão que começou o PR morreu no reinício do PC; esta retomou e parou no limite de consumo.
+- **Feito**: `Engine::sweep_state_orphans`; achados B1 a B5 do auditor e da revisão aplicados. **Fora do plano, reversível**: `Io(InvalidInput)` quando o caminho do estado não nomeia um arquivo (`""`, `/`, `..`) ou o nome é um `.tmp-<16 hex>`.
+- **Testes**: rodada vermelha do esqueleto em `ca8861b` (6 de 7 caíram) e das recusas em `6f1f5fe` (988 passaram, 2 caíram). `/`, `..` e o temporário sem pasta não têm queda medida.
+- **Releitura do `security-auditor` em `39ce51e`**: nada crítico, alto ou médio; 1 achado baixo de teste, **D1, não corrigido**: `..._with_a_bare_file_name_sweeps_the_current_folder` divide a pasta atual com `state::tests::saving_to_a_relative_path_without_a_folder_works` e pode receber `Ok(0)` por corrida.
+- **Próximo passo, nesta ordem**: (1) ler o CI do head do PR; (2) releitura do `adversarial-reviewer` do delta `163c82f..39ce51e` (lançada, sem relatório quando esta entrada foi escrita); (3) corrigir D1 (teste em binário próprio em `tests/`, ou repetir a varredura); (4) mutações (tabela no relatório adversarial, atualizada para a base nova; a guarda da trava fora do `run` deve sobreviver); (5) marcar o P-56 (5) no `PENDING.md`, reescrever título e corpo do PR, tirar de rascunho; (6) `pr-ready` e `merge-gate`.
+- **Relatórios** (scratchpad, pode sumir num reinício): `/home/masterlxz/.cache/claude-tmp/claude-1000/s/857135821499/scratchpad/p976/`.
+
 ### 2026-12-29 — Sessão 254 (individual, o purge vai direto ao S3 com proxy no ambiente; arca#972)
 
 - **Pedido do dono**: seguir a tarefa sugerida na Sessão 253, o `arca-gateway-purge`.
