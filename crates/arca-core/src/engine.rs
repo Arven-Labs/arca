@@ -2309,7 +2309,7 @@ impl<S: BlobStore> Engine<S> {
     /// mas, se é na listagem, a pasta inteira é pulada: `Ok(0)` não prova que não há órfão. Nada
     /// no código chama este método.
     pub async fn sweep_state_orphans(&self, min_age: Duration) -> Result<usize, EngineError> {
-        self.sweep_state_orphans_at(SystemTime::now(), min_age)
+        self.sweep_state_orphans_at(SystemTime::now(), min_age * 2)
             .await
     }
 
