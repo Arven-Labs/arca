@@ -650,7 +650,8 @@ fn stop_at_limit(report: &mut ReplicateReport, kind: ObjectKind, limit: Limit) {
 ///
 /// O `known` do `Engine::pull` só recebe uma época estrangeira se `epoch <= mine`, ou se já foi
 /// reconhecida, ou se coube nas 256 pendências; fora disso ela é lida de novo, e gasta orçamento,
-/// a cada rodada. Malformado e próprio (aceito ou forjado) vão para `budget.judged`. Objeto que
+/// a cada rodada. O que a gravação deste `Engine` pôs em `budget.rejected` sai da lista, até o
+/// teto do cache. Malformado e próprio (aceito ou forjado) vão para `budget.judged`. Objeto que
 /// falha na leitura não entra em nenhum e não conta bytes; o que falha no hash conta os bytes
 /// lidos e não entra em nenhum. Recusa sistêmica da
 /// origem (`refusal_aborts`) devolve `Err` e encerra a rodada; os demais erros de leitura seguem
@@ -675,6 +676,9 @@ where
                 && !have.contains(id)
                 && !(policy.known)(id)
                 && !budget.judged.lock().unwrap().contains(id)
+                // o que a gravação já rejeitou (forjado ou malformado) não é época nova: o id é o
+                // hash dos bytes, então o veredito não muda (P-56 3)
+                && budget.rejected.lock().unwrap().get(id).is_none()
         })
         .collect();
     let offset = start_offset(budget.start, pending.len());
