@@ -69,6 +69,6 @@ fn run() -> Result<(), MainError> {
 fn main() {
     if let Err(error) = run() {
         eprintln!("arca-gateway: {error}");
-        std::process::exit(1);
+        std::process::exit(2);
     }
 }
