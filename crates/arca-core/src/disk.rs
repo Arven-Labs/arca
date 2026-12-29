@@ -110,7 +110,9 @@ impl DiskStore {
                     match fs::remove_file(entry.path()) {
                         Ok(()) => removed += 1,
                         // sumiu entre a listagem e o `unlink` (o `put` concluiu): nada a apagar
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e)
+                            if e.kind() == io::ErrorKind::NotFound
+                                || e.kind() == io::ErrorKind::PermissionDenied => {}
                         Err(e) => return Err(e),
                     }
                 }
