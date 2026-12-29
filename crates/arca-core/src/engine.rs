@@ -955,7 +955,7 @@ impl<S: BlobStore> Engine<S> {
     /// objeto que não coube já foi lido e volta na rodada seguinte. Na classificação de época
     /// (`classify_foreign`), gasta um por manifest cuja leitura devolve bytes, **inclusive**
     /// forjado, de outra época e malformado com hash válido; não gastam o que os pulos filtram
-    /// (`have`/`already`, `known`, `judged`) nem os que não devolvem bytes (`missing`,
+    /// (`have`/`already`, `known`, `judged`, rejeitados) nem os que não devolvem bytes (`missing`,
     /// `unreadable`, hash que não bate; nesse último os bytes contam no teto de bytes, não o
     /// objeto); a conferência é antes da leitura, então o próximo que
     /// não coube nem foi lido. Ao estourar em qualquer fase, liga `object_limit_reached` e para
@@ -1007,8 +1007,9 @@ impl<S: BlobStore> Engine<S> {
     /// **Rejeitados (P-56):** o forjado e o malformado são lembrados na memória deste `Engine`
     /// (até `seen::MAX_REJECTED`; cheio, para de anotar), mesmo numa rodada que aborta, e a fase
     /// de gravação não os baixa de novo: lista-os em `forged` e `malformed` quando chega a eles.
-    /// Com os manifests retidos, a leitura para classificar não consulta essa memória: pode
-    /// ler o rejeitado outra vez, e ela não acusa forjado.
+    /// Com os manifests retidos, a leitura para classificar também pula o que está nessa memória;
+    /// ela não acusa forjado, então o pulado não aparece em `forged` nem em `malformed` nessa
+    /// rodada. O que não coube na memória ainda pode ser lido outra vez.
     pub async fn pull<R: BlobStore>(&self, remote: &R) -> Result<ReplicateReport, EngineError> {
         // a trava do estado cobre a leitura, a rodada e a gravação da pendência (ADR 0018)
         let _state_lock = self.lock_state().await?;
