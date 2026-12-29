@@ -1110,7 +1110,7 @@ mod tests {
     }
 
     /// Os limites da lista: ZWJ e ZWNJ (nomes legítimos), as marcas de direção que ficaram de fora
-    /// por decisão, e os vizinhos de cada faixa (inclusive `U+205F`, `U+FEFE` e `U+FF00`).
+    /// por decisão, e os vizinhos de cada faixa (a lista está no array abaixo).
     #[test]
     fn joiners_direction_marks_and_neighbours_of_the_banned_ranges_are_accepted() {
         let mut refused = Vec::new();
