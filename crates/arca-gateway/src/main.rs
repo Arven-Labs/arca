@@ -3,7 +3,7 @@
 //! `/arca/v1/` sobre S3.
 
 use arca_core::s3::S3Store;
-use arca_gateway::config::{self, ConfigError, GatewayConfig};
+use arca_gateway::config::{ConfigError, GatewayConfig};
 use arca_gateway::host::{Gateway, S3Factory, StartupError};
 use arca_gateway::ledger::Ledger;
 use std::fmt;
@@ -36,8 +36,6 @@ impl fmt::Display for MainError {
 }
 
 fn run() -> Result<(), MainError> {
-    // Antes de montar o cliente S3 e o runtime: o `object_store` honra `HTTP_PROXY`/`ALL_PROXY`.
-    config::remove_proxy_env();
     let config = GatewayConfig::from_env().map_err(MainError::Config)?;
     let ledger = Ledger::open(&config.ledger_path).map_err(|_| MainError::Ledger)?;
     let base = S3Store::new(&config.s3).map_err(|_| MainError::S3)?;
