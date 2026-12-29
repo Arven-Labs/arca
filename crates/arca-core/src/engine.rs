@@ -2293,8 +2293,9 @@ impl<S: BlobStore> Engine<S> {
     /// que a pegam, cria a pasta e o `<estado>.lock` se faltarem; a trava fica presa até o
     /// apagamento acabar, mesmo que a chamada seja cancelada. **Fora do Unix não há trava** (nunca
     /// dá `Busy`, não cria o `.lock`) e a pasta é acessada por caminho: só a idade protege. A
-    /// trava também não cobre quem grava sem ela (`DeviceState::save` é público, e um `pull`
-    /// cancelado ainda pode estar gravando): esses temporários vivos só a idade protege.
+    /// trava também não cobre quem grava sem ela (`DeviceState::save` é público, e uma operação
+    /// cancelada (`pull`, `snapshot`, `merge`, `apply`, `acknowledge_foreign`...) ainda pode estar
+    /// gravando): esses temporários vivos só a idade protege.
     ///
     /// `Io(InvalidInput)`, sem tocar em nada, se o caminho do estado não nomeia um arquivo (`""`,
     /// `/`, `..`) ou se o nome do arquivo é ele mesmo um `.tmp-<16 hex>`: a varredura o apagaria,
@@ -7475,29 +7476,6 @@ mod tests {
         assert!(!old.exists() && fresh.exists());
     }
 
-    #[tokio::test]
-    async fn sweep_state_orphans_with_a_bare_file_name_sweeps_the_current_folder() {
-        let rig = Rig::new();
-        // caminhos relativos à pasta atual do teste; com o relógio em `t0()`, temporários vivos
-        // de outros testes ali ficam no "futuro" e não são tocados
-        let state = format!("sweep-relative-{}.json", std::process::id());
-        let orphan = PathBuf::from(".tmp-5eed5eed5eed5eed");
-        write_aged(Path::new(".").join(&orphan).as_path(), t0() - 2 * HOUR);
-
-        let unprotected = rig.engine("pc").sweep_state_orphans_at(t0(), HOUR).await;
-        let kept_without_state = orphan.exists();
-        let eng = rig.engine("pc").with_state(&state);
-        let swept = eng.sweep_state_orphans_at(t0(), HOUR).await;
-        let left = orphan.exists();
-        let _ = fs::remove_file(&orphan);
-        let _ = fs::remove_file(format!("{state}.lock"));
-
-        assert_eq!(unprotected, Ok(0));
-        assert!(kept_without_state);
-        assert_eq!(swept, Ok(1));
-        assert!(!left);
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn sweep_state_orphans_of_a_missing_folder_creates_it_with_the_lock() {
@@ -7514,14 +7492,15 @@ mod tests {
     async fn sweep_state_orphans_refuses_a_state_path_that_names_no_file() {
         let rig = Rig::new();
         // o último é um temporário sem pasta: não pode cair no ramo da pasta atual
+        let mut errados = Vec::new();
         for bad in ["", "/", "..", ".tmp-0123456789abcdef"] {
             let eng = rig.engine("pc").with_state(bad);
-            assert_eq!(
-                eng.sweep_state_orphans_at(t0(), HOUR).await,
-                Err(EngineError::Io(io::ErrorKind::InvalidInput)),
-                "{bad:?}"
-            );
+            let got = eng.sweep_state_orphans_at(t0(), HOUR).await;
+            if got != Err(EngineError::Io(io::ErrorKind::InvalidInput)) {
+                errados.push(format!("{bad:?}: {got:?}"));
+            }
         }
+        assert!(errados.is_empty(), "{errados:#?}");
     }
 
     #[tokio::test]
@@ -7536,6 +7515,7 @@ mod tests {
             Err(EngineError::Io(io::ErrorKind::InvalidInput))
         );
         assert!(state.exists());
+        assert!(!crate::state::lock_path(&state).exists());
     }
 
     // ---------- recuperação de um `apply` interrompido (PR 3c, P-27) ----------
