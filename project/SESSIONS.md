@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-29 — Sessão 254 (individual, o purge vai direto ao S3 com proxy no ambiente; arca#972)
+
+- **Pedido do dono**: seguir a tarefa sugerida na Sessão 253, o `arca-gateway-purge`.
+- **Feito**: `tests/binary_proxy.rs` ganhou o teste do purge (6 variáveis; a primeira listagem vem antes da confirmação); o laço que espera a conexão virou função comum com o do gateway. Caracterização, sem rodada vermelha.
+- **Mutações** (base `82a5fed`, CI verde; arca#973 a #975, fechados): purge sem a chamada e com ela depois do `build_store`, caiu só o teste do purge; gateway sem a chamada (o teste dele foi refatorado), só o do gateway. Nas três, as 6 variáveis foram ao proxy.
+- **Revisão** em `82a5fed` (`adversarial-reviewer`): sem crítico; 1 importante (a mutação tinha de apagar o `import`, feito) e sugestões de registro. Sem `security-auditor`: nenhuma linha de produção.
+- **Correção da Sessão 253**: "as 3 caíram só no teste novo" quer dizer entre os testes que rodaram; o `cargo test` para no primeiro binário que falha. Vale também para as mutações desta.
+- **Não verificado**: `ALL_PROXY` com endpoint `https`; fora do Linux.
+
 ### 2026-12-29 — Sessão 253 (individual, o gateway vai direto ao S3 com proxy no ambiente; arca#968)
 
 - **Pedido**: o dono mandou escolher e seguir a próxima tarefa de código segura e de valor.
