@@ -2329,7 +2329,7 @@ impl<S: BlobStore> Engine<S> {
         };
         // "estado.json" sem pasta: o pai é "", que não abre; a pasta é a atual
         let dir = if dir.as_os_str().is_empty() {
-            PathBuf::from(".")
+            PathBuf::new()
         } else {
             dir.to_path_buf()
         };
