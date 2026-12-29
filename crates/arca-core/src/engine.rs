@@ -2336,7 +2336,7 @@ impl<S: BlobStore> Engine<S> {
         let state_lock = self.lock_state().await?;
         run(move || {
             // a guarda vai junto com a thread: cancelar a chamada não solta a trava no meio
-            let _state_lock = state_lock;
+            drop(state_lock);
             remove_orphan_temporaries(&dir, Some((now, min_age)), false)
         })
         .await
