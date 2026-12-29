@@ -2325,7 +2325,7 @@ impl<S: BlobStore> Engine<S> {
         // seria a do estado), e um estado com nome de temporário seria apagado pela varredura
         let dir = match (state.file_name(), state.parent()) {
             (Some(name), Some(parent)) if !name.to_str().is_some_and(is_temp_name) => parent,
-            _ => return Err(EngineError::Io(io::ErrorKind::InvalidInput)),
+            _ => return Ok(0),
         };
         // "estado.json" sem pasta: o pai é "", que não abre; a pasta é a atual
         let dir = if dir.as_os_str().is_empty() {
