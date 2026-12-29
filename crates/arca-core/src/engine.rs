@@ -6,8 +6,8 @@ mod verify;
 pub use verify::{RestoreCheck, VerifyMode, VerifyReport};
 
 use crate::apply::{
-    commit, finish, is_reserved_name, lock_roots, missing_dirs, name_of, plan, stage, undo_all,
-    Item, Kind, Planned, Undo,
+    commit, finish, is_reserved_name, is_temp_name, lock_roots, missing_dirs, name_of, plan, stage,
+    undo_all, Item, Kind, Planned, Undo,
 };
 use crate::crypto::{open, seal, EpochKeys, VaultKey};
 use crate::dirfd::{create_root_dir, remove_root_dir, Folder, FolderLock, OpenError};
@@ -2289,18 +2289,24 @@ impl<S: BlobStore> Engine<S> {
     /// subpasta e não segue link nas entradas (a própria pasta é seguida se for um link, como na
     /// gravação). Sem `with_state`, devolve `Ok(0)` sem tocar em nada. Devolve quantos apagou.
     ///
-    /// Roda com a trava do estado (`Busy` se outro a segura) e, como as demais operações que a
-    /// pegam, cria a pasta e o `<estado>.lock` se faltarem. A trava não cobre quem grava na pasta
-    /// sem ela (`DeviceState::save` é público): o temporário vivo dessa gravação só é protegido
-    /// pela idade.
+    /// No Unix roda com a trava do estado (`Busy` se outro a segura) e, como as demais operações
+    /// que a pegam, cria a pasta e o `<estado>.lock` se faltarem; a trava fica presa até o
+    /// apagamento acabar, mesmo que a chamada seja cancelada. **Fora do Unix não há trava** (nunca
+    /// dá `Busy`, não cria o `.lock`) e a pasta é acessada por caminho: só a idade protege. A
+    /// trava também não cobre quem grava sem ela (`DeviceState::save` é público, e um `pull`
+    /// cancelado ainda pode estar gravando): esses temporários vivos só a idade protege.
+    ///
+    /// `Io(InvalidInput)`, sem tocar em nada, se o caminho do estado não nomeia um arquivo (`""`,
+    /// `/`) ou se o nome do arquivo é ele mesmo um `.tmp-<16 hex>`: a varredura o apagaria, e sem
+    /// o estado a proteção contra rollback some sem erro.
     ///
     /// Só apaga o que tem idade (agora menos o mtime) **igual ou maior** que `min_age`, que tem de
     /// ser de horas, pelos limites do `DiskStore::sweep_orphans`. **Se a pasta é compartilhada com
     /// outros programas, um arquivo deles com esse mesmo nome e velho o bastante também é
-    /// apagado.** Um arquivo de estado cujo próprio nome é um `.tmp-<16 hex>` seria apagado; não
-    /// use um nome assim. Mtime no futuro, ou que o sistema não dá, fica. Um erro de E/S sobe e
-    /// para a varredura (`NotFound` de algo que sumiu no meio é pulado). Fora do Unix a pasta é
-    /// acessada por caminho. Nada no código chama este método.
+    /// apagado.** Mtime no futuro, ou que o sistema não dá, fica. Um erro de E/S sobe e para a
+    /// varredura, sem contar o que já saiu. Um `NotFound` de algo que sumiu no meio não é erro,
+    /// mas, se é na listagem, a pasta inteira é pulada: `Ok(0)` não prova que não há órfão. Nada
+    /// no código chama este método.
     pub async fn sweep_state_orphans(&self, min_age: Duration) -> Result<usize, EngineError> {
         self.sweep_state_orphans_at(SystemTime::now(), min_age)
             .await
@@ -2314,14 +2320,27 @@ impl<S: BlobStore> Engine<S> {
         let Some(state) = self.state.clone() else {
             return Ok(0);
         };
-        let _state_lock = self.lock_state().await?;
+        // recusa antes da trava: `""` e `/` não nomeiam um arquivo (a pasta a varrer seria a
+        // atual), e um estado com nome de temporário seria apagado pela própria varredura
+        let named_like_temporary = state
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_temp_name);
+        let dir = match state.parent() {
+            Some(parent) if !named_like_temporary => parent,
+            _ => return Err(EngineError::Io(io::ErrorKind::InvalidInput)),
+        };
+        // "estado.json" sem pasta: o pai é "", que não abre; a pasta é a atual
+        let dir = if dir.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            dir.to_path_buf()
+        };
+        let state_lock = self.lock_state().await?;
         run(move || {
-            // "estado.json" sem pasta: o pai é "", que não abre; a pasta é a atual
-            let dir = match state.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => parent,
-                _ => Path::new("."),
-            };
-            remove_orphan_temporaries(dir, Some((now, min_age)), false)
+            // a guarda vai junto com a thread: cancelar a chamada não solta a trava no meio
+            let _state_lock = state_lock;
+            remove_orphan_temporaries(&dir, Some((now, min_age)), false)
         })
         .await
     }
@@ -7498,7 +7517,8 @@ mod tests {
     #[tokio::test]
     async fn sweep_state_orphans_refuses_a_state_path_that_names_no_file() {
         let rig = Rig::new();
-        for bad in ["", "/"] {
+        // o último é um temporário sem pasta: não pode cair no ramo da pasta atual
+        for bad in ["", "/", ".tmp-0123456789abcdef"] {
             let eng = rig.engine("pc").with_state(bad);
             assert_eq!(
                 eng.sweep_state_orphans_at(t0(), HOUR).await,
