@@ -1035,6 +1035,35 @@ mod tests {
         assert_eq!(names(&blob), [ORPHAN]);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sweep_reports_a_refused_removal_instead_of_skipping_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        std::fs::write(blob.join(ORPHAN), b"x").unwrap();
+        set_mtime(&blob.join(ORPHAN), t0());
+        // leitura e execução sem escrita: lista e lê a idade, mas o `unlink` é negado
+        std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::write(blob.join("sonda"), b"").is_ok() {
+            // rodando como root: permissão não barra o `unlink`, o teste não prova nada
+            std::fs::remove_file(blob.join("sonda")).unwrap();
+            std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        // premissa: a idade é legível, então a falha abaixo vem do `unlink`, não do `stat`
+        let readable = std::fs::metadata(blob.join(ORPHAN)).is_ok();
+        let result = s.sweep_orphans_at(t0() + HOUR, HOUR).await;
+        std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(readable);
+        assert_eq!(
+            result,
+            Err(StoreError::Unavailable(ErrorKind::PermissionDenied))
+        );
+        assert_eq!(names(&blob), [ORPHAN]);
+    }
+
     #[tokio::test]
     async fn sweep_applies_min_age_to_the_manifest_folder_too() {
         let tmp = TempDir::new();
