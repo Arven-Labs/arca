@@ -7430,6 +7430,11 @@ mod tests {
         drop(state_busy(&state_path(&rig)));
         // escreve e atravessa, mas não lista
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        if fs::read_dir(&dir).is_ok() {
+            // como root a permissão não barra: nada a provar
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
 
         let swept = eng.sweep_state_orphans_at(t0(), HOUR).await;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -7453,6 +7458,68 @@ mod tests {
 
         assert_eq!(eng.sweep_state_orphans(HOUR).await, Ok(1));
         assert!(!old.exists() && fresh.exists());
+    }
+
+    #[tokio::test]
+    async fn sweep_state_orphans_with_a_bare_file_name_sweeps_the_current_folder() {
+        let rig = Rig::new();
+        // caminhos relativos à pasta atual do teste; com o relógio em `t0()`, temporários vivos
+        // de outros testes ali ficam no "futuro" e não são tocados
+        let state = format!("sweep-relative-{}.json", std::process::id());
+        let orphan = PathBuf::from(".tmp-5eed5eed5eed5eed");
+        write_aged(Path::new(".").join(&orphan).as_path(), t0() - 2 * HOUR);
+
+        let unprotected = rig.engine("pc").sweep_state_orphans_at(t0(), HOUR).await;
+        let kept_without_state = orphan.exists();
+        let eng = rig.engine("pc").with_state(&state);
+        let swept = eng.sweep_state_orphans_at(t0(), HOUR).await;
+        let left = orphan.exists();
+        let _ = fs::remove_file(&orphan);
+        let _ = fs::remove_file(format!("{state}.lock"));
+
+        assert_eq!(unprotected, Ok(0));
+        assert!(kept_without_state);
+        assert_eq!(swept, Ok(1));
+        assert!(!left);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sweep_state_orphans_of_a_missing_folder_creates_it_with_the_lock() {
+        let rig = Rig::new();
+        let state = state_path(&rig);
+        assert!(!state.parent().unwrap().exists());
+
+        let eng = guarded(&rig, "pc", &state);
+        assert_eq!(eng.sweep_state_orphans_at(t0(), HOUR).await, Ok(0));
+        assert!(crate::state::lock_path(&state).exists());
+    }
+
+    #[tokio::test]
+    async fn sweep_state_orphans_refuses_a_state_path_that_names_no_file() {
+        let rig = Rig::new();
+        for bad in ["", "/"] {
+            let eng = rig.engine("pc").with_state(bad);
+            assert_eq!(
+                eng.sweep_state_orphans_at(t0(), HOUR).await,
+                Err(EngineError::Io(io::ErrorKind::InvalidInput)),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_state_orphans_refuses_a_state_file_named_like_a_temporary() {
+        let (rig, _, dir) = swept_state();
+        let state = dir.join(".tmp-0123456789abcdef");
+        write_aged(&state, t0() - 2 * HOUR);
+
+        let eng = guarded(&rig, "pc", &state);
+        assert_eq!(
+            eng.sweep_state_orphans_at(t0(), HOUR).await,
+            Err(EngineError::Io(io::ErrorKind::InvalidInput))
+        );
+        assert!(state.exists());
     }
 
     // ---------- recuperação de um `apply` interrompido (PR 3c, P-27) ----------
