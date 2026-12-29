@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-29 — Sessão 253 (individual, o gateway vai direto ao S3 com proxy no ambiente; arca#968)
+
+- **Pedido**: o dono mandou escolher e seguir a próxima tarefa de código segura e de valor.
+- **Escolha (da IA, delegada)**: a chamada `remove_proxy_env()` do `main.rs`, sem teste (achado da revisão do arca#964).
+- **Feito**: `crates/arca-gateway/tests/binary_proxy.rs`: reserva pendente no ledger, S3 e proxy falsos, um caso por variável. Caracterização: sem rodada vermelha por asserção (a falha em `313be78` foi erro no preparo do teste).
+- **Mutações** (base `11da96d`, CI verde; arca#969 a #971, fechados): sem a chamada e com ela depois do `S3Store::new`, as 6 variáveis foram ao proxy; com `all_proxy` fora de `PROXY_VARS`, só ela. As 3 caíram só no teste novo.
+- **Revisão** em `a3902ee` (`adversarial-reviewer`): sem crítico; 2 importantes (lista vinda da constante; mutação que cairia no lint) e sugestões; aplicados em `11da96d`, sem releitura (só teste). Sem `security-auditor`: nenhuma linha de produção.
+- **Não verificado**: `arca-gateway-purge` (mesma chamada, sem teste); `ALL_PROXY` com endpoint `https`; fora do Linux.
+
 ### 2026-12-29 — Sessão 252 (individual, o binário do gateway recusa as chaves de teste publicadas; arca#964)
 
 - **Pedido**: o dono mandou escolher e seguir a próxima tarefa de código segura, reversível, testável e de valor, fora de áreas em conflito e sem decisão de produto.
