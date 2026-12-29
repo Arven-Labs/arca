@@ -30,7 +30,10 @@ fn gateway(key: &str) -> Output {
     let ledger = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("binary-config-sem-pasta")
         .join("ledger.sqlite");
-    assert!(!ledger.parent().unwrap().exists(), "premissa: pasta ausente");
+    assert!(
+        !ledger.parent().unwrap().exists(),
+        "premissa: pasta ausente"
+    );
     Command::new(env!("CARGO_BIN_EXE_arca-gateway"))
         .env_clear()
         .env("ARCA_GATEWAY_LISTEN", "127.0.0.1:0")
