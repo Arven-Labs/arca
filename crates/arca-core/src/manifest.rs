@@ -360,7 +360,7 @@ fn is_spoofing_format_char(c: char) -> bool {
             | '\u{206A}'..='\u{206F}'
             | '\u{200B}'
             | '\u{2060}'
-            | '\u{FEFF}'
+            | '\u{FEFF}'..='\u{FF00}'
     )
 }
 
