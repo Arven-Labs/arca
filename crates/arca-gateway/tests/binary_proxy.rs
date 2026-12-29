@@ -39,7 +39,7 @@ fn who_gets_the_storage_request(proxy_var: &str) -> Reached {
     let ledger_path = dir.join("ledger.sqlite");
     {
         let ledger = Ledger::open(&ledger_path).unwrap();
-        let label = AccountLabel::parse(&format!("acct-{}", "0".repeat(64))).unwrap();
+        let label = AccountLabel::parse(&format!("acct-{}/", "0".repeat(64))).unwrap();
         let id = ObjectId::of(ObjectKind::Blob, b"pendente");
         assert!(matches!(
             ledger.reserve(&label, &id, 4096, 1_000_000).unwrap(),
