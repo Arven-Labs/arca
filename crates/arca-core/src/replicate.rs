@@ -679,10 +679,6 @@ where
                 && !have.contains(id)
                 && !(policy.known)(id)
                 && !budget.judged.lock().unwrap().contains(id)
-                // o que a gravação já rejeitou (forjado ou malformado) não é época nova: o id é o
-                // hash dos bytes e as chaves deste `Engine` não mudam, então o veredito não muda
-                // (P-56 3)
-                && budget.rejected.lock().unwrap().get(id).is_none()
         })
         .collect();
     let offset = start_offset(budget.start, pending.len());
@@ -696,6 +692,9 @@ where
         if read_objects >= budget.max_objects {
             report.object_limit_reached = true;
             break;
+        }
+        if budget.rejected.lock().unwrap().get(&id).is_some() {
+            continue;
         }
         match verified_fetch(from, &id).await {
             Ok(Fetched::Bytes(bytes)) => {
