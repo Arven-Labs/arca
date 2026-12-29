@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-29 — Sessão 250 (individual, teste do `unlink` negado na varredura de órfãos; arca#956)
+
+- **Pedido**: a próxima recomendação de código, seguindo sem decisão do dono.
+- **Feito**: um teste em `crates/arca-core/src/disk.rs` para `DiskStore::sweep_orphans` (P-25); nenhuma linha de produção mudou.
+- **Caracterização**: passou sobre o código atual, sem rodada vermelha. Como root o teste sai verde sem provar; a queda das mutações mostra que o corpo rodou no CI.
+- **Mutações** (base `5a625d0`, CI verde; arca#957 e arca#958, fechados): engolir todo erro do `unlink` e tratar `PermissionDenied` como `NotFound` caíram as duas só no teste novo.
+- **Revisão**: `adversarial-reviewer` em `6267b64`, sem crítico; os 2 importantes são o alcance do limite (no P-25). Depois dele: idade do teste folgada e um comentário vizinho, sem releitura (só teste).
+- **Não verificado**: outros `kind` de erro, macOS e Windows.
+
 ### 2026-12-28 — Sessão 249 (individual, só docs: quatro defasagens do `PENDING.md`)
 
 - **Pedido**: corrigir o registro defasado achado na abertura.
