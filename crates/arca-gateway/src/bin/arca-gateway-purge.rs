@@ -33,7 +33,6 @@ impl fmt::Display for MainError {
 }
 
 fn run() -> Result<(), MainError> {
-    remove_proxy_env();
     let mut args = std::env::args().skip(1);
     let account_text = args.next().ok_or(MainError::Args)?;
     if args.next().is_some() {
@@ -43,6 +42,7 @@ fn run() -> Result<(), MainError> {
     let config = PurgeConfig::from_env().map_err(MainError::Config)?;
     let ledger = Ledger::open_existing(&config.ledger_path).map_err(|_| MainError::Ledger)?;
     let store = config.build_store().map_err(MainError::Config)?;
+    remove_proxy_env();
     let adapter = ObjectStorePurge::new(store);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
