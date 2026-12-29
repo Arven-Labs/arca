@@ -2297,8 +2297,8 @@ impl<S: BlobStore> Engine<S> {
     /// cancelado ainda pode estar gravando): esses temporários vivos só a idade protege.
     ///
     /// `Io(InvalidInput)`, sem tocar em nada, se o caminho do estado não nomeia um arquivo (`""`,
-    /// `/`) ou se o nome do arquivo é ele mesmo um `.tmp-<16 hex>`: a varredura o apagaria, e sem
-    /// o estado a proteção contra rollback some sem erro.
+    /// `/`, `..`) ou se o nome do arquivo é ele mesmo um `.tmp-<16 hex>`: a varredura o apagaria,
+    /// e sem o estado a proteção contra rollback some sem erro.
     ///
     /// Só apaga o que tem idade (agora menos o mtime) **igual ou maior** que `min_age`, que tem de
     /// ser de horas, pelos limites do `DiskStore::sweep_orphans`. **Se a pasta é compartilhada com
@@ -2320,14 +2320,10 @@ impl<S: BlobStore> Engine<S> {
         let Some(state) = self.state.clone() else {
             return Ok(0);
         };
-        // recusa antes da trava: `""` e `/` não nomeiam um arquivo (a pasta a varrer seria a
-        // atual), e um estado com nome de temporário seria apagado pela própria varredura
-        let named_like_temporary = state
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(is_temp_name);
-        let dir = match state.parent() {
-            Some(parent) if !named_like_temporary => parent,
+        // recusa antes da trava: `""`, `/` e `..` não nomeiam um arquivo (a pasta a varrer não
+        // seria a do estado), e um estado com nome de temporário seria apagado pela varredura
+        let dir = match (state.file_name(), state.parent()) {
+            (Some(name), Some(parent)) if !name.to_str().is_some_and(is_temp_name) => parent,
             _ => return Err(EngineError::Io(io::ErrorKind::InvalidInput)),
         };
         // "estado.json" sem pasta: o pai é "", que não abre; a pasta é a atual
@@ -7518,7 +7514,7 @@ mod tests {
     async fn sweep_state_orphans_refuses_a_state_path_that_names_no_file() {
         let rig = Rig::new();
         // o último é um temporário sem pasta: não pode cair no ramo da pasta atual
-        for bad in ["", "/", ".tmp-0123456789abcdef"] {
+        for bad in ["", "/", "..", ".tmp-0123456789abcdef"] {
             let eng = rig.engine("pc").with_state(bad);
             assert_eq!(
                 eng.sweep_state_orphans_at(t0(), HOUR).await,
