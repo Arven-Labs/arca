@@ -333,14 +333,17 @@ S3/Garage/B2 reais). Use provedor com listagem consistente ou confira/repita a l
   front deve limitar conexões); `507` cota excedida.
 - **Limites embutidos (não configuráveis por ambiente):** prazos de cabeçalho/ociosidade de
   10 s; piso de upload e de escrita da resposta 64 KiB/s; descarte de upload recusado até 30 s
-  (casos elegíveis: `429` da conta, `503` de vaga global/conta, `503`/`507`/`410` da
-  pré-checagem, para `PUT` de objeto com token válido); atraso de `401` 1 s; memória de até
+  (casos elegíveis: `429` da conta, `503` de vaga global/conta e `503`/`507`/`410` da
+  pré-checagem, para `PUT` de objeto com token de escrita; `403` de escopo e `429` da conta
+  para token `backup:ro`, sem ocupar vaga); atraso de `401` 1 s; memória de até
   ~2× o objeto por requisição, pior caso teórico ~8 GiB com 16 `PUT` de 256 MiB concorrentes
   (sem orçamento por bytes); link gateway→S3 precisa sustentar ~2,2 MB/s para um objeto de
   256 MiB dentro do timeout de 120 s; até 900.000 objetos por conta; timeout de requisição S3
   120 s, conexão 10 s, 3 retentativas em 60 s; `busy_timeout` SQLite 5 s (o `DELETE` do purge
   de até 900 mil linhas pode causar `503` temporário em outra conta). Em saturação, o descarte
-  sem vaga pode manter até 64 conexões por até 30 s (trade-off aprovado).
+  sem vaga pode manter até 64 conexões por até 30 s (trade-off aprovado). Vale para qualquer
+  conta com token válido, inclusive a cancelada em retenção, e o limite de pedidos da conta não
+  contém isso: **limite conexões por cliente no proxy**.
 - **Logs:** só stdout/stderr do supervisor: linha `listening on`, linhas `reconciled` com
   `account_label`, `auth refused: <motivo>` (fixo por causa; `BadClaim` nomeia a claim e a
   divergência de relógio traz claim e delta) e erros fixos. Não há access log nem endpoint de
@@ -374,14 +377,16 @@ S3/Garage/B2 reais). Use provedor com listagem consistente ou confira/repita a l
   páginas) e o preço de `LIST`/egress no provedor não foram medidos; o requisito de memória
   (~2× por requisição, pior caso ~8 GiB) e o de banda gateway→S3 (~2,2 MB/s para 256 MiB em
   120 s) são análise, não medição.
-- **P-53 residual:** também fecham sem drenar `401`, `403`, `413` e o `429` do bloqueio por IP
+- **P-53 residual:** também fecham sem drenar `401`, `413` e o `429` do bloqueio por IP
   (a resposta de um envio grande em curso pode se perder); o `503` do `BodyError::Unavailable`
   (corpo parcialmente lido) e `500` seguem com o mesmo risco; um `PUT` com `Content-Length`
   acima do teto cuja pré-checagem falhe (`507`/`503`/`410`) responde esse erro antes do `413`
   e não drena. **Medido atrás de um `nginx` com TLS e envio sem buffer** (CI do arven, arven#479,
   2026-12-28, corpo de 32 MiB, redes do Docker numa só máquina): `410`, `507`, o `429` da conta e
-  o `401` chegam ao cliente; **o `403` chega como `502`** (P-58). O `429` do bloqueio por IP e o
-  `413` do gateway não foram medidos.
+  o `401` chegam ao cliente. O `403` chegava como `502`; com o P-58 (arca#944, medido no run
+  `Deploy` 52404792813 do arven, gateway `39e73d3`) o `403` de token de leitura chegou nas 5
+  tentativas. O `429` de token de leitura, o `429` do bloqueio por IP e o `413` do gateway não
+  foram medidos.
 - **B2 real não medido** (P-50): requisitos de bucket, logs, listagem e consistência em B2
   seguem em aberto; a conferência de Object Lock/versionamento/logs foi só no Garage.
 - **P-54 residual:** a recusa das públicas de teste mora só na configuração (`Verifier::new`/

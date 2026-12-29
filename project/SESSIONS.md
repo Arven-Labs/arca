@@ -2,6 +2,18 @@
 
 Mais recente no topo.
 
+### 2026-12-28 — Sessão 248 (individual, P-58: envio recusado com token de leitura tem o corpo descartado; arca#944)
+
+- **Pedido**: "segue a recomendação" (P-58); plano aprovado (plan mode), lido antes pelo `security-auditor`.
+- **Feito**: `403` de escopo e `429` da conta descartam o corpo para token `backup:ro` válido, sem ocupar vaga (`crates/arca-gateway/src/host.rs`); token de escrita não mudou. ADR 0019, SPEC-TECNICA, runbook, P-53 e P-58.
+- **Decisões do dono**: cobrir `403` e `429`; descartar sempre, mesmo sem vaga, aceitando que uma conta cancelada ocupe as 64 conexões; e, depois da revisão (mudança sobre o plano), token de leitura nunca ocupa vaga.
+- **Rodadas vermelhas**: `1363069` (run 52397438871), 5 testes (4 pela falta do descarte, o de vencimento só pela contagem de leituras do relógio); `d863dfe` (run 52399992850), 2 testes, pela vaga ocupada. Verdes de primeira: acima do teto, `HubStore` e o limite exato do `429`. A sonda de descarte por conexões dos 2 testes reescritos não teve rodada vermelha própria.
+- **Mutações** (base `39e73d3`, #945 a #954, fechados): 10 de 10 caíram nos testes previstos; a de escrita sem vaga derrubou também 3 testes de prazo do descarte, além dos 2 previstos. A que tira o descarte do `403` derruba o teste com o `HubStore`.
+- **Revisões**: `security-auditor` sem crítico nem importante na 1ª leitura do diff; `adversarial-reviewer` com 2 importantes (vagas e teste com cliente real). Na releitura, os dois acharam o teste do `HubStore` na mesma thread do gateway; corrigido em `39e73d3` (só teste e comentário, sem releitura).
+- **Medido no arven** (PR descartável arven#582, fechado; run 52404792813): com o gateway de `39e73d3`, 5 de 5 envios de 32 MiB com token de leitura receberam `403` atrás do `nginx` com TLS.
+- **Não verificado**: `429` de leitura atrás do proxy, saturação das 64 conexões, quanto o descarte dura atrás do proxy; nada construído na VM.
+- **Falta no arven**: subir o commit fixado e trocar o `502` por `403` no `testar.sh`.
+
 ### 2026-12-28 — Sessão 247 (individual, registro das medições do gateway no deploy do arven)
 
 - **Só docs:** runbook, P-53 (b), P-57 (2) e P-58 novo. Nenhum código, teste ou workflow daqui mudou.

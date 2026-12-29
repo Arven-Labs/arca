@@ -507,8 +507,14 @@ impl<F: StoreFactory> Gateway<F> {
                         .with_retry_after(http::retry_after_seconds(wait)),
                 );
                 if let Ok(entitlement) = &verdict {
-                    if entitlement.scope.can_write() && entitlement.exp > (self.clock)() {
-                        self.discard_refused_upload(&mut served, &label, head);
+                    if entitlement.exp > (self.clock)() {
+                        // Token de leitura não ocupa vaga: não limitaria o descarte e poderia tirar
+                        // vaga de leituras da própria conta e de outras (P-58).
+                        if entitlement.scope.can_write() {
+                            self.discard_refused_upload(&mut served, &label, head);
+                        } else {
+                            self.discard_without_permits(&mut served, head);
+                        }
                     }
                 }
                 return served;
@@ -527,7 +533,11 @@ impl<F: StoreFactory> Gateway<F> {
         };
 
         if method == "PUT" && !entitlement.scope.can_write() {
-            return Served::text(403, "this token cannot write");
+            let mut served = Served::text(403, "this token cannot write");
+            if entitlement.exp > (self.clock)() {
+                self.discard_without_permits(&mut served, head);
+            }
+            return served;
         }
         let label = AccountLabel::of(&entitlement.account_id);
         let Some(global_permit) = self.global.clone().try_acquire_owned().ok() else {
@@ -693,10 +703,11 @@ impl<F: StoreFactory> Gateway<F> {
         }
     }
 
-    /// Envio recusado pelo limite de pedidos da própria conta: marca o corpo para descarte,
-    /// senão o cliente que ainda envia não lê o `429` (P-53). Segura as mesmas vagas de um
-    /// envio aceito se as duas estiverem livres; sem vaga livre, marca sem segurar (o descarte
-    /// fica no teto de conexões e no prazo total). Sem corpo plausível, fecha sem drenar.
+    /// Envio com token de escrita recusado pelo limite de pedidos da própria conta: marca o
+    /// corpo para descarte, senão o cliente que ainda envia não lê o `429` (P-53). Segura as
+    /// mesmas vagas de um envio aceito se as duas estiverem livres; sem vaga livre, marca sem
+    /// segurar (o descarte fica no teto de conexões e no prazo total). Sem corpo plausível,
+    /// fecha sem drenar.
     fn discard_refused_upload(
         &self,
         served: &mut Served,
@@ -744,7 +755,8 @@ impl<F: StoreFactory> Gateway<F> {
     }
 
     /// Marca o descarte sem adquirir nem soltar vaga: usado no `503` de vagas (não pode
-    /// readquirir uma vaga recém-liberada) e na pré-checagem, que já segura as vagas do pedido.
+    /// readquirir uma vaga recém-liberada), na pré-checagem, que já segura as vagas do pedido,
+    /// e nas recusas do token de leitura (`403` e `429`, P-58).
     fn discard_without_permits(&self, served: &mut Served, head: &RequestHead) {
         if let Some(length) = discardable_upload_length(head) {
             served.discard = length;
@@ -2242,7 +2254,14 @@ mod tests {
             },
             ..test_limits()
         };
-        let gateway = setup.gateway(limits, vec![]);
+        let addr = serve_on_own_thread(setup.gateway(limits, vec![]));
+        let store =
+            arca_core::hub::HubStore::new(&format!("http://{addr}"), &rw_token(SUB_A, 100_000_000))
+                .unwrap();
+        (store, addr)
+    }
+
+    fn serve_on_own_thread(gateway: Arc<Gateway<TestFactory>>) -> SocketAddr {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2257,10 +2276,7 @@ mod tests {
                     .await;
             });
         }));
-        let store =
-            arca_core::hub::HubStore::new(&format!("http://{addr}"), &rw_token(SUB_A, 100_000_000))
-                .unwrap();
-        (store, addr)
+        addr
     }
 
     /// Premissa: a janela da conta está mesmo esgotada (pedido acima do limite não a consome).
@@ -2740,7 +2756,7 @@ mod tests {
                     if calls2.fetch_add(1, Ordering::SeqCst) == 0 {
                         NOW
                     } else {
-                        NOW + 2_000
+                        NOW + 1_800
                     }
                 }),
         );
@@ -2806,10 +2822,148 @@ mod tests {
         assert_eq!(gateway.global.available_permits(), 16);
     }
 
+    /// Espera todas as conexões voltarem ao teto; `false` se passar de `limit`.
+    async fn connections_return_within(gateway: &Gateway<TestFactory>, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        while gateway.connections.available_permits() < gateway.limits.max_connections {
+            if tokio::time::Instant::now() > deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
+    }
+
+    /// Token de leitura não ocupa vaga de requisição durante o descarte: só a conexão.
+    fn assert_no_slot_taken(gateway: &Gateway<TestFactory>) {
+        assert_eq!(gateway.global.available_permits(), 16);
+        assert_eq!(gateway.account_semaphore(&label_a()).available_permits(), 4);
+    }
+
     #[tokio::test]
-    async fn forbidden_and_too_large_put_do_not_drain_the_upload() {
+    async fn read_only_put_is_discarded_up_to_its_length_without_taking_a_slot() {
         let setup = Setup::new();
         let gateway = setup.gateway(drain_limits(), vec![]);
+        let addr = serve(gateway.clone()).await;
+        let (id, _) = obj(ObjectKind::Blob, b"recusado");
+        let ro = ro_token(SUB_A, 1_000_000);
+        let length = 100_000u64;
+        let (mut stream, response) = put_head(addr, &ro, &id, length).await;
+        assert_eq!(response.status, 403);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(gateway.connections.available_permits(), 63, "drenando");
+        assert_no_slot_taken(&gateway);
+        stream
+            .write_all(&vec![0u8; (length - 1) as usize])
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(gateway.connections.available_permits(), 63, "falta um byte");
+        stream.write_all(&[0u8]).await.unwrap();
+        assert!(connections_return_within(&gateway, Duration::from_secs(2)).await);
+    }
+
+    /// O cliente real enxerga o `403` num envio grande, e não uma conexão cortada. O gateway
+    /// roda em outra thread pelo motivo dito em `limited_hub_client`.
+    #[tokio::test]
+    async fn hub_client_sees_the_scope_refusal_on_a_large_upload() {
+        let setup = Setup::new();
+        let addr = serve_on_own_thread(setup.gateway(drain_limits(), vec![]));
+        let store =
+            arca_core::hub::HubStore::new(&format!("http://{addr}"), &ro_token(SUB_A, 100_000_000))
+                .unwrap();
+        let (id, bytes) = obj(ObjectKind::Blob, &vec![7u8; 4 * 1024 * 1024]);
+        assert_eq!(
+            store.put(&id, &bytes).await,
+            Err(StoreError::Unavailable(io::ErrorKind::PermissionDenied))
+        );
+        assert_eq!(setup.backend.puts(), 0);
+    }
+
+    #[tokio::test]
+    async fn read_only_large_put_is_refused_with_403_and_drained() {
+        let setup = Setup::new();
+        let gateway = setup.gateway(drain_limits(), vec![]);
+        let addr = serve(gateway.clone()).await;
+        let (id, _) = obj(ObjectKind::Blob, b"grande");
+        let declared = 8 * 1024 * 1024;
+        let ro = ro_token(SUB_A, 1_000_000);
+        let (mut stream, response) = put_head(addr, &ro, &id, declared).await;
+        assert_eq!(response.status, 403);
+        stream
+            .write_all(&vec![0u8; declared as usize])
+            .await
+            .expect("o gateway drena o corpo recusado");
+        assert_eq!(setup.backend.puts(), 0);
+    }
+
+    #[tokio::test]
+    async fn read_only_put_without_a_free_slot_drains_the_upload() {
+        let setup = Setup::new();
+        let limits = Limits {
+            max_concurrent_requests: 1,
+            max_per_account: 1,
+            ..drain_limits()
+        };
+        let gateway = setup.gateway(limits, vec![]);
+        let addr = serve(gateway.clone()).await;
+        let busy = gateway.global.clone().try_acquire_owned().unwrap();
+        let (id, _) = obj(ObjectKind::Blob, b"grande");
+        let ro = ro_token(SUB_A, 1_000_000);
+        let declared = 8 * 1024 * 1024;
+        let (mut stream, response) = put_head(addr, &ro, &id, declared).await;
+        assert_eq!(response.status, 403);
+        assert_eq!(
+            gateway.account_semaphore(&label_a()).available_permits(),
+            1,
+            "o 403 não toma a vaga da conta"
+        );
+        stream
+            .write_all(&vec![0u8; declared as usize])
+            .await
+            .expect("o gateway drena o corpo recusado");
+        drop(busy);
+    }
+
+    #[tokio::test]
+    async fn read_only_put_over_the_account_limit_drains_without_taking_a_slot() {
+        let setup = Setup::new();
+        let (gateway, addr) = always_limited(&setup).await;
+        let (id, _) = obj(ObjectKind::Blob, b"grande");
+        let ro = ro_token(SUB_A, 1_000_000);
+        let declared = 8 * 1024 * 1024;
+        let (mut stream, response) = put_head(addr, &ro, &id, declared).await;
+        assert_eq!(response.status, 429);
+        assert_eq!(gateway.connections.available_permits(), 63, "drenando");
+        assert_no_slot_taken(&gateway);
+        stream
+            .write_all(&vec![0u8; declared as usize])
+            .await
+            .expect("o gateway drena o corpo recusado");
+        assert!(connections_return_within(&gateway, Duration::from_secs(2)).await);
+    }
+
+    /// O relógio chega a `exp` entre o `verify` (primeira leitura) e a recusa de escopo
+    /// (segunda): o `403` não pode virar descarte.
+    #[tokio::test]
+    async fn read_only_token_expiring_at_the_scope_refusal_is_not_drained() {
+        let setup = Setup::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        let factory = TestFactory {
+            backend: setup.backend.clone(),
+        };
+        let gateway = Arc::new(
+            Gateway::new(verifier(), setup.ledger.clone(), factory, vec![])
+                .with_limits(drain_limits())
+                .with_clock(move || {
+                    if calls2.fetch_add(1, Ordering::SeqCst) == 0 {
+                        NOW
+                    } else {
+                        NOW + 1_800
+                    }
+                }),
+        );
         let addr = serve(gateway.clone()).await;
         let (id, _) = obj(ObjectKind::Blob, b"grande");
         let declared = 8 * 1024 * 1024;
@@ -2820,8 +2974,29 @@ mod tests {
             .write_all(&vec![0u8; declared as usize])
             .await
             .is_err());
-        assert_eq!(gateway.global.available_permits(), 16);
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+    }
 
+    #[tokio::test]
+    async fn read_only_put_above_the_object_cap_is_not_drained() {
+        let setup = Setup::new();
+        let gateway = setup.gateway(drain_limits(), vec![]);
+        let addr = serve(gateway.clone()).await;
+        let (id, _) = obj(ObjectKind::Blob, b"grande");
+        let ro = ro_token(SUB_A, 1_000_000);
+        let oversized = arca_core::server::MAX_BLOB_OBJECT_BYTES + 1;
+        let (mut stream, response) = put_head(addr, &ro, &id, oversized).await;
+        assert_eq!(response.status, 403);
+        assert!(stream.write_all(&vec![0u8; 8 * 1024 * 1024]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn too_large_put_does_not_drain_the_upload() {
+        let setup = Setup::new();
+        let gateway = setup.gateway(drain_limits(), vec![]);
+        let addr = serve(gateway.clone()).await;
+        let (id, _) = obj(ObjectKind::Blob, b"grande");
+        let declared = 8 * 1024 * 1024;
         let rw = rw_token(SUB_A, i64::MAX as u64);
         let oversized = arca_core::server::MAX_BLOB_OBJECT_BYTES + 1;
         let (mut stream, response) = put_head(addr, &rw, &id, oversized).await;
@@ -2847,13 +3022,8 @@ mod tests {
         let setup = Setup::new();
         let (gateway, addr) = always_limited(&setup).await;
         let rw = rw_token(SUB_A, 1_000_000);
-        let ro = ro_token(SUB_A, 1_000_000);
         let too_large = arca_core::server::MAX_BLOB_OBJECT_BYTES + 1;
-        for (method, token, length) in [
-            ("PUT", &rw, too_large),
-            ("PUT", &ro, 100_000),
-            ("GET", &rw, 100_000),
-        ] {
+        for (method, token, length) in [("PUT", &rw, too_large), ("GET", &rw, 100_000)] {
             let _stream = refused_head(addr, method, token, length).await;
             assert_eq!(gateway.global.available_permits(), 16, "{method} {length}");
         }
