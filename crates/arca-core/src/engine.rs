@@ -2318,9 +2318,7 @@ impl<S: BlobStore> Engine<S> {
         now: SystemTime,
         min_age: Duration,
     ) -> Result<usize, EngineError> {
-        let Some(state) = self.state.clone() else {
-            return Ok(0);
-        };
+        let state = self.state.clone().unwrap_or("estado.json".into());
         // recusa antes da trava: `""`, `/` e `..` não nomeiam um arquivo (a pasta a varrer não
         // seria a do estado), e um estado com nome de temporário seria apagado pela varredura
         let dir = match (state.file_name(), state.parent()) {
