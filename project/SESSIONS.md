@@ -2,6 +2,13 @@
 
 Mais recente no topo.
 
+### 2026-12-28 — Sessão 249 (individual, só docs: quatro defasagens do `PENDING.md`)
+
+- **Pedido**: corrigir o registro defasado achado na abertura.
+- **Feito**: P-39 e P-40 deixam de dizer "sem código ainda"; P-52 aponta o `/arca restore` da CLI do Warden e o que falta (P225 dele); P-56 registra o P230 do Warden corrigido; P-58 (4) feito no arven.
+- **Fonte**: `PENDING.md` desta base (P-47, P-48); P225 e P230 e o commit do warden#1025 na `origin/main` do Warden; arven `fab3288` (#583) na `origin/main` do arven.
+- **Não verificado**: nada foi rodado; o restore do Warden e o deploy do arven não foram exercidos aqui; o desktop e o celular foram lidos só pelo registro do Warden.
+
 ### 2026-12-28 — Sessão 248 (individual, P-58: envio recusado com token de leitura tem o corpo descartado; arca#944)
 
 - **Pedido**: "segue a recomendação" (P-58); plano aprovado (plan mode), lido antes pelo `security-auditor`.
