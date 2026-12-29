@@ -381,8 +381,11 @@ fn remove_aside(folder: &Folder, name: &str) -> Result<(), EngineError> {
 /// falhar. O Warden precisa deixar de usar esse nome (ou pegar a mesma trava/retentar) **antes
 /// de subir o `rev`** para um que tenha esta varredura.
 ///
-/// Serve a duas pastas: as raízes ligadas (o `recover`, `age = None`, sob a trava das raízes) e
-/// a pasta de conflitos (`Engine::sweep_conflict_orphans`, `age = Some(..)`, sem trava).
+/// Serve a três pastas: as raízes ligadas (o `recover`, `age = None`, sob a trava das raízes), a
+/// pasta de conflitos (`Engine::sweep_conflict_orphans`, `age = Some(..)`, sem trava) e a pasta
+/// do estado (`Engine::sweep_state_orphans`, `age = Some(..)`, sob a trava do estado).
+///
+/// `descend`: `false` olha só os arquivos de `root`, sem entrar em subpasta.
 ///
 /// `age`: `None` apaga todos, sem ler o mtime. `Some((now, min_age))` só apaga o arquivo regular
 /// com idade (`now` menos o mtime) igual ou maior que `min_age`, e deixa o de mtime no futuro ou
@@ -394,6 +397,7 @@ fn remove_aside(folder: &Folder, name: &str) -> Result<(), EngineError> {
 pub(crate) fn remove_orphan_temporaries(
     root: &Path,
     age: Option<(SystemTime, Duration)>,
+    descend: bool,
 ) -> Result<usize, EngineError> {
     let base = match Folder::open_beneath(root, Path::new("")) {
         Ok(base) => base,
@@ -425,7 +429,7 @@ pub(crate) fn remove_orphan_temporaries(
                 continue;
             };
             match entry.kind {
-                ListedKind::Folder => {
+                ListedKind::Folder if descend => {
                     let rel = if prefix.is_empty() {
                         name.to_string()
                     } else {
@@ -498,7 +502,7 @@ pub(crate) fn recover_all(roots: &[PathBuf]) -> Result<RootRecovery, EngineError
             continue;
         }
         swept.push(root);
-        remove_orphan_temporaries(root, None)?;
+        remove_orphan_temporaries(root, None, true)?;
     }
     for (root, _) in &loaded {
         Journal::remove(root);
@@ -547,12 +551,12 @@ fn decide_phases(loaded: &[(&PathBuf, Journal)]) -> Result<Vec<Phase>, EngineErr
 #[cfg(test)]
 pub(crate) fn recover_root(root: &Path) -> Result<Option<RootRecovery>, EngineError> {
     let Some(mut journal) = Journal::load(root)? else {
-        remove_orphan_temporaries(root, None)?;
+        remove_orphan_temporaries(root, None, true)?;
         return Ok(None);
     };
     let phase = journal.phase;
     let recovery = recover_with(root, &mut journal, phase)?;
-    remove_orphan_temporaries(root, None)?;
+    remove_orphan_temporaries(root, None, true)?;
     Journal::remove(root);
     Ok(Some(recovery))
 }

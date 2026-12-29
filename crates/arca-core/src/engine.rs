@@ -2278,11 +2278,29 @@ impl<S: BlobStore> Engine<S> {
         let (dir, live) = (dir.to_path_buf(), live_dirs(roots));
         run(move || {
             check_conflicts_dir(&dir, &live)?;
-            remove_orphan_temporaries(&dir, Some((now, min_age)))
+            remove_orphan_temporaries(&dir, Some((now, min_age)), true)
         })
         .await
     }
 
+    /// Apaga os temporários órfãos (`.tmp-<16 hex minúsculo>`, arquivo regular) que o processo
+    /// deixa na **pasta do arquivo de estado** (`with_state`) se morre no meio de uma gravação do
+    /// estado, do `<estado>.foreign` ou do `<estado>.seen` (P-56 5). Só essa pasta: não desce em
+    /// subpasta e não segue link nas entradas (a própria pasta é seguida se for um link, como na
+    /// gravação). Sem `with_state`, devolve `Ok(0)` sem tocar em nada. Devolve quantos apagou.
+    ///
+    /// Roda com a trava do estado (`Busy` se outro a segura) e, como as demais operações que a
+    /// pegam, cria a pasta e o `<estado>.lock` se faltarem. A trava não cobre quem grava na pasta
+    /// sem ela (`DeviceState::save` é público): o temporário vivo dessa gravação só é protegido
+    /// pela idade.
+    ///
+    /// Só apaga o que tem idade (agora menos o mtime) **igual ou maior** que `min_age`, que tem de
+    /// ser de horas, pelos limites do `DiskStore::sweep_orphans`. **Se a pasta é compartilhada com
+    /// outros programas, um arquivo deles com esse mesmo nome e velho o bastante também é
+    /// apagado.** Um arquivo de estado cujo próprio nome é um `.tmp-<16 hex>` seria apagado; não
+    /// use um nome assim. Mtime no futuro, ou que o sistema não dá, fica. Um erro de E/S sobe e
+    /// para a varredura (`NotFound` de algo que sumiu no meio é pulado). Fora do Unix a pasta é
+    /// acessada por caminho. Nada no código chama este método.
     pub async fn sweep_state_orphans(&self, min_age: Duration) -> Result<usize, EngineError> {
         self.sweep_state_orphans_at(SystemTime::now(), min_age)
             .await
@@ -2293,8 +2311,19 @@ impl<S: BlobStore> Engine<S> {
         now: SystemTime,
         min_age: Duration,
     ) -> Result<usize, EngineError> {
-        let _ = (now, min_age);
-        Ok(0)
+        let Some(state) = self.state.clone() else {
+            return Ok(0);
+        };
+        let _state_lock = self.lock_state().await?;
+        run(move || {
+            // "estado.json" sem pasta: o pai é "", que não abre; a pasta é a atual
+            let dir = match state.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => Path::new("."),
+            };
+            remove_orphan_temporaries(dir, Some((now, min_age)), false)
+        })
+        .await
     }
 
     /// Os originais que a recuperação de um `apply` interrompido não pôde devolver
