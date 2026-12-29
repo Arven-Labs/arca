@@ -502,7 +502,7 @@ pub(crate) fn recover_all(roots: &[PathBuf]) -> Result<RootRecovery, EngineError
             continue;
         }
         swept.push(root);
-        remove_orphan_temporaries(root, None, true)?;
+        remove_orphan_temporaries(root, None, false)?;
     }
     for (root, _) in &loaded {
         Journal::remove(root);
