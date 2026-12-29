@@ -32,7 +32,7 @@ pub const PROXY_VARS: [&str; 6] = [
     "ALL_PROXY",
     "http_proxy",
     "https_proxy",
-    "all_proxy",
+    "ALL_PROXY",
 ];
 
 /// Erro de configuração: texto fixo, nunca carrega valor lido do ambiente.
