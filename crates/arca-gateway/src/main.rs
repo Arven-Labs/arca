@@ -36,11 +36,11 @@ impl fmt::Display for MainError {
 }
 
 fn run() -> Result<(), MainError> {
-    // Antes de montar o cliente S3 e o runtime: o `object_store` honra `HTTP_PROXY`/`ALL_PROXY`.
-    config::remove_proxy_env();
     let config = GatewayConfig::from_env().map_err(MainError::Config)?;
     let ledger = Ledger::open(&config.ledger_path).map_err(|_| MainError::Ledger)?;
     let base = S3Store::new(&config.s3).map_err(|_| MainError::S3)?;
+    // Antes de montar o cliente S3 e o runtime: o `object_store` honra `HTTP_PROXY`/`ALL_PROXY`.
+    config::remove_proxy_env();
     let factory = S3Factory::new(base);
     let gateway = Arc::new(Gateway::new(
         config.verifier,
