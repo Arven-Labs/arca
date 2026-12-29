@@ -124,7 +124,7 @@ pub struct ReplicateReport {
     /// - **Classificação de época (`classify_foreign`), só com os manifests retidos:** cada
     ///   manifest cuja leitura devolve bytes, **inclusive** forjado, de outra época e malformado
     ///   com hash válido (o teto de bytes da classificação também conta esses). Não contam objeto
-    ///   o que o filtro tira antes (`have`/`already`, `known`, `judged`), `missing`, `unreadable`
+    ///   o que o filtro tira antes (`have`/`already`, `known`, `judged`, `rejected`), `missing`, `unreadable`
     ///   nem o hash que não bate (nesse último os bytes lidos contam no teto de bytes da
     ///   classificação). O orçamento é conferido **antes** da leitura: o próximo que não coube
     ///   **nem foi lido**.
@@ -271,8 +271,9 @@ pub(crate) struct Budget<'a> {
     /// mais antigo). Um `Engine` novo, como o do `begin_epoch`, nasce com ele vazio. Só a leitura
     /// para classificar o consulta; a fase de gravação usa o `rejected`.
     pub(crate) judged: &'a Mutex<Seen>,
-    /// O que a fase de gravação já rejeitou: não é baixado de novo, mas continua listado em
-    /// `forged` ou `malformed` (P-56). Só a fase de gravação o consulta e o preenche.
+    /// O que a fase de gravação já rejeitou: não é baixado de novo (P-56). Só ela o preenche.
+    /// Ela continua a listá-lo em `forged` ou `malformed`; a leitura para classificar também o
+    /// consulta e só o pula.
     pub(crate) rejected: &'a Mutex<RejectedCache>,
     /// Por onde a leitura para classificar começa na lista (ver `classify_foreign`).
     pub(crate) start: StartAt,
@@ -306,7 +307,8 @@ pub(crate) const MAX_PULL_BYTES: u64 = 1024 * 1024 * 1024;
 /// listado antes não gasta o teto de objetos; o de bytes conta os bytes lidos desses descartados,
 /// P-45). Classificação de época (`classify_foreign`), em orçamento separado do mesmo tamanho:
 /// conta cada manifest cuja leitura devolve bytes, inclusive forjado, de outra época e malformado
-/// com hash válido; não contam `have`/`already`, `known`, `judged` nem os que não devolvem bytes.
+/// com hash válido; não contam `have`/`already`, `known`, `judged`, rejeitados nem os que não
+/// devolvem bytes.
 /// Como o padrão é `MAX_FILES`, um snapshot cheio (`MAX_FILES` blobs mais ao menos 1 manifest)
 /// precisa de ao menos duas rodadas com o teto padrão. O `push` não tem teto de contagem
 /// (`usize::MAX`). Ao estourar, a rodada para (`ReplicateReport::object_limit_reached`) e a
@@ -622,7 +624,7 @@ fn stop_at_limit(report: &mut ReplicateReport, kind: ObjectKind, limit: Limit) {
 /// O teto de objetos (`budget.max_objects`) é outro orçamento próprio: conta cada manifest cuja
 /// leitura devolve bytes, **inclusive** forjado, de outra época e malformado com hash válido (o
 /// teto de bytes daqui também conta esses); não contam o que os pulos filtram (`have`/`already`,
-/// `known`, `judged`), `missing`, `unreadable` nem o hash que não bate (nesse último os bytes
+/// `known`, `judged`, `rejected`), `missing`, `unreadable` nem o hash que não bate (nesse último os bytes
 /// lidos contam no teto de bytes, não o objeto).
 /// A conferência é **antes** da leitura: ao chegar nele com manifests ainda por ler, liga
 /// `object_limit_reached` e para (com `max_objects >= 1` o primeiro é lido; com 0, nenhum); o
@@ -630,8 +632,9 @@ fn stop_at_limit(report: &mut ReplicateReport, kind: ObjectKind, limit: Limit) {
 /// estourados, só `byte_limit_reached` liga.
 ///
 /// A lista a ler é a de `ids` sem repetidos, sem o que o destino tem, sem o que o chamador já
-/// classificou como de outra época (`known`) e sem o que já foi julgado (`budget.judged`), **nesta
-/// ordem de pulos, e todos antes dos orçamentos**: um já julgado nunca liga nenhum dos dois.
+/// classificou como de outra época (`known`), sem o que já foi julgado (`budget.judged`) e sem o
+/// que já foi rejeitado (`budget.rejected`), **nesta ordem de pulos, e todos antes dos
+/// orçamentos**: um já julgado ou rejeitado nunca liga nenhum dos dois.
 /// A leitura começa num ponto dessa lista dado por `budget.start` (aleatório em produção) e dá a
 /// volta até ele, cada id no máximo uma vez.
 ///
@@ -650,7 +653,8 @@ fn stop_at_limit(report: &mut ReplicateReport, kind: ObjectKind, limit: Limit) {
 ///
 /// O `known` do `Engine::pull` só recebe uma época estrangeira se `epoch <= mine`, ou se já foi
 /// reconhecida, ou se coube nas 256 pendências; fora disso ela é lida de novo, e gasta orçamento,
-/// a cada rodada. Malformado e próprio (aceito ou forjado) vão para `budget.judged`. Objeto que
+/// a cada rodada. O que a gravação deste `Engine` pôs em `budget.rejected` sai da lista, até o
+/// teto do cache. Malformado e próprio (aceito ou forjado) vão para `budget.judged`. Objeto que
 /// falha na leitura não entra em nenhum e não conta bytes; o que falha no hash conta os bytes
 /// lidos e não entra em nenhum. Recusa sistêmica da
 /// origem (`refusal_aborts`) devolve `Err` e encerra a rodada; os demais erros de leitura seguem
@@ -675,6 +679,10 @@ where
                 && !have.contains(id)
                 && !(policy.known)(id)
                 && !budget.judged.lock().unwrap().contains(id)
+                // o que a gravação já rejeitou (forjado ou malformado) não é época nova: o id é o
+                // hash dos bytes e as chaves deste `Engine` não mudam, então o veredito não muda
+                // (P-56 3)
+                && budget.rejected.lock().unwrap().get(id).is_none()
         })
         .collect();
     let offset = start_offset(budget.start, pending.len());
@@ -3869,6 +3877,44 @@ mod tests {
         assert!(!second.manifests_withheld);
         assert_eq!(second.forged, vec![forged.0]);
         assert_eq!(b.local.has(&base).await, Ok(true));
+    }
+
+    /// P-56 (3): o que este `Engine` já rejeitou não volta a gastar o orçamento da classificação,
+    /// que é o que revela uma troca de chave escondida atrás de um blob ruim.
+    #[tokio::test]
+    async fn the_classification_does_not_read_again_what_the_engine_already_rejected() {
+        let tmp = TempDir::new();
+        let mut b = Device::new(&tmp, "b", false);
+        let remote = disk(&tmp, "remoto");
+        let forged = forged_manifest();
+        let malformed = junk(ObjectKind::Manifest, b"lixo sem cabecalho");
+        put_all(&remote, &[forged.clone(), malformed.clone()]).await;
+        let source = Refuser::new(remote.clone(), vec![forged.0, malformed.0], None);
+        let first = b.engine.pull(&source).await.unwrap();
+        assert_eq!(first.forged, vec![forged.0], "{first:?}");
+        assert_eq!(first.malformed, vec![malformed.0], "{first:?}");
+
+        let bad_blob = object(ObjectKind::Blob, b"ruim");
+        let newer = header_of_epoch(2, b"rotacao");
+        put_all(&remote, &[bad_blob.clone(), newer.clone()]).await;
+        corrupt_on_disk(&tmp, "remoto", &bad_blob.0);
+        // um rejeitado antes e outro depois da época nova: o pulo tem de vir antes do orçamento
+        let order = vec![bad_blob.0, forged.0, newer.0, malformed.0];
+        let source = Refuser::new(remote, order, None);
+        // cabe a leitura da época nova; o forjado, maior que ela, esgotaria o orçamento antes
+        assert!(len_of(&forged) >= len_of(&newer));
+        b.engine = b.engine.with_pull_limit(len_of(&newer));
+
+        let second = b.engine.pull(&source).await.unwrap();
+
+        assert_eq!(source.gets(), vec![bad_blob.0, newer.0], "{second:?}");
+        assert_eq!(second.foreign_epochs, vec![at(2, &newer)], "{second:?}");
+        assert!(second.manifests_withheld, "{second:?}");
+        assert!(!second.byte_limit_reached, "{second:?}");
+        assert!(
+            second.forged.is_empty() && second.malformed.is_empty(),
+            "{second:?}"
+        );
     }
 
     #[tokio::test]

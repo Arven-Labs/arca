@@ -2,6 +2,18 @@
 
 Mais recente no topo.
 
+### 2026-12-29 — Sessão 251 (individual, a classificação de época pula o que o `Engine` já rejeitou; arca#959)
+
+- **Pedido**: o dono mandou escolher a tarefa de código mais segura e valiosa no arca e registrar a decisão.
+- **Decisão (da IA, delegada)**: o resto do P-56 (3). Não apaga arquivo, não muda o relatório nem a criptografia, e o id é o hash dos bytes. Preteridas: P-56 (5) (apaga arquivos na pasta do consumidor) e (2) (muda o que o `pull` informa na troca de chave). Sem plan mode, porque a escolha foi delegada.
+- **Valor**: estreito, só entre rodadas do mesmo `Engine` (o `pull_to_the_end` do Warden, por leitura).
+- **Feito**: uma condição no filtro de `classify_foreign`, um teste, docstrings e `SPEC-TECNICA.md`.
+- **Muda**: a classificação deixa de fazer o `get` do rejeitado, então uma recusa `429`/`403` nele não aborta mais a rodada, e ele não liga mais as flags de teto.
+- **Rodada vermelha** (`768a631`): o teste novo caiu na asserção de `gets`. O teste mudou depois (ordem dos ids, `d67a4bf`); a mutação que desfaz a correção é a prova da versão final.
+- **Mutações** (base `d67a4bf`, CI verde; arca#960 a #963, fechados): desfazer a correção, pular só `Forged`, pular só `Malformed` e pular depois do orçamento; as 4 caíram só no teste novo. Duas tentativas anteriores pararam no `rustfmt` e não contam.
+- **Revisões** em `3db92ec`: `security-auditor` sem crítico, alto ou médio; `adversarial-reviewer` sem crítico, 2 importantes (docstrings falsas e a ordem do teste), aplicados em `d67a4bf`, sem releitura (só teste e comentários).
+- **Não verificado**: cache cheio, efeito no Warden em execução.
+
 ### 2026-12-29 — Sessão 250 (individual, teste do `unlink` negado na varredura de órfãos; arca#956)
 
 - **Pedido**: a próxima recomendação de código, seguindo sem decisão do dono.
