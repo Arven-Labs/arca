@@ -3871,6 +3871,43 @@ mod tests {
         assert_eq!(b.local.has(&base).await, Ok(true));
     }
 
+    /// P-56 (3): o que este `Engine` já rejeitou não volta a gastar o orçamento da classificação,
+    /// que é o que revela uma troca de chave escondida atrás de um blob ruim.
+    #[tokio::test]
+    async fn the_classification_does_not_read_again_what_the_engine_already_rejected() {
+        let tmp = TempDir::new();
+        let mut b = Device::new(&tmp, "b", false);
+        let remote = disk(&tmp, "remoto");
+        let forged = forged_manifest();
+        let malformed = junk(ObjectKind::Manifest, b"lixo sem cabecalho");
+        put_all(&remote, &[forged.clone(), malformed.clone()]).await;
+        let source = Refuser::new(remote.clone(), vec![forged.0, malformed.0], None);
+        let first = b.engine.pull(&source).await.unwrap();
+        assert_eq!(first.forged, vec![forged.0], "{first:?}");
+        assert_eq!(first.malformed, vec![malformed.0], "{first:?}");
+
+        let bad_blob = object(ObjectKind::Blob, b"ruim");
+        let newer = header_of_epoch(2, b"rotacao");
+        put_all(&remote, &[bad_blob.clone(), newer.clone()]).await;
+        corrupt_on_disk(&tmp, "remoto", &bad_blob.0);
+        let order = vec![bad_blob.0, forged.0, malformed.0, newer.0];
+        let source = Refuser::new(remote, order, None);
+        // cabe a leitura da época nova; um rejeitado, maior que ela, esgotaria o orçamento antes
+        assert!(len_of(&forged) >= len_of(&newer));
+        b.engine = b.engine.with_pull_limit(len_of(&newer));
+
+        let second = b.engine.pull(&source).await.unwrap();
+
+        assert_eq!(source.gets(), vec![bad_blob.0, newer.0], "{second:?}");
+        assert_eq!(second.foreign_epochs, vec![at(2, &newer)], "{second:?}");
+        assert!(second.manifests_withheld, "{second:?}");
+        assert!(!second.byte_limit_reached, "{second:?}");
+        assert!(
+            second.forged.is_empty() && second.malformed.is_empty(),
+            "{second:?}"
+        );
+    }
+
     #[tokio::test]
     async fn the_classification_reads_stop_at_the_byte_limit_and_the_next_round_continues() {
         let tmp = TempDir::new();
