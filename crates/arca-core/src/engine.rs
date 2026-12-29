@@ -2324,7 +2324,9 @@ impl<S: BlobStore> Engine<S> {
         // recusa antes da trava: `""`, `/` e `..` não nomeiam um arquivo (a pasta a varrer não
         // seria a do estado), e um estado com nome de temporário seria apagado pela varredura
         let dir = match (state.file_name(), state.parent()) {
-            (Some(name), Some(parent)) if !name.to_str().is_some_and(is_temp_name) => parent,
+            (Some(name), Some(parent)) if !name.to_str().is_some_and(|n| is_temp_name(&n[1..])) => {
+                parent
+            }
             _ => return Err(EngineError::Io(io::ErrorKind::InvalidInput)),
         };
         // "estado.json" sem pasta: o pai é "", que não abre; a pasta é a atual
