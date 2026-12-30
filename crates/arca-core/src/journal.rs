@@ -440,7 +440,7 @@ pub(crate) fn remove_orphan_temporaries(
         run_before_open_hooks(&target);
         let folder = match open_in_chain(root, &base, &prefix, &mut chain) {
             Ok(folder) => folder,
-            Err(OpenError::NotAFolder) => continue,
+            Err(OpenError::NotAFolder) => break,
             Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(OpenError::Io(e)) => return Err(io_error(e)),
         };
