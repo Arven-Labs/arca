@@ -10010,6 +10010,78 @@ mod tests {
         assert_eq!(eng.heads().await.unwrap().tips.len(), 1);
     }
 
+    /// P-42b (a): ponta a ponta do `merge_with_losers` com um perdedor de nome legado (com
+    /// caractere de formatação enganoso). A cópia sai com o nome limpo e aparece em `list`.
+    #[tokio::test]
+    async fn merge_with_losers_saves_a_legacy_spoofing_loser_under_the_clean_name() {
+        let rig = Rig::new();
+        let base_dir = rig.dir("cfg-base");
+        write(&base_dir, "keep.toml", b"base");
+        let (base_id, ..) = created(
+            rig.engine("base")
+                .snapshot(&roots_of(Class::Config, &base_dir), 1)
+                .await
+                .unwrap(),
+        );
+        let legacy = "app\u{200B}.toml";
+        let clean = "app.toml";
+        let data_a: &[u8] = b"from-a";
+        let data_b: &[u8] = b"from-b";
+        // os dois ramos saem da mesma base, antes de qualquer um ser absorvido
+        let pa = forked(&rig);
+        let pb = forked(&rig);
+        for (other, device, at, data) in [(&pa, "pa", 10u64, data_a), (&pb, "pb", 20u64, data_b)] {
+            let entry = stored_loser(other, Class::Config, legacy, data).await;
+            let forged = put_forged_raw(other, |m| {
+                m.device = device.to_string();
+                m.created_at = at;
+                m.files.push(entry.clone());
+                m.files
+                    .sort_by(|a, b| (a.class, &a.path).cmp(&(b.class, &b.path)));
+            })
+            .await;
+            assert_ne!(forged, base_id);
+        }
+        absorb(&rig, &pa);
+        absorb(&rig, &pb);
+        // premissa: as duas pontas divergentes estão no armazenamento principal
+        let eng = rig.engine("pc");
+        let heads = eng.heads().await.unwrap();
+        assert_eq!(heads.tips.len(), 2);
+
+        let roots = roots_of(Class::Config, &rig.dir("cfg-vivo"));
+        let dir = rig.tmp.path().join("conflitos");
+        let (outcome, saved) = eng.merge_with_losers(30, &dir, &roots).await.unwrap();
+        assert!(matches!(
+            outcome,
+            MergeOutcome::Merged { tips_after: 1, .. }
+        ));
+        assert_eq!(
+            saved,
+            SavedLosers {
+                saved: 1,
+                already: 0
+            }
+        );
+
+        // `pa` tem `created_at` menor e perde: a cópia do perdedor sai com o nome limpo
+        let copy = dir.join(format!("config/{clean}.conflito-pa-{}", short_hex(data_a)));
+        assert_eq!(fs::read(&copy).unwrap(), data_a);
+        let on_disk = tree(&dir);
+        assert_eq!(on_disk.len(), 1);
+        assert!(
+            on_disk.keys().all(|k| !k.contains('\u{200B}')),
+            "{on_disk:?}"
+        );
+
+        // `list` enxerga a cópia com o nome limpo (sem o caractere de formatação)
+        let listed = eng.list_conflict_losers(&dir, &roots).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, clean);
+        assert_eq!(listed[0].class, Class::Config);
+        assert_eq!(eng.heads().await.unwrap().tips.len(), 1);
+    }
+
     #[tokio::test]
     async fn an_unsafe_conflicts_dir_stops_the_merge_before_the_manifest_is_stored() {
         let (d, roots, _) = config_conflict().await;
