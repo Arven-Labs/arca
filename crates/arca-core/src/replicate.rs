@@ -3388,6 +3388,31 @@ mod tests {
         assert!(written.is_empty(), "{written:?}");
     }
 
+    /// Sem `with_state` não há arquivo onde gravar o `.seen`: o mesmo `Engine` lembra os antigos
+    /// na memória (`foreign_seen`, teto `MAX_SEEN` — o teto não é exercitado aqui) enquanto o id
+    /// não sai dela; um `Engine` novo relê
+    /// (`without_a_state_file_nothing_is_written_and_a_new_engine_reads_it_again`). É limite
+    /// estrutural do `Engine` sem estado, não bug (P-56 (1)).
+    #[tokio::test]
+    async fn without_state_the_same_engine_remembers_the_old_manifest_it_read() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let old = old_manifest(1);
+        put_all(&remote, std::slice::from_ref(&old)).await;
+        let engine = Engine::new(local, keys(), "pc").unwrap();
+
+        let first = Refuser::new(remote.clone(), vec![old.0], None);
+        let report = engine.pull(&first).await.unwrap();
+        assert_eq!(report.foreign_epochs, vec![at(0, &old)]);
+        assert_eq!(first.gets(), vec![old.0]);
+
+        let second = Refuser::new(remote, vec![old.0], None);
+        let report = engine.pull(&second).await.unwrap();
+        assert!(report.foreign_epochs.is_empty(), "{report:?}");
+        assert!(second.gets().is_empty(), "{:?}", second.gets());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_pull_with_nothing_new_does_not_rewrite_the_seen_file() {
