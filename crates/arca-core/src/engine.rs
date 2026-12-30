@@ -1124,10 +1124,8 @@ impl<S: BlobStore> Engine<S> {
         if acks != before {
             self.store_acks(acks).await?;
         }
-        let mut seen_ids = self.foreign_seen.lock().unwrap();
-        for id in cache {
-            seen_ids.insert(id);
-        }
+        drop(cache);
+        drop(self.foreign_seen.lock().unwrap());
         Ok(())
     }
 
