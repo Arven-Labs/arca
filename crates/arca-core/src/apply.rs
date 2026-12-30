@@ -502,7 +502,7 @@ pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
                 // não abre, a pasta fica (não cai no caminho absoluto, que seguiria o link). A
                 // raiz (que `open_parent` recusa) e as de cima, criadas por caminho, saem por
                 // caminho; `path` é sempre montado a partir de `root` por `stage`/`place_into`.
-                let inside_root = path != root && path.starts_with(&root);
+                let inside_root = false;
                 match (open_parent(&root, &path), name_of(&path)) {
                     (Ok(Some(folder)), Ok(name)) if path != root => {
                         let _ = folder.rmdir(name);
