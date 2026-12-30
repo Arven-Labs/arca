@@ -191,7 +191,6 @@ impl ForeignAcks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::ObjectKind;
     use crate::testutil::TempDir;
     use std::fs;
 

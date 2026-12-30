@@ -4067,7 +4067,14 @@ mod tests {
         let (_a, b, _base) = synced(&tmp, &remote, true).await;
         let newer = header_of_epoch(2, b"rotacao");
         remote.put(&newer.0, &newer.1).await.unwrap();
-        b.engine.pull(&remote).await.unwrap();
+        let probe = Probe::new(remote.clone());
+        b.engine.pull(&probe).await.unwrap();
+        assert!(
+            probe.gets.lock().unwrap().contains(&newer.0),
+            "{:?}",
+            probe.gets.lock().unwrap()
+        );
+        assert_eq!(b.local.has(&newer.0).await, Ok(false));
         assert_eq!(b.engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
 
         let next_engine = || {
@@ -4143,6 +4150,18 @@ mod tests {
             repaired.heads().await,
             Err(EngineError::NeedsNewKey { .. })
         ));
+
+        // com a chave da época 2, um `pull` volta a baixar o manifest dela (não é pulado: o par
+        // gravado tem época igual à da chave) e o classifica como forjado (não abre com ela)
+        let probe = Probe::new(remote.clone());
+        let report = repaired.pull(&probe).await.unwrap();
+        assert!(
+            probe.gets.lock().unwrap().contains(&newer.0),
+            "manifest da própria época pulado: {:?}",
+            probe.gets.lock().unwrap()
+        );
+        assert_eq!(report.forged, vec![newer.0]);
+        assert_eq!(repaired.foreign_epochs().await, Ok(vec![]));
     }
 
     #[tokio::test]
@@ -5136,6 +5155,24 @@ mod tests {
 
         assert_eq!(result.map(|_| ()), Err(EngineError::Store(refusal)));
         assert_eq!(seen_epochs(&tmp), Some(vec![0]));
+    }
+
+    /// O `.foreign` corrompido não impede a rodada `Ok` de copiar: o erro sai no fim, do
+    /// `note_foreign` (a leitura do início, que só alimenta o pulo, falha e segue).
+    #[tokio::test]
+    async fn a_round_that_copies_with_a_corrupt_foreign_file_fails_closed_at_the_end() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", true));
+        let base = publish_base(&a, &remote).await;
+        fs::write(tmp.path().join("b-estado.json.foreign"), b"lixo").unwrap();
+        let probe = Probe::new(remote.clone());
+
+        let result = b.engine.pull(&probe).await;
+
+        assert_eq!(result.map(|_| ()), Err(EngineError::CorruptState));
+        assert!(b.local.has(&base).await.unwrap());
+        assert!(!probe.puts.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

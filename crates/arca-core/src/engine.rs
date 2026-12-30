@@ -1000,8 +1000,9 @@ impl<S: BlobStore> Engine<S> {
     /// **Época mais nova já anotada no `.foreign` (P-56 (2)):** o `pull` lê o `<estado>.foreign`
     /// (com `with_state`; sem ele, a memória deste `Engine`) antes da rodada e pula, nas duas
     /// fases, os ids de época **maior** que a das chaves já reconhecidos ou pendentes; eles não
-    /// são baixados nem aparecem em `foreign_epochs` do relatório (continuam bloqueando via
-    /// `foreign_epochs()`). Um id novo da mesma época, ou um par de época `<=` a das chaves,
+    /// são baixados nem aparecem em `foreign_epochs` do relatório (os pendentes continuam
+    /// bloqueando via `foreign_epochs()`; os reconhecidos seguem ignorados). Um id novo da mesma
+    /// época, ou um par de época `<=` a das chaves,
     /// segue sendo lido e classificado. Se a leitura do `.foreign` falhar, o conjunto de pulos
     /// fica vazio e a rodada segue como antes (na rodada `Ok`, o `note_foreign` do fim devolve o
     /// erro do arquivo).
