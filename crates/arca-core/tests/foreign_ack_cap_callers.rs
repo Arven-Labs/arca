@@ -16,7 +16,8 @@
 //! do teto, e não a outro erro). A operação ser vetada por `load()` (e não por outra checagem) é o
 //! que o 4097 vs. 4096 prova: só o número de forjados muda.
 //!
-//! Resposta, confirmada no CI (run 46083349358): os quatro testes passam. São
+//! Resposta, confirmada no CI para 256/257 (run 46083349358) e refeita para 4096/4097 neste PR
+//! (run 52680513279): os quatro testes passam. São
 //! caracterização do comportamento atual: ficam vermelhos no dia em que a operação deixar de
 //! chamar `load()` (o 4097 deixa de vetar) ou em que o teto deixar de travar; é esse o sinal para
 //! atualizar o ADR 0018.

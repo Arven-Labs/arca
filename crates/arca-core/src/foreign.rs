@@ -90,10 +90,17 @@ impl ForeignAcks {
             |list: &[Ack]| -> Vec<(u32, Hash32)> { list.iter().map(|a| (a.epoch, a.id)).collect() };
         let entries = pairs(&parsed.acknowledged);
         let acknowledged: HashSet<(u32, Hash32)> = entries.iter().copied().collect();
+        if acknowledged.len() != entries.len() {
+            return Err(EngineError::CorruptState);
+        }
+        let pending = pairs(&parsed.pending);
+        if pending.iter().collect::<HashSet<_>>().len() != pending.len() {
+            return Err(EngineError::CorruptState);
+        }
         Ok(ForeignAcks {
             entries,
             acknowledged,
-            pending: pairs(&parsed.pending),
+            pending,
         })
     }
 
@@ -311,7 +318,8 @@ mod tests {
         assert!(acks.contains(2, &hash_id(CAP_4096 as u32 + 43)));
     }
 
-    /// O arquivo com 4096 reconhecidos e 256 pendências cabe no teto de bytes e volta igual.
+    /// O arquivo com 4096 reconhecidos e 256 pendências, época u32::MAX (pior caso de bytes),
+    /// cabe no teto e volta igual.
     #[test]
     fn the_largest_acknowledged_and_pending_lists_fit_and_round_trip() {
         const PENDING_256: usize = 256;
@@ -319,17 +327,55 @@ mod tests {
         let state = state_in(&tmp);
         let mut acks = ForeignAcks::default();
         for n in 0..CAP_4096 as u32 {
-            acks.add(2, &hash_id(n));
+            acks.add(u32::MAX, &hash_id(n));
         }
         for n in 0..PENDING_256 as u32 {
-            assert!(acks.add_pending(3, &hash_id(0x8000_0000 + n)));
+            assert!(acks.add_pending(u32::MAX, &hash_id(0x8000_0000 + n)));
         }
         assert_eq!(acks.entries.len(), CAP_4096);
         acks.save(&state).unwrap();
         let len = fs::metadata(path(&state)).unwrap().len();
         assert!(len <= MAX_FOREIGN_BYTES, "{len} > {MAX_FOREIGN_BYTES}");
+        assert!(len > 400_000, "pior caso pequeno demais: {len}");
         let loaded = ForeignAcks::load(&state).unwrap();
         assert_eq!(loaded, acks);
+    }
+
+    /// Par repetido nas listas é `CorruptState`: o índice `HashSet` não pode divergir de `entries`.
+    #[test]
+    fn a_file_with_a_duplicate_pair_is_corrupt() {
+        let hex = "ab".repeat(32);
+        let ack = format!(r#"{{"epoch":2,"id":"{hex}"}}"#);
+        let cases = vec![
+            format!(r#"{{"version":1,"acknowledged":[{ack},{ack}]}}"#),
+            format!(r#"{{"version":1,"acknowledged":[],"pending":[{ack},{ack}]}}"#),
+        ];
+        for bytes in cases {
+            let tmp = TempDir::new();
+            let state = state_in(&tmp);
+            fs::write(path(&state), bytes).unwrap();
+            assert_eq!(ForeignAcks::load(&state), Err(EngineError::CorruptState));
+        }
+    }
+
+    /// Lista com uma entrada acima do próprio teto é `CorruptState` (4097 reconhecidos, 257 pendentes).
+    #[test]
+    fn lists_above_their_caps_are_corrupt() {
+        let ack = |n: u32| format!(r#"{{"epoch":2,"id":"{n:064x}"}}"#);
+        let over_acks = format!(
+            r#"{{"version":1,"acknowledged":[{}]}}"#,
+            (0..4097u32).map(ack).collect::<Vec<_>>().join(",")
+        );
+        let over_pending = format!(
+            r#"{{"version":1,"acknowledged":[],"pending":[{}]}}"#,
+            (0..257u32).map(ack).collect::<Vec<_>>().join(",")
+        );
+        for bytes in [over_acks, over_pending] {
+            let tmp = TempDir::new();
+            let state = state_in(&tmp);
+            fs::write(path(&state), bytes).unwrap();
+            assert_eq!(ForeignAcks::load(&state), Err(EngineError::CorruptState));
+        }
     }
 
     /// O limite de bytes aceita JSON válido de 1 MiB e recusa 1 MiB + 1 byte.

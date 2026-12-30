@@ -21,13 +21,13 @@
 //! `begin_epoch`. `foreign_epochs`, `acknowledge_foreign`, `restore` e `pull` não chamam `load()` e
 //! seguem funcionando (o teste de 4140 confere os quatro; `verify`, `merge_with_losers`,
 //! `snapshot_allowing_empty` e `conflicts_between` não são chamados aqui: eram por leitura e foram
-//! medidas no arca#222, que veta com 4097 e destrava com 4096).
+//! medidas no arca#222 para 256/257 e refeitas para 4096/4097 neste PR (run 52680513279)).
 //!
 //! O `begin_epoch` tem dois `load()`: o `next.load()` (chaves novas), que roda sempre, e o
 //! `self.load()` (chaves velhas), que só roda na **primeira tentativa** (`own.is_empty()`, sem
 //! manifest da época nova). Na **retomada** só o `next.load()` roda, e o veto de >4096 forjados de
 //! época 2 (que vem do `self.load()`) não se aplica. **Nenhum teste aqui fixa a retomada**; ela foi
-//! medida no arca#222 (passa com 4097 e com 1 forjado de época 2) e, com um pendente de época 3,
+//! medida no arca#222 para 257 (passa) e refeita para 4097 neste PR; com 1 forjado de época 2 também, e, com um pendente de época 3,
 //! está em `tests/begin_epoch_inherits_acks.rs`.
 //!
 //! Cenário: o dispositivo `a` (época 1, chave velha) publica um manifest legítimo com um arquivo

@@ -444,7 +444,7 @@ async fn control_the_same_4097_forged_objects_without_the_earlier_manifest_veto_
 
 /// (d) Um **único** forjado de época 2 no armazenamento. A rotação passa depois de a pessoa
 /// reconhecê-lo (sem isso é o veto do item (a)); o `Engine` novo o vê como ilegível da própria
-/// época (`rejected`), e o `snapshot` seguinte recusa com `Diverged`. O ADR mediu isto para 4096;
+/// época (`rejected`), e o `snapshot` seguinte recusa com `Diverged`. O ADR mediu isto para 256;
 /// aqui é para 1.
 async fn one_forged_epoch_2_object_makes_the_next_snapshot_diverge(with_state: bool) {
     let (lab, engine) = setup(with_state).await;
