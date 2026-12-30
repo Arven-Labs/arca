@@ -1,7 +1,8 @@
-//! O binário `arca-gateway` recusa configurar-se com as chaves de teste que ficaram públicas
-//! (P-54), sai com código 1 e não imprime a chave. A prova de `config.rs` chama `from_lookup`;
-//! esta roda o processo, com o ambiente só dele. A recusa vem antes de a credencial S3 ser lida:
-//! só o controle exercita "leu o segredo e não o imprimiu", e só até a falha do ledger.
+//! O binário `arca-gateway` recusa configurar-se com as chaves de teste que ficaram públicas e
+//! com as oito chaves públicas Ed25519 de ordem pequena (P-54), sai com código 1 e não imprime a
+//! chave. A prova de `config.rs` chama `from_lookup`; esta roda o processo, com o ambiente só
+//! dele. A recusa vem antes de a credencial S3 ser lida: só o controle exercita "leu o segredo e
+//! não o imprimiu", e só até a falha do ledger.
 //!
 //! Todo caso aponta o ledger para dentro de um arquivo comum, que não pode ser aberto: se uma
 //! configuração que devia ser recusada passar, o processo cai no ledger em vez de ficar de pé
@@ -17,6 +18,17 @@ const PUBLISHED: [&str; 3] = [
     "a1037dc94fb551c60fe40fb77c4b8f92c554f952026e9339094c5819024c3192",
     "e2c75b9e22b7fee576b30b93572deb302e1a10573aaf5b72e5baa83f045697d1",
     "3f8664789b21e5d54cab1433dbaa008fa6e92489023ae27db3b3b878a124c239",
+];
+/// As oito públicas de ordem pequena de `token.rs` (`SMALL_ORDER_PUBLIC_KEYS`), em hex.
+const SMALL_ORDER: [&str; 8] = [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000080",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
 ];
 const SECRET: &str = "segredo-super-secreto";
 
@@ -85,6 +97,22 @@ fn the_binary_refuses_each_published_test_key_without_echoing_it() {
         "arca-gateway: invalid token verification configuration\n".to_string(),
     );
     let wrong: Vec<_> = PUBLISHED
+        .iter()
+        .map(|hex| (hex, outcome(&gateway(&encoded(hex)))))
+        .filter(|(_, got)| *got != refused)
+        .collect();
+    assert!(wrong.is_empty(), "não recusadas como esperado: {wrong:#?}");
+}
+
+#[test]
+fn the_binary_refuses_each_small_order_public_key_without_echoing_it() {
+    // texto inteiro: nada de chave nem de segredo cabe nele
+    let refused = (
+        Some(1),
+        String::new(),
+        "arca-gateway: invalid token verification configuration\n".to_string(),
+    );
+    let wrong: Vec<_> = SMALL_ORDER
         .iter()
         .map(|hex| (hex, outcome(&gateway(&encoded(hex)))))
         .filter(|(_, got)| *got != refused)
