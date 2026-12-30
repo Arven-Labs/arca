@@ -592,13 +592,14 @@ async fn a_second_device_on_the_old_key_is_blocked_by_the_unknown_epoch_and_appl
         Ok(Snapshot::Unchanged { head, .. }) => assert_eq!(head, rig.old_tip.id),
         other => panic!("esperava Unchanged, veio {other:?}"),
     }
-    // um `pull` novo (engine sem o cache negativo) volta a ver o manifest da época 2 e o reporta,
-    // mas o par reconhecido não vira pendência de novo
+    // um `pull` novo (engine novo, com estado) não baixa de novo o manifest de época 2 já
+    // anotado no `<estado>.foreign`: não o reporta, e o par reconhecido não vira pendência de
+    // novo (P-56 (2))
     let again = Engine::new(store_c.clone(), old_keys(), "c")
         .unwrap()
         .with_state(&state_c);
     let report = again.pull(&rig.store).await.unwrap();
-    assert_eq!(report.foreign_epochs, vec![pending]);
+    assert!(report.foreign_epochs.is_empty(), "{report:?}");
     assert!(again.foreign_epochs().await.unwrap().is_empty());
     assert_eq!(tip(&again).await.id, rig.old_tip.id);
 }

@@ -141,10 +141,11 @@ pub struct ReplicateReport {
     /// Em ordem `(época, hash)`. Os bytes lidos na fase de gravação gastam o teto de bytes da
     /// rodada (P-45). O `replicate` cru e o `Engine::push` não classificam (`classify_foreign` é
     /// falso no push) e deixam isto vazio. No `Engine::pull`, um já lembrado não volta a aparecer:
-    /// pelo mesmo `Engine` e, se de época antiga e com `with_state`, por um novo (P-55). Um antigo
-    /// lido numa rodada que abortou é lembrado **sem ter aparecido em relatório nenhum** (P-56);
-    /// o de época mais nova também, pelo mesmo `Engine`, e quem precisa saber dele lê
-    /// `Engine::foreign_epochs`, não o relatório.
+    /// pelo mesmo `Engine`; com `with_state`, por um novo também — o de época antiga pelo
+    /// `<estado>.seen` (P-55) e o de época mais nova já anotado no `<estado>.foreign` (reconhecido
+    /// ou pendente, P-56 (2)). Um antigo lido numa rodada que abortou é lembrado **sem ter
+    /// aparecido em relatório nenhum** (P-56); o de época mais nova também, pelo mesmo `Engine`,
+    /// e quem precisa saber dele lê `Engine::foreign_epochs`, não o relatório.
     pub foreign_epochs: Vec<ForeignEpoch>,
 }
 
@@ -649,10 +650,12 @@ fn stop_at_limit(report: &mut ReplicateReport, kind: ObjectKind, limit: Limit) {
 /// da lista pode torná-la arbitrariamente pequena. Num `Engine` que dura, o `judged` e o `known`
 /// tiram da lista o que já foi lido, então a leitura avança, mas só até os tetos deles
 /// (`MAX_SEEN` cada um). Com `with_state`, os de época antiga também saem da lista de um `Engine`
-/// novo (`<estado>.seen`, P-55).
+/// novo (`<estado>.seen`, P-55), e os de época maior já anotados no `<estado>.foreign`
+/// (reconhecidos ou pendentes) saem pelo `known` (P-56 (2)).
 ///
 /// O `known` do `Engine::pull` só recebe uma época estrangeira se `epoch <= mine`, ou se já foi
-/// reconhecida, ou se coube nas 256 pendências; fora disso ela é lida de novo, e gasta orçamento,
+/// reconhecida, ou se coube nas 256 pendências (no mesmo `Engine`, ou num novo com `with_state`
+/// pelo `<estado>.foreign`, P-56 (2)); fora disso ela é lida de novo, e gasta orçamento,
 /// a cada rodada. O que a gravação deste `Engine` pôs em `budget.rejected` sai da lista, até o
 /// teto do cache. Malformado e próprio (aceito ou forjado) vão para `budget.judged`. Objeto que
 /// falha na leitura não entra em nenhum e não conta bytes; o que falha no hash conta os bytes
@@ -4054,6 +4057,79 @@ mod tests {
         assert_eq!(b.engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
     }
 
+    /// O `.foreign` vale para um `Engine` novo (o Warden cria um por ciclo): pendente ou
+    /// reconhecida, a época mais nova já anotada não é baixada de novo; um id novo continua
+    /// sendo lido e volta a bloquear (P-56 (2)).
+    #[tokio::test]
+    async fn a_new_engine_does_not_download_again_a_foreign_manifest_noted_in_the_file() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (_a, b, _base) = synced(&tmp, &remote, true).await;
+        let newer = header_of_epoch(2, b"rotacao");
+        remote.put(&newer.0, &newer.1).await.unwrap();
+        let probe = Probe::new(remote.clone());
+        b.engine.pull(&probe).await.unwrap();
+        assert!(
+            probe.gets.lock().unwrap().contains(&newer.0),
+            "{:?}",
+            probe.gets.lock().unwrap()
+        );
+        assert_eq!(b.local.has(&newer.0).await, Ok(false));
+        assert_eq!(b.engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+
+        let next_engine = || {
+            Engine::new(b.local.clone(), keys(), "b")
+                .unwrap()
+                .with_state(state_of(&tmp, "b"))
+                .with_pull_start(StartAt::Zero)
+        };
+
+        // pendente gravada no `.foreign` por um `Engine` anterior
+        let probe = Probe::new(remote.clone());
+        let report = next_engine().pull(&probe).await.unwrap();
+        assert!(
+            !probe.gets.lock().unwrap().contains(&newer.0),
+            "pendente baixada de novo: {:?}",
+            probe.gets.lock().unwrap()
+        );
+        assert!(report.foreign_epochs.is_empty(), "{report:?}");
+        assert_eq!(
+            next_engine().foreign_epochs().await,
+            Ok(vec![at(2, &newer)])
+        );
+
+        // reconhecida, também não é baixada de novo e fica fora de `foreign_epochs`
+        b.engine
+            .acknowledge_foreign(&[at(2, &newer)])
+            .await
+            .unwrap();
+        assert_eq!(next_engine().foreign_epochs().await, Ok(vec![]));
+        let probe = Probe::new(remote.clone());
+        let report = next_engine().pull(&probe).await.unwrap();
+        assert!(
+            !probe.gets.lock().unwrap().contains(&newer.0),
+            "reconhecida baixada de novo: {:?}",
+            probe.gets.lock().unwrap()
+        );
+        assert!(report.foreign_epochs.is_empty(), "{report:?}");
+
+        // id novo da mesma época continua sendo lido e volta a bloquear
+        let later = header_of_epoch(2, b"depois");
+        remote.put(&later.0, &later.1).await.unwrap();
+        let probe = Probe::new(remote.clone());
+        let report = next_engine().pull(&probe).await.unwrap();
+        assert!(
+            probe.gets.lock().unwrap().contains(&later.0),
+            "id novo não foi lido: {:?}",
+            probe.gets.lock().unwrap()
+        );
+        assert_eq!(report.foreign_epochs, vec![at(2, &later)]);
+        assert_eq!(
+            next_engine().foreign_epochs().await,
+            Ok(vec![at(2, &later)])
+        );
+    }
+
     #[tokio::test]
     async fn the_pending_clears_by_itself_when_the_device_reaches_the_epoch() {
         let tmp = TempDir::new();
@@ -4074,6 +4150,58 @@ mod tests {
             repaired.heads().await,
             Err(EngineError::NeedsNewKey { .. })
         ));
+
+        // com a chave da época 2, um `pull` volta a baixar o manifest dela (não é pulado: o par
+        // gravado tem época igual à da chave) e o classifica como forjado (não abre com ela)
+        let probe = Probe::new(remote.clone());
+        let report = repaired.pull(&probe).await.unwrap();
+        assert!(
+            probe.gets.lock().unwrap().contains(&newer.0),
+            "manifest da própria época pulado: {:?}",
+            probe.gets.lock().unwrap()
+        );
+        assert_eq!(report.forged, vec![newer.0]);
+        assert_eq!(repaired.foreign_epochs().await, Ok(vec![]));
+    }
+
+    /// Depois de re-parear com a chave da época 2, a pendência `(2, id)` do `.foreign` não pode
+    /// esconder o manifest real da época 2: o `pull` o baixa, aceita e grava (P-56 (2)).
+    #[tokio::test]
+    async fn after_re_pairing_the_pending_newer_epoch_is_downloaded_and_accepted() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let state = state_of(&tmp, "pc");
+        let keys2 = EpochKeys::derive(&VaultKey::from_bytes([4u8; 32]), 2);
+        let sealed = sample_manifest(2).seal(&keys2).unwrap();
+        let sealed = (sealed.id, sealed.bytes);
+        remote.put(&sealed.0, &sealed.1).await.unwrap();
+
+        // chave velha anota a época 2 como pendência no `.foreign`
+        let old = Engine::new(local.clone(), keys(), "pc")
+            .unwrap()
+            .with_state(state.clone());
+        old.pull(&remote).await.unwrap();
+        assert_eq!(old.foreign_epochs().await, Ok(vec![at(2, &sealed)]));
+        assert!(!local.has(&sealed.0).await.unwrap());
+
+        // re-pareado para a época 2: o manifest da própria época é baixado e aceito
+        let probe = Probe::new(remote.clone());
+        let fresh = Engine::new(local.clone(), keys2, "pc")
+            .unwrap()
+            .with_state(state)
+            .with_pull_start(StartAt::Zero);
+        let report = fresh.pull(&probe).await.unwrap();
+        assert!(
+            probe.gets.lock().unwrap().contains(&sealed.0),
+            "{:?}",
+            probe.gets.lock().unwrap()
+        );
+        assert_eq!(local.has(&sealed.0).await, Ok(true));
+        assert_eq!(report.copied, 1);
+        assert!(report.forged.is_empty() && report.foreign_epochs.is_empty());
+        assert_eq!(fresh.foreign_epochs().await, Ok(vec![]));
+        assert_eq!(fresh.heads().await.unwrap().tips[0].id, sealed.0);
     }
 
     #[tokio::test]
@@ -5067,6 +5195,25 @@ mod tests {
 
         assert_eq!(result.map(|_| ()), Err(EngineError::Store(refusal)));
         assert_eq!(seen_epochs(&tmp), Some(vec![0]));
+    }
+
+    /// O `.foreign` corrompido não impede a rodada `Ok` de copiar: o erro sai no fim, do
+    /// `note_foreign` (a leitura do início, que só alimenta o pulo, falha e segue).
+    #[tokio::test]
+    async fn a_round_that_copies_with_a_corrupt_foreign_file_fails_closed_at_the_end() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (a, b) = (Device::new(&tmp, "a", false), Device::new(&tmp, "b", true));
+        let base = publish_base(&a, &remote).await;
+        fs::write(tmp.path().join("b-estado.json.foreign"), b"lixo").unwrap();
+        let probe = Probe::new(remote.clone());
+
+        let result = b.engine.pull(&probe).await;
+
+        assert_eq!(result.map(|_| ()), Err(EngineError::CorruptState));
+        assert!(b.local.has(&base).await.unwrap());
+        // a origem foi lida antes do erro que o `note_foreign` do fim devolveu
+        assert!(probe.gets.lock().unwrap().contains(&base));
     }
 
     #[tokio::test]

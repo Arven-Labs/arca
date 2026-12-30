@@ -13,7 +13,7 @@
 use crate::disk::{create_private_dir, write_atomic};
 use crate::engine::EngineError;
 use crate::manifest::Hash32;
-use crate::object::ObjectId;
+use crate::object::{ObjectId, ObjectKind};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
@@ -170,12 +170,27 @@ impl ForeignAcks {
             .copied()
             .collect()
     }
+
+    /// Ids de manifest de época **maior** que `mine` já anotados no arquivo (reconhecidos ou
+    /// pendentes): o `pull` os pula sem baixar de novo (P-56 (2)). A época é conferida junto:
+    /// um par de época `<= mine` não entra, porque depois de re-parear o mesmo id pode ser da
+    /// época do dispositivo e abrir com as chaves dele.
+    pub(crate) fn known_above(&self, mine: u32) -> Vec<ObjectId> {
+        self.entries
+            .iter()
+            .chain(self.pending.iter())
+            .filter(|(epoch, _)| *epoch > mine)
+            .map(|(_, hash)| ObjectId {
+                kind: ObjectKind::Manifest,
+                hash: hash.0,
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::ObjectKind;
     use crate::testutil::TempDir;
     use std::fs;
 
@@ -222,6 +237,19 @@ mod tests {
         // a época sozinha ou o id sozinho não bastam (a próxima época é previsível)
         assert!(!loaded.contains(2, &id(2)));
         assert!(!loaded.contains(3, &id(1)));
+    }
+
+    #[test]
+    fn known_above_lists_acknowledged_and_pending_ids_of_newer_epochs_only() {
+        let mut acks = ForeignAcks::default();
+        acks.add(1, &id(1));
+        acks.add(2, &id(2));
+        acks.add_pending(3, &id(3));
+        acks.add_pending(0, &id(4));
+
+        assert_eq!(acks.known_above(1), vec![id(2), id(3)]);
+        assert_eq!(acks.known_above(2), vec![id(3)]);
+        assert_eq!(acks.known_above(3), Vec::<ObjectId>::new());
     }
 
     #[cfg(unix)]
