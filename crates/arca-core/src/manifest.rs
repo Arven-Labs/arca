@@ -1077,6 +1077,7 @@ mod tests {
         let mut passed = Vec::new();
         for c in banned {
             for p in [
+                format!("{c}"),
                 format!("{c}a.md"),
                 format!("a{c}b.md"),
                 format!("a.md{c}"),
@@ -1109,7 +1110,7 @@ mod tests {
     }
 
     /// Os limites da lista: ZWJ e ZWNJ (nomes legítimos), as marcas de direção que ficaram de fora
-    /// por decisão, e os vizinhos de cada faixa (`U+2029`, `U+202F`, `U+205F`, `U+2065`, `U+2070`).
+    /// por decisão, e os vizinhos de cada faixa (a lista está no array abaixo).
     #[test]
     fn joiners_direction_marks_and_neighbours_of_the_banned_ranges_are_accepted() {
         let mut refused = Vec::new();
@@ -1126,6 +1127,7 @@ mod tests {
             "a\u{200A}b.md", // logo antes de U+200B
             "a\u{205F}b.md", // logo antes de U+2060
             "a\u{FEFE}b.md", // logo antes de U+FEFF
+            "a\u{FF00}b.md", // logo depois de U+FEFF
             // as tags ficam aceitas por decisão: a bandeira da Inglaterra é um emoji de verdade
             "bandeira-\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}.md",
         ] {

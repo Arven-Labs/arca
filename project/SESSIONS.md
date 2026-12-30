@@ -2,6 +2,16 @@
 
 Mais recente no topo.
 
+### 2026-12-29 — Sessão 256 (individual, P-42b: vizinho U+FF00 e nome só com o caractere; arca#992)
+
+- **Escolha do dono**: próxima tarefa segura do PENDING; li o P-42b inteiro (sem decisão nova): faltava o vizinho `a\u{FF00}b.md` (mutação `'\u{FEFF}'..='\u{FF00}'` sobrevivia por leitura) e o nome só com o caractere de formatação.
+- **Feito**: `crates/arca-core/src/manifest.rs`, só testes: `a\u{FF00}b.md` nos aceitos, `format!("{c}")` no laço dos recusados e docstring dos vizinhos apontando o array. Nenhuma linha de produção mudou.
+- **Testes**: caracterização, verdes de primeira (sem rodada vermelha: o código atual já aceita U+FF00 e já recusa o nome de um caractere só).
+- **Revisão**: `adversarial-reviewer` em `7364225` (`/tmp/opencode/arca-p42b/adversarial-reviewer.md`): sem crítico nem importante; sugestão de docstring aplicada em `1f5823f` (delta só comentário). Sem `security-auditor`: nenhuma linha de produção.
+- **Mutações** (base `1f5823f`, CI verde; arca#993 e #994, fechados): M1 (`is_spoofing_format_char` rejeita também `U+FF00`) caiu só em `manifest::tests::joiners_direction_marks_and_neighbours_of_the_banned_ranges_are_accepted`; M2 (`check_path` só rejeita caractere de formatação com ≥2 caracteres) caiu só em `manifest::tests::spoofing_format_characters_are_rejected_in_any_component_and_position`; nenhum sobrevivente.
+- **CI de `1f5823f`**: `Rust` (52638635692), `CI Private Files` (52638635697) e `Gateway image` (52638635613) verdes; o commit seguinte só atualiza o registro.
+- **Não verificado**: nada de produção; o CI só roda Linux e não executa os testes localmente na VM.
+
 ### 2026-12-29 — Sessão 255 (individual, varredura dos temporários órfãos da pasta do estado; arca#976)
 
 - **Plano aprovado pelo dono** (20:59 UTC, P-56 item 5): método público no `Engine` que apaga da pasta do estado só arquivo comum `.tmp-<16 hex>` mais velho que a idade dada, sob a trava do estado (sem `with_state` não faz nada), sem descer nem seguir link; nada o chama. Merge se `pr-ready` e `merge-gate` derem PRONTO no mesmo head. A sessão que começou o PR morreu no reinício do PC; as retomadas seguintes continuaram no mesmo número.
