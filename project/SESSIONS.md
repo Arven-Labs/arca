@@ -2,6 +2,16 @@
 
 Mais recente no topo.
 
+### 2026-12-30 — Sessão 265 (individual, P-42b: `merge_with_losers` ponta a ponta com perdedor de nome legado; arca#1027)
+
+- **Pedido**: o dono mandou escolher e assumir a próxima tarefa de código segura e valiosa do PENDING/ROADMAP sem depender de decisão dele, seguindo o fluxo normal.
+- **Escolha (da IA, delegada)**: lacuna declarada no P-42b — `merge_with_losers` ponta a ponta com perdedor de nome legado (só `save_conflict_losers` e `list` tinham teste). Só teste de caracterização; nenhuma linha de produção.
+- **Feito**: `crates/arca-core/src/engine.rs`: teste `merge_with_losers_saves_a_legacy_spoofing_loser_under_the_clean_name` (duas pontas forjadas com `put_forged_raw`/`stored_loser` a partir da mesma base, `pa`/`pb` com `created_at` 10/20 e o nome `app\u{200B}.toml` em Config; `merge_with_losers` grava a cópia como `config/app.toml.conflito-pa-<hex>`, sem o caractere, `list_conflict_losers` a lista como `app.toml` e o manifest fundido mantém a entrada legada). `project/PENDING.md` P-42b atualizado.
+- **Testes**: caracterização (verde de primeira na versão final `219f95c`). O primeiro CI (`8b2dea9`, Rust `52752011919`) falhou em `heads.tips.len()` (1 em vez de 2) por defeito do teste (o 2º ramo foi forked depois de o 1º ser absorvido); **essa rodada não conta como vermelho da versão final**. Corrigido em `219f95c`: Rust `52753416871` (1008 passaram; teste novo `ok`), Gateway image `52753416833`, CI Private Files `52753416783`, verdes.
+- **Revisão**: `adversarial-reviewer` em `219f95c` (`/tmp/opencode/arca-p42b-merge/adversarial-reviewer.md`): sem crítico nem importante; apontou que a versão final não tinha rodada vermelha própria contra a ausência da correção do P-42b (a queda de `8b2dea9` foi defeito do teste), e o cenário forjado é legítimo. Sem `security-auditor`: nenhuma linha de produção.
+- **Mutação** (base `219f95c`, CI verde; PR #1028 fechado; lido com `ci-falhas.sh` em `Rust`): neutralizar `conflict_copy_base` devolvendo o path original (manifest.rs) caiu em 6 testes: os 3 previstos (`manifest::tests::the_conflict_copy_base_is_the_name_cleaned_or_a_reserve_name`, `engine::tests::a_loser_with_a_legacy_spoofing_name_is_saved_under_the_name_without_the_character`, o teste novo `engine::tests::merge_with_losers_saves_a_legacy_spoofing_loser_under_the_clean_name`) + 3 não previstos da mesma família (`engine::tests::a_loser_whose_cleaned_name_would_be_invalid_is_saved_under_a_reserve_name_and_can_be_cleared`, `merge::tests::a_conflict_copy_of_a_legacy_spoofing_name_is_saved_without_the_character`, `merge::tests::a_conflict_copy_whose_cleaned_name_would_be_invalid_gets_a_reserve_name`). Nenhum sobrevivente.
+- **Não verificado**: nada compilado/testado na VM (só `rustfmt --check`); CI só roda Linux; as pontas legadas são forjadas com os helpers (o `snapshot` não gera nome com Cf); o resíduo de nome limpo que vira inválido continua o já registrado no P-42b.
+
 ### 2026-12-30 — Sessão 264 (individual, P-25: NotFound, parada no primeiro erro e pastas link na varredura do `DiskStore`; arca#1021)
 
 - **Pedido**: o dono aprovou a recomendação da abertura: fechar a lacuna de testes do `DiskStore::sweep_orphans_at` (P-25) com testes de caracterização.
