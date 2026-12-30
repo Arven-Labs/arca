@@ -994,6 +994,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_accepts_exactly_the_request_body_cap_and_rejects_one_byte_more() {
+        let (_dir, store) = setup();
+        let (a, a_bytes) = obj(ObjectKind::Manifest, b"a");
+        put(&store, &a, &a_bytes).await;
+        let mut exact = batch_body(&[a]);
+        exact.resize(MAX_BATCH_REQUEST_BYTES as usize, b' ');
+        assert_eq!(exact.len(), MAX_BATCH_REQUEST_BYTES as usize);
+        let reply = handle(&store, "POST", BATCH, &exact).await;
+        assert_eq!(batch_entries(&reply), vec![(hex(&a), a_bytes)]);
+        exact.push(b' ');
+        assert_eq!(handle(&store, "POST", BATCH, &exact).await.status, 413);
+    }
+
+    #[tokio::test]
+    async fn batch_response_cap_is_exact_to_the_byte() {
+        let (_dir, store) = setup();
+        // Uma entrada tem 12 (prefixo) + 82 + 2n (bytes em hex) + 2 (fecho) = 96 + 2n bytes.
+        let exact_len = (MAX_BATCH_RESPONSE_BYTES - 96) / 2;
+        let exact = vec![b'x'; exact_len];
+        let exact_id = ObjectId::of(ObjectKind::Manifest, &exact);
+        store.put(&exact_id, &exact).await.unwrap();
+        let reply = handle(&store, "POST", BATCH, &batch_body(&[exact_id])).await;
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body.len(), MAX_BATCH_RESPONSE_BYTES);
+        let parsed: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(parsed["results"].as_array().unwrap().len(), 1);
+
+        let plus_one = vec![b'y'; exact_len + 1];
+        let plus_one_id = ObjectId::of(ObjectKind::Manifest, &plus_one);
+        store.put(&plus_one_id, &plus_one).await.unwrap();
+        let (small, small_bytes) = obj(ObjectKind::Manifest, b"small");
+        put(&store, &small, &small_bytes).await;
+        let reply = handle(&store, "POST", BATCH, &batch_body(&[plus_one_id, small])).await;
+        assert!(batch_entries(&reply).is_empty());
+        assert_eq!(reply.body.as_slice(), br#"{"results":[]}"#.as_slice());
+    }
+
+    #[tokio::test]
     async fn batch_maps_a_store_failure_to_the_same_status_as_get() {
         let (id, _) = obj(ObjectKind::Manifest, b"x");
         let reply = handle(&Down, "POST", BATCH, &batch_body(&[id])).await;

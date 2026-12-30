@@ -63,7 +63,8 @@ pub(crate) struct HubState {
     pub force_sequence: VecDeque<(u16, Option<String>)>,
     /// Responde `307` para `<isto><caminho>`.
     pub redirect_to: Option<String>,
-    /// No `GET`, devolve bytes diferentes dos guardados.
+    /// No `GET`, devolve bytes diferentes dos guardados. Não afeta o `POST` do lote (o lote
+    /// responde pelo `server::handle` com os bytes guardados).
     pub lie_on_get: bool,
     /// Corpo fixo (com `200`) para `POST /arca/v1/manifests/batch`, antes do `server::handle`.
     pub force_batch_body: Option<Vec<u8>>,

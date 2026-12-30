@@ -1531,6 +1531,35 @@ mod tests {
         assert_eq!(unhex(results[1]["hex"].as_str().unwrap()), a_bytes);
         assert_eq!(setup.backend.puts(), 0);
         assert_eq!(setup.ledger.usage_for_test(&label_a()).unwrap(), (0, 0));
+
+        // Token de escrita com cota zero também lê o lote sem reservar cota.
+        let rw_zero = rw_token(SUB_A, 0);
+        let with_rw = send_ok(
+            addr,
+            &request(
+                "POST",
+                "/arca/v1/manifests/batch",
+                Some(&rw_zero),
+                payload.as_bytes(),
+            ),
+        )
+        .await;
+        assert_eq!(with_rw.status, 200);
+        assert_eq!(setup.ledger.usage_for_test(&label_a()).unwrap(), (0, 0));
+
+        // Leitura não consulta o tombstone (como o GET): conta em exclusão ainda lê pelo lote.
+        setup.ledger.mark_purging(&label_a()).unwrap();
+        let gone_but_reads = send_ok(
+            addr,
+            &request(
+                "POST",
+                "/arca/v1/manifests/batch",
+                Some(&ro),
+                payload.as_bytes(),
+            ),
+        )
+        .await;
+        assert_eq!(gone_but_reads.status, 200);
     }
 
     #[tokio::test]
@@ -1555,6 +1584,34 @@ mod tests {
         let wrong_method =
             format!("GET /arca/v1/manifests/batch HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {ro}\r\n\r\n");
         assert_eq!(send_ok(addr, wrong_method.as_bytes()).await.status, 405);
+
+        let id = "0".repeat(64);
+        let base = serde_json::json!({ "ids": [id] }).to_string();
+        let mut exact = base[..base.len() - 1].to_string();
+        exact.push_str(
+            &" ".repeat(arca_core::server::MAX_BATCH_REQUEST_BYTES as usize - base.len()),
+        );
+        exact.push('}');
+        assert_eq!(
+            exact.len(),
+            arca_core::server::MAX_BATCH_REQUEST_BYTES as usize
+        );
+        let at_cap = send_ok(
+            addr,
+            &request(
+                "POST",
+                "/arca/v1/manifests/batch",
+                Some(&ro),
+                exact.as_bytes(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            at_cap.status,
+            200,
+            "{:?}",
+            String::from_utf8_lossy(&at_cap.body)
+        );
     }
 
     #[tokio::test]

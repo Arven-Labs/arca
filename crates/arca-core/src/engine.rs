@@ -11784,6 +11784,19 @@ mod tests {
     struct BatchSpy {
         inner: DiskStore,
         batches: Arc<Mutex<Vec<usize>>>,
+        limit: usize,
+        short: bool,
+    }
+
+    impl BatchSpy {
+        fn new(inner: DiskStore, limit: usize) -> BatchSpy {
+            BatchSpy {
+                inner,
+                batches: Arc::default(),
+                limit,
+                short: false,
+            }
+        }
     }
 
     impl BlobStore for BatchSpy {
@@ -11796,7 +11809,7 @@ mod tests {
         }
 
         fn manifest_batch_limit(&self) -> usize {
-            32
+            self.limit
         }
 
         async fn get_manifests(
@@ -11807,6 +11820,9 @@ mod tests {
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
                 out.push(self.inner.get(id).await);
+            }
+            if self.short && !out.is_empty() {
+                out.pop();
             }
             out
         }
@@ -11832,16 +11848,69 @@ mod tests {
     async fn heads_reads_the_manifests_through_get_manifests_in_batches() {
         let h = hist().await;
         let disk = DiskStore::open(h.rig.store_dir()).unwrap();
-        let batches = Arc::new(Mutex::new(Vec::new()));
-        let spy = BatchSpy {
-            inner: disk,
-            batches: Arc::clone(&batches),
-        };
+        let spy = BatchSpy::new(disk, 32);
+        let batches = Arc::clone(&spy.batches);
         let eng = Engine::new(spy, keys(1), "reader").unwrap();
 
         let heads = eng.heads().await.unwrap();
 
         assert_eq!(heads.tips.len(), 1);
         assert_eq!(*batches.lock().unwrap(), vec![2]);
+    }
+
+    #[tokio::test]
+    async fn heads_respects_the_store_batch_limit_and_caps_it_at_32() {
+        let rig = Rig::new();
+        let work = rig.dir("work");
+        let eng = rig.engine("pc");
+        for i in 0..33u8 {
+            write(&work, "a.md", &[i]);
+            let _ = created(
+                eng.snapshot(&vault_only(&work), u64::from(i) + 1)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let disk = DiskStore::open(rig.store_dir()).unwrap();
+
+        let by_two = BatchSpy::new(disk.clone(), 2);
+        let two_batches = Arc::clone(&by_two.batches);
+        let heads = Engine::new(by_two, keys(1), "reader")
+            .unwrap()
+            .heads()
+            .await
+            .unwrap();
+        assert_eq!(heads.tips.len(), 1);
+        let mut expected_two = vec![2; 16];
+        expected_two.push(1);
+        assert_eq!(*two_batches.lock().unwrap(), expected_two);
+
+        let by_hundred = BatchSpy::new(disk.clone(), 100);
+        let hundred_batches = Arc::clone(&by_hundred.batches);
+        let heads = Engine::new(by_hundred, keys(1), "reader")
+            .unwrap()
+            .heads()
+            .await
+            .unwrap();
+        assert_eq!(heads.tips.len(), 1);
+        assert_eq!(*hundred_batches.lock().unwrap(), vec![32, 1]);
+    }
+
+    #[tokio::test]
+    async fn heads_fails_when_get_manifests_returns_fewer_results_than_ids() {
+        let h = hist().await;
+        let disk = DiskStore::open(h.rig.store_dir()).unwrap();
+        let mut spy = BatchSpy::new(disk, 32);
+        spy.short = true;
+        let eng = Engine::new(spy, keys(1), "reader").unwrap();
+
+        let result = eng.heads().await;
+
+        assert_eq!(
+            result.err(),
+            Some(EngineError::Store(StoreError::Unavailable(
+                io::ErrorKind::Other
+            )))
+        );
     }
 }
