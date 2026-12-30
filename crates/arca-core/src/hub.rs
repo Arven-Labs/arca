@@ -363,7 +363,7 @@ impl HubStore {
             .await?;
         let status = response.status();
         if status != reqwest::StatusCode::OK {
-            if matches!(status.as_u16(), 400 | 404 | 405 | 413) {
+            if matches!(status.as_u16(), 400 | 404 | 405) {
                 return Ok(None);
             }
             check_status(status)?;
