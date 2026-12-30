@@ -85,7 +85,7 @@ impl ForeignAcks {
             serde_json::from_slice(&bytes).map_err(|_| EngineError::CorruptState)?;
         if parsed.version != FOREIGN_VERSION
             || parsed.acknowledged.len() > MAX_ACKS
-            || parsed.pending.len() > MAX_PENDING
+            || parsed.pending.len() > MAX_ACKS
         {
             return Err(EngineError::CorruptState);
         }
