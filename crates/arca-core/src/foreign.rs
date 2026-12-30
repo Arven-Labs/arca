@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 const FOREIGN_VERSION: u8 = 1;
 /// Quantos reconhecimentos o arquivo guarda; passou disso, sai o mais antigo (nunca é erro).
-pub(crate) const MAX_ACKS: usize = 4096;
+pub(crate) const MAX_ACKS: usize = 256;
 /// Quantas pendências o `pull` anota no arquivo; o excedente volta na próxima rodada.
 const MAX_PENDING: usize = 256;
 /// Com `MAX_ACKS` reconhecidos e `MAX_PENDING` pendências o pior caso tem ~395 KiB; acima
