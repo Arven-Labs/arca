@@ -352,7 +352,7 @@ fn remove_aside(folder: &Folder, name: &str) -> Result<(), EngineError> {
 }
 
 /// Só nos testes: ponto da varredura de `remove_orphan_temporaries` observado pela costura,
-/// antes de `open_in_chain` abrir a pasta. O caminho passado ao gancho é o absoluto da pasta alvo
+/// antes de `open_in_chain` abrir a pasta. O caminho passado ao gancho é `root.join(prefix)`
 /// (`root` para a raiz), então cada teste filtra pela sua pasta temporária mesmo com os testes em
 /// paralelo.
 #[cfg(all(test, unix))]
@@ -1643,10 +1643,28 @@ mod tests {
         SweepHookGuard(id)
     }
 
+    /// Duas subpastas irmãs e os papéis pela ordem real do `read_dir` da raiz: a pilha de
+    /// `remove_orphan_temporaries` é LIFO, então a pasta devolvida por último é visitada
+    /// primeiro (a que falha); a primeira é a irmã que a varredura só alcança se o erro da
+    /// primeira for pulado (`continue`).
+    #[cfg(unix)]
+    fn two_sibling_folders(dir: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
+        let root = dir.path().join("raiz");
+        fs::create_dir_all(root.join("primeira")).unwrap();
+        fs::create_dir_all(root.join("segunda")).unwrap();
+        let order: Vec<PathBuf> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(order.len(), 2);
+        assert!(order.iter().all(|p| p.is_dir()));
+        (root, order[0].clone(), order[1].clone())
+    }
+
     /// P-44 (5): pasta que sumiu entre a listagem do pai e a abertura seguinte em
     /// `remove_orphan_temporaries` (`open_in_chain` devolve `Io(NotFound)`) é pulada (`continue`)
-    /// e a varredura segue: a irmã `segura` perde o `.tmp-`. Sem a costura a corrida não é
-    /// determinística; o gancho apaga a pasta antes de abri-la.
+    /// e a varredura segue: a irmã sadia, visitada depois pela pilha LIFO, perde o `.tmp-`. Sem a
+    /// costura a corrida não é determinística; o gancho apaga a pasta antes de abri-la.
     #[cfg(unix)]
     #[test]
     fn recover_skips_a_folder_that_disappears_before_it_is_opened() {
@@ -1654,11 +1672,7 @@ mod tests {
         use std::sync::Arc;
 
         let dir = TempDir::new();
-        let root = dir.path().join("raiz");
-        let gone = root.join("sumiu");
-        let safe = root.join("segura");
-        fs::create_dir_all(&gone).unwrap();
-        fs::create_dir_all(&safe).unwrap();
+        let (root, safe, gone) = two_sibling_folders(&dir);
         let orphan = safe.join(".tmp-0123456789abcdef");
         fs::write(&orphan, b"sobra").unwrap();
         // premissa: a pasta alvo existe e a órfã da irmã também
@@ -1686,7 +1700,7 @@ mod tests {
 
     /// P-44 (5): pasta trocada por arquivo comum entre a listagem do pai e a abertura seguinte
     /// (`open_in_chain` devolve `NotAFolder`) é pulada (`continue`) e a varredura segue: a irmã
-    /// `segura` perde o `.tmp-`. O gancho remove a pasta e põe um arquivo no mesmo lugar.
+    /// sadia perde o `.tmp-`. O gancho remove a pasta e põe um arquivo no mesmo lugar.
     #[cfg(unix)]
     #[test]
     fn recover_skips_a_folder_swapped_for_a_file_before_it_is_opened() {
@@ -1694,11 +1708,7 @@ mod tests {
         use std::sync::Arc;
 
         let dir = TempDir::new();
-        let root = dir.path().join("raiz");
-        let swapped = root.join("trocada");
-        let safe = root.join("segura");
-        fs::create_dir_all(&swapped).unwrap();
-        fs::create_dir_all(&safe).unwrap();
+        let (root, safe, swapped) = two_sibling_folders(&dir);
         let orphan = safe.join(".tmp-0123456789abcdef");
         fs::write(&orphan, b"sobra").unwrap();
         assert!(swapped.is_dir() && orphan.is_file());
@@ -1739,7 +1749,7 @@ mod tests {
     /// P-44 (5): entrada que some entre o `readdir` e o `statat` de `Folder::list` faz `list`
     /// devolver `NotFound`, a pasta é pulada (`continue`) e a varredura segue. O gancho
     /// `dirfd::probe` (thread-local) apaga o arquivo `ENTRY` depois de o nome ser lido; o `.tmp-`
-    /// da mesma pasta fica (a pasta foi pulada antes de apagar os dela) e o da irmã sai.
+    /// da mesma pasta fica (a pasta foi pulada antes de apagar os dela) e o da irmã sadia sai.
     #[cfg(unix)]
     #[test]
     fn recover_skips_a_folder_whose_listing_hits_a_vanished_entry() {
@@ -1749,11 +1759,7 @@ mod tests {
 
         const ENTRY: &str = "entrada-que-some-p44-5";
         let dir = TempDir::new();
-        let root = dir.path().join("raiz");
-        let skipped = root.join("pulada");
-        let safe = root.join("segura");
-        fs::create_dir_all(&skipped).unwrap();
-        fs::create_dir_all(&safe).unwrap();
+        let (root, safe, skipped) = two_sibling_folders(&dir);
         let vanishing = skipped.join(ENTRY);
         let inside = skipped.join(".tmp-0123456789abcdef");
         let sibling = safe.join(".tmp-fedcba9876543210");
