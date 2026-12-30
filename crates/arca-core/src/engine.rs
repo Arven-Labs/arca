@@ -2812,8 +2812,8 @@ struct Journals {
 /// (`created`: a raiz primeiro, depois os ancestrais), da mais funda para a mais rasa — um
 /// ancestral comum a duas raízes só sai depois das duas (limite: grafias misturadas do mesmo
 /// ancestral, absoluto contra relativo ou `./`, não são reconhecidas, como em `check_disjoint`).
-/// A base é o primeiro ancestral que não
-/// estava em `created` — ele pode ter link no caminho, escolhido por quem configurou a raiz —
+/// A base é o primeiro ancestral que não estava em `created` — ele pode ter link no caminho,
+/// escolhido por quem configurou a raiz —
 /// e a descida até a pasta usa `remove_dir_beneath`, com `O_NOFOLLOW` nos componentes criados
 /// (P-45: um ancestral trocado por link faz a pasta ficar, não apaga fora). Erros são
 /// ignorados: pasta que a pessoa encheu, sumiu ou trocaram por link continua onde está.
