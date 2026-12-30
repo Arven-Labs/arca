@@ -20,8 +20,11 @@ mandam.
 
 Rotas (contrato completo em `SPEC-TECNICA.md` §4.2): `PUT`/`GET`/`HEAD`
 `/arca/v1/objects/{blob|manifest}/{hex}`; `GET /arca/v1/objects?kind=blob|manifest&after=<hex>&limit=<n>`;
-`DELETE` responde `405`. Teto de objeto: blob até 256 MiB + 1 KiB, manifest até 64 MiB + 1 KiB;
-até 900.000 objetos por conta.
+`POST /arca/v1/manifests/batch` (lote de manifests, ADR 0020: corpo JSON `{"ids": ["<64 hex>", ...]}`
+com até 32 ids e 8 KiB, resposta JSON em hex de até 4 MiB; **é leitura**: aceita `backup:ro`, conta
+um pedido e não reserva cota; `411` sem `Content-Length`, `413` acima de 8 KiB, `400` id/forma,
+`404` com consulta no alvo); `DELETE` responde `405`. Teto de objeto: blob até 256 MiB + 1 KiB, manifest até
+64 MiB + 1 KiB; até 900.000 objetos por conta.
 
 **Uma instância só.** O ledger, os semáforos e o limitador são locais ao processo; das duas
 instâncias continuam fora do desenho. O lock de conta usa `flock` consultivo e **só Unix**: fora
@@ -323,9 +326,11 @@ S3/Garage/B2 reais). Use provedor com listagem consistente ou confira/repita a l
 - **Processo não sobe / sai 1:** leia a última linha `arca-gateway: ...` (mensagens acima).
   `408`/`413`/`411`/`400` em requisições vêm do host/contrato (`SPEC-TECNICA.md` §4.2); os
   status que mais aparecem: `401` token ausente/inválido/vencido ou `kid` desconhecido; `403`
-  `backup:ro` tentando `PUT`; `404` objeto/rota; `405` `DELETE`; `410` conta excluída (na
+  `backup:ro` tentando `PUT`; `404` objeto/rota (inclusive consulta no lote); `405` `DELETE` ou
+  método fora do contrato; `410` conta excluída (na
   pré-checagem, **antes** de `507`/`413`: um `PUT` acima do teto com pré-checagem recusada
-  recebe `507`/`503`/`410` e não drena); `413` acima do teto do objeto; `414` alvo > 512 B;
+  recebe `507`/`503`/`410` e não drena); `411` `Content-Length` ausente num `PUT` de objeto ou
+  no lote; `413` acima do teto do objeto (`PUT`) ou dos 8 KiB do lote; `414` alvo > 512 B;
   `431` cabeçalho > 16 KiB ou > 64 cabeçalhos; `429` limite da conta (120 req/60 s) ou falhas
   de auth por IP (20/60 s, lockout de 60 s), com `Retry-After`; `503` sem vaga de requisição
   (semáforo global 16 ou por conta 4) ou falha técnica da reserva, com `Retry-After`; acima de

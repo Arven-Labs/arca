@@ -43,6 +43,29 @@ impl BlobStore for Backend {
         }
     }
 
+    fn manifest_batch_limit(&self) -> usize {
+        match self {
+            #[cfg(feature = "hub")]
+            Backend::Hub(hub) => hub.manifest_batch_limit(),
+            _ => 1,
+        }
+    }
+
+    async fn get_manifests(&self, ids: &[ObjectId]) -> Vec<Result<Option<Vec<u8>>, StoreError>>
+    where
+        Self: Sync,
+    {
+        #[cfg(feature = "hub")]
+        if let Backend::Hub(hub) = self {
+            return hub.get_manifests(ids).await;
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(self.get(id).await);
+        }
+        out
+    }
+
     async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
         match self {
             Backend::Disk(disk) => disk.has(id).await,

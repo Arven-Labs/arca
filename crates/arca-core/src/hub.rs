@@ -32,6 +32,7 @@ pub enum HubError {
 }
 
 // Os tetos vivem em `server` (que compila sem a feature `hub`); aqui seguem na API do cliente.
+use crate::server::{MAX_BATCH_IDS, MAX_BATCH_RESPONSE_BYTES};
 pub use crate::server::{MAX_BLOB_OBJECT_BYTES, MAX_MANIFEST_OBJECT_BYTES};
 /// Ids que uma listagem inteira pode somar antes de o cliente desistir.
 pub const MAX_LIST_IDS: usize = 1_000_000;
@@ -339,6 +340,174 @@ impl HubStore {
     fn request(&self, method: reqwest::Method, url: String) -> reqwest::RequestBuilder {
         self.client.request(method, url)
     }
+
+    /// Lote de manifests em até `MAX_BATCH_IDS` ids. `Ok(None)`: o hub não tem a rota, recusou a
+    /// forma ou respondeu forma inválida, então quem chama faz o `get` individual. `Ok(Some)` tem
+    /// um item por id pedido; `None` em um item = o hub não trouxe esse (cliente também cai no
+    /// `get` individual). Erro sistêmico (`401`/`403`/`5xx`/rede/transporte) é `Err`.
+    async fn try_batch_manifests(
+        &self,
+        ids: &[ObjectId],
+    ) -> Result<Option<Vec<Option<Vec<u8>>>>, StoreError> {
+        let request = BatchRequest {
+            ids: ids.iter().map(|id| hex_hash(&id.hash)).collect(),
+        };
+        let body = serde_json::to_vec(&request).map_err(|_| unavailable(io::ErrorKind::Other))?;
+        let url = format!("{}/arca/v1/manifests/batch", self.base);
+        let response = self
+            .send_authed(body.len() as u64, || {
+                self.request(reqwest::Method::POST, url.clone())
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body.clone())
+            })
+            .await?;
+        let status = response.status();
+        if status != reqwest::StatusCode::OK {
+            if matches!(status.as_u16(), 400 | 404 | 405 | 413) {
+                return Ok(None);
+            }
+            check_status(status)?;
+            return Ok(None);
+        }
+        let expected = response
+            .content_length()
+            .unwrap_or(MAX_BATCH_RESPONSE_BYTES as u64)
+            .min(MAX_BATCH_RESPONSE_BYTES as u64);
+        let body = match self
+            .within(
+                expected,
+                read_capped(response, MAX_BATCH_RESPONSE_BYTES as u64),
+            )
+            .await
+        {
+            Ok(body) => body,
+            Err(StoreError::Unavailable(io::ErrorKind::InvalidData)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Ok(reply) = serde_json::from_slice::<BatchResponse>(&body) else {
+            return Ok(None);
+        };
+        let mut out: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
+        for entry in reply.results {
+            let Ok(id) = format!("manifest/{}", entry.id).parse::<ObjectId>() else {
+                return Ok(None);
+            };
+            let Some(index) = ids.iter().position(|wanted| *wanted == id) else {
+                return Ok(None);
+            };
+            if out[index].is_some() {
+                return Ok(None);
+            }
+            if entry.hex.is_empty() {
+                return Ok(None);
+            }
+            let Some(bytes) = decode_hex_lower(&entry.hex) else {
+                return Ok(None);
+            };
+            out[index] = Some(bytes);
+        }
+        Ok(Some(out))
+    }
+
+    /// `get` individual em ordem, parando no primeiro erro sistêmico: os ids restantes recebem o
+    /// mesmo erro sem outras requisições. `Unavailable(InvalidData)` (objeto acima do teto/HTTP
+    /// 400) é erro por objeto, como no `Engine::scan_manifests`, e não para o laço.
+    async fn get_individually(&self, ids: &[ObjectId]) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for (index, id) in ids.iter().enumerate() {
+            match self.get(id).await {
+                Ok(result) => out.push(Ok(result)),
+                Err(error) if stops_fallback(&error) => {
+                    out.push(Err(error.clone()));
+                    out.extend((index + 1..ids.len()).map(|_| Err(error.clone())));
+                    return out;
+                }
+                Err(error) => out.push(Err(error)),
+            }
+        }
+        out
+    }
+
+    async fn batch_manifests(&self, ids: &[ObjectId]) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+        match self.try_batch_manifests(ids).await {
+            Err(error) => vec![Err(error); ids.len()],
+            Ok(None) => self.get_individually(ids).await,
+            Ok(Some(batch)) => {
+                let mut out = Vec::with_capacity(ids.len());
+                for (index, (id, found)) in ids.iter().zip(batch).enumerate() {
+                    match found {
+                        Some(bytes) => out.push(Ok(Some(bytes))),
+                        None => match self.get(id).await {
+                            Ok(result) => out.push(Ok(result)),
+                            Err(error) if stops_fallback(&error) => {
+                                out.push(Err(error.clone()));
+                                out.extend((index + 1..ids.len()).map(|_| Err(error.clone())));
+                                return out;
+                            }
+                            Err(error) => out.push(Err(error)),
+                        },
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Erro do `get` que para o fallback e os lotes seguintes (o `Engine::scan_manifests` aborta
+/// nesses); `InvalidData` é erro por objeto (o `Engine` o põe em `rejected` e segue).
+fn stops_fallback(error: &StoreError) -> bool {
+    match error {
+        StoreError::Unavailable(io::ErrorKind::InvalidData) => false,
+        StoreError::QuotaExceeded | StoreError::Unavailable(_) => true,
+        StoreError::Corrupt | StoreError::IdMismatch | StoreError::AccountGone => false,
+    }
+}
+
+#[derive(serde::Serialize)]
+struct BatchRequest {
+    ids: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchResponse {
+    results: Vec<BatchEntry>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchEntry {
+    id: String,
+    hex: String,
+}
+
+fn hex_hash(hash: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in hash {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+fn decode_hex_lower(text: &str) -> Option<Vec<u8>> {
+    let hex = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    };
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let (pairs, _) = bytes.as_chunks::<2>();
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[hi, lo] in pairs {
+        out.push((hex(hi)? << 4) | hex(lo)?);
+    }
+    Some(out)
 }
 
 fn valid_token(token: &str) -> bool {
@@ -495,6 +664,35 @@ impl BlobStore for HubStore {
         self.within(expected, read_capped(response, cap))
             .await
             .map(Some)
+    }
+
+    fn manifest_batch_limit(&self) -> usize {
+        MAX_BATCH_IDS
+    }
+
+    async fn get_manifests(&self, ids: &[ObjectId]) -> Vec<Result<Option<Vec<u8>>, StoreError>>
+    where
+        Self: Sync,
+    {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(MAX_BATCH_IDS) {
+            let part = if chunk.iter().any(|id| id.kind != ObjectKind::Manifest) {
+                self.get_individually(chunk).await
+            } else {
+                self.batch_manifests(chunk).await
+            };
+            let stop = part.iter().find_map(|result| match result {
+                Err(error) if stops_fallback(error) => Some(error.clone()),
+                _ => None,
+            });
+            out.extend(part);
+            if let Some(error) = stop {
+                let remaining = ids.len().saturating_sub(out.len());
+                out.extend((0..remaining).map(|_| Err(error.clone())));
+                return out;
+            }
+        }
+        out
     }
 
     async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
@@ -1725,6 +1923,315 @@ mod tests {
     fn the_hub_list_is_consistent() {
         let store = HubStore::new("https://hub.example.com", TOKEN).unwrap();
         assert!(store.capabilities().consistent_list);
+    }
+
+    // ---------- lote de manifests (ADR 0020) ----------
+
+    fn hex_text(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn hex_id(id: &ObjectId) -> String {
+        id.to_string().split_once('/').unwrap().1.to_string()
+    }
+
+    #[tokio::test]
+    async fn batch_get_reads_thirty_two_manifests_per_post_and_keeps_the_order() {
+        let (hub, store) = setup().await;
+        let mut objects = Vec::new();
+        for i in 0..33u8 {
+            let (id, bytes) = obj(ObjectKind::Manifest, &[i]);
+            store.put(&id, &bytes).await.unwrap();
+            objects.push((id, bytes));
+        }
+        let ids: Vec<ObjectId> = objects.iter().map(|(id, _)| *id).collect();
+        let before = hub.seen().len();
+        let got = store.get_manifests(&ids).await;
+        assert_eq!(got.len(), ids.len());
+        for ((id, bytes), result) in objects.iter().zip(got) {
+            assert_eq!(result, Ok(Some(bytes.clone())), "{id}");
+        }
+        let seen = hub.seen().split_off(before);
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen
+            .iter()
+            .all(|r| r.method == "POST" && r.path == "/arca/v1/manifests/batch"));
+    }
+
+    #[tokio::test]
+    async fn batch_get_falls_back_to_one_get_per_id_on_404_405_400_or_413() {
+        for status in [400u16, 404, 405, 413] {
+            let (hub, store) = setup().await;
+            let (a, a_bytes) = obj(ObjectKind::Manifest, b"a");
+            let (b, b_bytes) = obj(ObjectKind::Manifest, b"b");
+            store.put(&a, &a_bytes).await.unwrap();
+            store.put(&b, &b_bytes).await.unwrap();
+            let before = hub.seen().len();
+            hub.state
+                .lock()
+                .unwrap()
+                .force_sequence
+                .push_back((status, None));
+            let got = store.get_manifests(&[a, b]).await;
+            assert_eq!(got, vec![Ok(Some(a_bytes)), Ok(Some(b_bytes))], "{status}");
+            let seen = hub.seen().split_off(before);
+            assert_eq!(seen.len(), 3, "{status}: {seen:?}");
+            assert_eq!(
+                (seen[0].method.as_str(), seen[0].path.as_str()),
+                ("POST", "/arca/v1/manifests/batch")
+            );
+            assert!(seen[1..].iter().all(|r| r.method == "GET"));
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_get_falls_back_on_a_malformed_or_hostile_response() {
+        let (hub, store) = setup().await;
+        let (a, a_bytes) = obj(ObjectKind::Manifest, b"a");
+        let (b, b_bytes) = obj(ObjectKind::Manifest, b"b");
+        let (other, _) = obj(ObjectKind::Manifest, b"other");
+        store.put(&a, &a_bytes).await.unwrap();
+        store.put(&b, &b_bytes).await.unwrap();
+        let good_hex = hex_text(&a_bytes);
+        let upper_hex = format!("{}AB", &good_hex[..good_hex.len() - 2]);
+        assert_ne!(
+            upper_hex, good_hex,
+            "premise: the uppercase form differs (has A/B)"
+        );
+        let bodies = [
+            b"not json".to_vec(),
+            b"{}".to_vec(),
+            format!(
+                r#"{{"results":[{{"id":"{}","hex":"{good_hex}"}}],"x":1}}"#,
+                hex_id(&a)
+            )
+            .into_bytes(),
+            format!(
+                r#"{{"results":[{{"id":"{}","hex":"{good_hex}"}},{{"id":"{}","hex":"{}"}}]}}"#,
+                hex_id(&a),
+                hex_id(&a),
+                good_hex
+            )
+            .into_bytes(),
+            format!(r#"{{"results":[{{"id":"{}","hex":"zz"}}]}}"#, hex_id(&a)).into_bytes(),
+            format!(
+                r#"{{"results":[{{"id":"{}","hex":"{}"}}]}}"#,
+                hex_id(&a),
+                upper_hex
+            )
+            .into_bytes(),
+            format!(r#"{{"results":[{{"id":"{}","hex":"abc"}}]}}"#, hex_id(&a)).into_bytes(),
+            format!(r#"{{"results":[{{"id":"{}","hex":""}}]}}"#, hex_id(&a)).into_bytes(),
+            format!(
+                r#"{{"results":[{{"id":"{}","hex":"{good_hex}","x":1}}]}}"#,
+                hex_id(&a)
+            )
+            .into_bytes(),
+            format!(
+                r#"{{"results":[{{"id":"{}","hex":"{good_hex}"}}]}}"#,
+                hex_id(&other)
+            )
+            .into_bytes(),
+        ];
+        for body in bodies {
+            hub.state.lock().unwrap().force_batch_body = None;
+            let before = hub.seen().len();
+            hub.state.lock().unwrap().force_batch_body = Some(body.clone());
+            let got = store.get_manifests(&[a, b]).await;
+            assert_eq!(
+                got,
+                vec![Ok(Some(a_bytes.clone())), Ok(Some(b_bytes.clone()))]
+            );
+            let seen = hub.seen();
+            assert_eq!(seen.len() - before, 3, "{body:?}: {:?}", &seen[before..]);
+            assert_eq!(seen[before].method, "POST");
+            assert!(seen[before + 1..].iter().all(|r| r.method == "GET"));
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_get_maps_entries_by_id_regardless_of_order() {
+        let (hub, store) = setup().await;
+        let (a, a_bytes) = obj(ObjectKind::Manifest, b"a");
+        let (b, b_bytes) = obj(ObjectKind::Manifest, b"b");
+        store.put(&a, &a_bytes).await.unwrap();
+        store.put(&b, &b_bytes).await.unwrap();
+        let body = format!(
+            r#"{{"results":[{{"id":"{}","hex":"{}"}},{{"id":"{}","hex":"{}"}}]}}"#,
+            hex_id(&b),
+            hex_text(&b_bytes),
+            hex_id(&a),
+            hex_text(&a_bytes)
+        );
+        hub.state.lock().unwrap().force_batch_body = Some(body.into_bytes());
+        let before = hub.seen().len();
+
+        let got = store.get_manifests(&[a, b]).await;
+
+        assert_eq!(got, vec![Ok(Some(a_bytes)), Ok(Some(b_bytes))]);
+        let seen = hub.seen().split_off(before);
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].method, "POST");
+    }
+
+    #[tokio::test]
+    async fn batch_get_falls_back_when_the_response_exceeds_the_cap() {
+        let (hub, store) = setup().await;
+        let (a, a_bytes) = obj(ObjectKind::Manifest, b"a");
+        store.put(&a, &a_bytes).await.unwrap();
+        hub.state.lock().unwrap().force_batch_body = Some(vec![b' '; MAX_BATCH_RESPONSE_BYTES + 1]);
+        let before = hub.seen().len();
+
+        let got = store.get_manifests(&[a]).await;
+
+        assert_eq!(got, vec![Ok(Some(a_bytes))]);
+        let seen = hub.seen().split_off(before);
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(seen[1].method, "GET");
+    }
+
+    #[tokio::test]
+    async fn batch_get_stops_the_fallback_at_a_systemic_error() {
+        let (hub, store) = setup().await;
+        let (a, a_bytes) = obj(ObjectKind::Manifest, b"a");
+        let (b, b_bytes) = obj(ObjectKind::Manifest, b"b");
+        store.put(&a, &a_bytes).await.unwrap();
+        store.put(&b, &b_bytes).await.unwrap();
+        let before = hub.seen().len();
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.force_sequence.push_back((404, None));
+            state.force_status = Some(403);
+        }
+
+        let got = store.get_manifests(&[a, b]).await;
+
+        assert_eq!(
+            got,
+            vec![
+                Err(StoreError::Unavailable(io::ErrorKind::PermissionDenied)),
+                Err(StoreError::Unavailable(io::ErrorKind::PermissionDenied)),
+            ]
+        );
+        let seen = hub.seen().split_off(before);
+        assert_eq!(seen.len(), 2, "one POST and one GET: {seen:?}");
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(seen[1].method, "GET");
+    }
+
+    #[tokio::test]
+    async fn batch_get_stops_later_chunks_after_a_systemic_error() {
+        let (hub, store) = setup().await;
+        let (a, a_bytes) = obj(ObjectKind::Manifest, b"a");
+        store.put(&a, &a_bytes).await.unwrap();
+        let before = hub.seen().len();
+        hub.state.lock().unwrap().force_status = Some(403);
+        let ids = vec![a; MAX_BATCH_IDS + 1];
+
+        let got = store.get_manifests(&ids).await;
+
+        assert_eq!(got.len(), ids.len());
+        assert!(got
+            .iter()
+            .all(|r| *r == Err(StoreError::Unavailable(io::ErrorKind::PermissionDenied))));
+        let seen = hub.seen().split_off(before);
+        assert_eq!(seen.len(), 1, "no second chunk POST: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn batch_get_uses_the_found_entries_and_only_gets_the_rest() {
+        let (hub, store) = setup().await;
+        let (a, a_bytes) = obj(ObjectKind::Manifest, b"a");
+        let (b, b_bytes) = obj(ObjectKind::Manifest, b"b");
+        store.put(&a, &a_bytes).await.unwrap();
+        store.put(&b, &b_bytes).await.unwrap();
+        let body = format!(
+            r#"{{"results":[{{"id":"{}","hex":"{}"}}]}}"#,
+            hex_id(&a),
+            hex_text(&a_bytes)
+        );
+        hub.state.lock().unwrap().force_batch_body = Some(body.into_bytes());
+        let before = hub.seen().len();
+        let got = store.get_manifests(&[a, b]).await;
+        assert_eq!(got, vec![Ok(Some(a_bytes)), Ok(Some(b_bytes))]);
+        let seen = hub.seen().split_off(before);
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(seen[1].method, "GET");
+        assert!(seen[1].path.ends_with(&hex_id(&b)));
+    }
+
+    #[tokio::test]
+    async fn batch_get_propagates_a_systemic_error_without_falling_back() {
+        for (status, expected) in [
+            (
+                403u16,
+                StoreError::Unavailable(io::ErrorKind::PermissionDenied),
+            ),
+            (500, StoreError::Unavailable(io::ErrorKind::Other)),
+        ] {
+            let (hub, store) = setup().await;
+            let (a, a_bytes) = obj(ObjectKind::Manifest, b"a");
+            let (b, b_bytes) = obj(ObjectKind::Manifest, b"b");
+            store.put(&a, &a_bytes).await.unwrap();
+            store.put(&b, &b_bytes).await.unwrap();
+            let before = hub.seen().len();
+            hub.state.lock().unwrap().force_status = Some(status);
+            let got = store.get_manifests(&[a, b]).await;
+            assert_eq!(got, vec![Err(expected.clone()), Err(expected)], "{status}");
+            let seen = hub.seen().split_off(before);
+            assert_eq!(seen.len(), 1, "{status}: {seen:?}");
+            assert_eq!(seen[0].method, "POST");
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_get_asks_individually_for_a_manifest_missing_from_the_batch() {
+        let (hub, store) = setup().await;
+        let (a, a_bytes) = obj(ObjectKind::Manifest, b"a");
+        let (missing, _) = obj(ObjectKind::Manifest, b"missing");
+        store.put(&a, &a_bytes).await.unwrap();
+        let before = hub.seen().len();
+        let got = store.get_manifests(&[a, missing]).await;
+        assert_eq!(got, vec![Ok(Some(a_bytes)), Ok(None)]);
+        let seen = hub.seen().split_off(before);
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(seen[1].method, "GET");
+    }
+
+    #[tokio::test]
+    async fn batch_limit_is_thirty_two_and_non_manifest_ids_use_plain_get() {
+        let (hub, store) = setup().await;
+        assert_eq!(store.manifest_batch_limit(), MAX_BATCH_IDS);
+        let (blob, bytes) = obj(ObjectKind::Blob, b"b");
+        store.put(&blob, &bytes).await.unwrap();
+        let before = hub.seen().len();
+        let got = store.get_manifests(&[blob]).await;
+        assert_eq!(got, vec![Ok(Some(bytes))]);
+        let seen = hub.seen().split_off(before);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].method, "GET");
+    }
+
+    #[tokio::test]
+    async fn backend_hub_uses_the_manifest_batch() {
+        let (hub, store) = setup().await;
+        let (a, a_bytes) = obj(ObjectKind::Manifest, b"a");
+        let (b, b_bytes) = obj(ObjectKind::Manifest, b"b");
+        store.put(&a, &a_bytes).await.unwrap();
+        store.put(&b, &b_bytes).await.unwrap();
+        let backend = Backend::Hub(store);
+        assert_eq!(backend.manifest_batch_limit(), MAX_BATCH_IDS);
+        let before = hub.seen().len();
+
+        let got = backend.get_manifests(&[a, b]).await;
+
+        assert_eq!(got, vec![Ok(Some(a_bytes)), Ok(Some(b_bytes))]);
+        let seen = hub.seen().split_off(before);
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].method, "POST");
     }
 
     #[tokio::test]

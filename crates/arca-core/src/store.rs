@@ -60,6 +60,33 @@ pub trait BlobStore {
         id: &ObjectId,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send;
 
+    /// Quantos manifests `get_manifests` agrupa numa chamada. O padrão é `1` (um `get` por id,
+    /// como antes); o `HubStore` usa o lote de `MAX_BATCH_IDS` do `/arca/v1/`.
+    fn manifest_batch_limit(&self) -> usize {
+        1
+    }
+
+    /// Lê vários manifests, devolvendo um resultado por id, na mesma ordem, com a mesma regra de
+    /// `get` (bytes não verificados; `None` quando não existe). O padrão chama `get` uma vez por
+    /// id; o `HubStore` usa o `POST /arca/v1/manifests/batch` e cai no `get` individual quando o
+    /// hub não tem a rota ou responde forma inválida. `Engine::heads` chama em lotes de
+    /// `manifest_batch_limit` ids.
+    fn get_manifests(
+        &self,
+        ids: &[ObjectId],
+    ) -> impl Future<Output = Vec<Result<Option<Vec<u8>>, StoreError>>> + Send
+    where
+        Self: Sync,
+    {
+        async move {
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                out.push(self.get(id).await);
+            }
+            out
+        }
+    }
+
     fn has(&self, id: &ObjectId) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// Ids dos objetos de um tipo, em ordem não especificada.

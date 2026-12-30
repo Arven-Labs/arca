@@ -31,6 +31,7 @@ use crate::replicate::{
 };
 use crate::scan::{scan_class_with, Candidate, ScanFilter, Skipped, MAX_FILE_BYTES};
 use crate::seen::{OldSeen, RejectedCache, Seen, MAX_OLD, MAX_REJECTED, MAX_SEEN};
+use crate::server::MAX_BATCH_IDS;
 use crate::state::{descends, satisfied, DeviceState};
 use crate::store::{verified_get, BlobStore, StoreError};
 use crate::FORMAT_VERSION;
@@ -509,7 +510,7 @@ pub struct Engine<S> {
     opened: Mutex<HashMap<ObjectId, Arc<Manifest>>>,
 }
 
-impl<S: BlobStore> Engine<S> {
+impl<S: BlobStore + Sync> Engine<S> {
     /// `device` segue as regras do manifest (ASCII `[A-Za-z0-9._-]`, sem ponto inicial).
     pub fn new(
         store: S,
@@ -662,33 +663,46 @@ impl<S: BlobStore> Engine<S> {
         // (id, época do cabeçalho) dos que este dispositivo não abriu
         let mut others: Vec<(ObjectId, u32)> = Vec::new();
         let mut mine_seen = false;
-        for id in self.store.list(ObjectKind::Manifest).await? {
-            match self.classify_manifest(&id).await {
-                Ok(Read::Opened(manifest)) => {
-                    mine_seen = true;
-                    readable.push((id, manifest));
+        let ids = self.store.list(ObjectKind::Manifest).await?;
+        let batch = self.store.manifest_batch_limit().clamp(1, MAX_BATCH_IDS);
+        for chunk in ids.chunks(batch) {
+            let results = self.store.get_manifests(chunk).await;
+            if results.len() != chunk.len() {
+                return Err(EngineError::Store(StoreError::Unavailable(
+                    io::ErrorKind::Other,
+                )));
+            }
+            for (id, result) in chunk.iter().zip(results) {
+                match self.classify_manifest_bytes(id, result) {
+                    Ok(Read::Opened(manifest)) => {
+                        mine_seen = true;
+                        readable.push((*id, manifest));
+                    }
+                    Ok(Read::Unreadable(error)) => {
+                        mine_seen = true;
+                        rejected.push(Rejected { id: *id, error });
+                    }
+                    Ok(Read::OtherEpoch(epoch)) => others.push((*id, epoch)),
+                    // `Unavailable(InvalidData)` do armazenamento: o teto de leitura de um
+                    // objeto (`DiskStore::get`, e também `HubStore::get` e `S3Store::get`, que
+                    // devolvem o mesmo erro). Qualquer `InvalidData` do store é tratado como
+                    // manifest ilegível: `rejected` com o id, como o corrompido, sem abortar a
+                    // leitura dos demais. Isso inclui o HTTP 400 do hub ("o hub recusou o
+                    // objeto", `check_status` em `hub.rs`), que também vira `InvalidData`, e não
+                    // só o teto de leitura. O Warden usa `Engine<DiskStore>` no ciclo de sync e
+                    // `Engine<HubStore>` no `verify` (`warden-sync/src/arca_sync.rs`,
+                    // `arca_verify_with`): lá o manifest grande demais do hub também cai aqui, e
+                    // o `verify` o lista em `rejected`
+                    Err(
+                        error @ EngineError::Store(StoreError::Unavailable(
+                            io::ErrorKind::InvalidData,
+                        )),
+                    ) => rejected.push(Rejected { id: *id, error }),
+                    Err(e @ EngineError::Store(StoreError::Unavailable(_))) => return Err(e),
+                    // sem época conhecida (corrompido, ausente, cabeçalho inválido)
+                    Err(e @ EngineError::Store(StoreError::QuotaExceeded)) => return Err(e),
+                    Err(error) => rejected.push(Rejected { id: *id, error }),
                 }
-                Ok(Read::Unreadable(error)) => {
-                    mine_seen = true;
-                    rejected.push(Rejected { id, error });
-                }
-                Ok(Read::OtherEpoch(epoch)) => others.push((id, epoch)),
-                // `Unavailable(InvalidData)` do armazenamento: o teto de leitura de um objeto
-                // (`DiskStore::get`, e também `HubStore::get` e `S3Store::get`, que devolvem o
-                // mesmo erro). Qualquer `InvalidData` do store é tratado como manifest ilegível:
-                // `rejected` com o id, como o corrompido, sem abortar a leitura dos demais. Isso
-                // inclui o HTTP 400 do hub ("o hub recusou o objeto", `check_status` em `hub.rs`),
-                // que também vira `InvalidData`, e não só o teto de leitura. O
-                // Warden usa `Engine<DiskStore>` no ciclo de sync e `Engine<HubStore>` no
-                // `verify` (`warden-sync/src/arca_sync.rs`, `arca_verify_with`): lá o manifest
-                // grande demais do hub também cai aqui, e o `verify` o lista em `rejected`
-                Err(
-                    error @ EngineError::Store(StoreError::Unavailable(io::ErrorKind::InvalidData)),
-                ) => rejected.push(Rejected { id, error }),
-                Err(e @ EngineError::Store(StoreError::Unavailable(_))) => return Err(e),
-                // sem época conhecida (corrompido, ausente, cabeçalho inválido)
-                Err(e @ EngineError::Store(StoreError::QuotaExceeded)) => return Err(e),
-                Err(error) => rejected.push(Rejected { id, error }),
             }
         }
         Ok(Scanned {
@@ -910,9 +924,20 @@ impl<S: BlobStore> Engine<S> {
     /// Para `heads`: abre o manifest se ele é da época das chaves; senão devolve só a época
     /// do cabeçalho.
     async fn classify_manifest(&self, id: &ObjectId) -> Result<Read, EngineError> {
-        let bytes = verified_get(&self.store, id)
-            .await?
-            .ok_or(EngineError::MissingObject)?;
+        self.classify_manifest_bytes(id, verified_get(&self.store, id).await)
+    }
+
+    /// Como `classify_manifest`, a partir do resultado de `get`/`get_manifests` (bytes não
+    /// verificados): confere o hash aqui, como `verified_get` faz, antes de abrir.
+    fn classify_manifest_bytes(
+        &self,
+        id: &ObjectId,
+        result: Result<Option<Vec<u8>>, StoreError>,
+    ) -> Result<Read, EngineError> {
+        let bytes = result?.ok_or(EngineError::MissingObject)?;
+        if ObjectId::of(id.kind, &bytes) != *id {
+            return Err(EngineError::Store(StoreError::Corrupt));
+        }
         let (header, _) = Header::decode(&bytes)?;
         if header.key_epoch != self.keys.epoch() {
             return Ok(Read::OtherEpoch(header.key_epoch));
@@ -11753,6 +11778,139 @@ mod tests {
                 .keys()
                 .any(|id| id == &h.v1 || id == &h.v2),
             "o cache do Engine novo segue sem os manifests do velho"
+        );
+    }
+
+    struct BatchSpy {
+        inner: DiskStore,
+        batches: Arc<Mutex<Vec<usize>>>,
+        limit: usize,
+        short: bool,
+    }
+
+    impl BatchSpy {
+        fn new(inner: DiskStore, limit: usize) -> BatchSpy {
+            BatchSpy {
+                inner,
+                batches: Arc::default(),
+                limit,
+                short: false,
+            }
+        }
+    }
+
+    impl BlobStore for BatchSpy {
+        async fn put(&self, id: &ObjectId, bytes: &[u8]) -> Result<(), StoreError> {
+            self.inner.put(id, bytes).await
+        }
+
+        async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
+            self.inner.get(id).await
+        }
+
+        fn manifest_batch_limit(&self) -> usize {
+            self.limit
+        }
+
+        async fn get_manifests(
+            &self,
+            ids: &[ObjectId],
+        ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+            self.batches.lock().unwrap().push(ids.len());
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                out.push(self.inner.get(id).await);
+            }
+            if self.short && !out.is_empty() {
+                out.pop();
+            }
+            out
+        }
+
+        async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
+            self.inner.has(id).await
+        }
+
+        async fn list(&self, kind: ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
+            self.inner.list(kind).await
+        }
+
+        async fn delete(&self, id: &ObjectId) -> Result<(), StoreError> {
+            self.inner.delete(id).await
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    #[tokio::test]
+    async fn heads_reads_the_manifests_through_get_manifests_in_batches() {
+        let h = hist().await;
+        let disk = DiskStore::open(h.rig.store_dir()).unwrap();
+        let spy = BatchSpy::new(disk, 32);
+        let batches = Arc::clone(&spy.batches);
+        let eng = Engine::new(spy, keys(1), "reader").unwrap();
+
+        let heads = eng.heads().await.unwrap();
+
+        assert_eq!(heads.tips.len(), 1);
+        assert_eq!(*batches.lock().unwrap(), vec![2]);
+    }
+
+    #[tokio::test]
+    async fn heads_respects_the_store_batch_limit_and_caps_it_at_32() {
+        let rig = Rig::new();
+        let work = rig.dir("work");
+        let eng = rig.engine("pc");
+        for i in 0..33u8 {
+            write(&work, "a.md", &[i]);
+            let _ = created(
+                eng.snapshot(&vault_only(&work), u64::from(i) + 1)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let disk = DiskStore::open(rig.store_dir()).unwrap();
+
+        let by_two = BatchSpy::new(disk.clone(), 2);
+        let two_batches = Arc::clone(&by_two.batches);
+        let heads = Engine::new(by_two, keys(1), "reader")
+            .unwrap()
+            .heads()
+            .await
+            .unwrap();
+        assert_eq!(heads.tips.len(), 1);
+        let mut expected_two = vec![2; 16];
+        expected_two.push(1);
+        assert_eq!(*two_batches.lock().unwrap(), expected_two);
+
+        let by_hundred = BatchSpy::new(disk.clone(), 100);
+        let hundred_batches = Arc::clone(&by_hundred.batches);
+        let heads = Engine::new(by_hundred, keys(1), "reader")
+            .unwrap()
+            .heads()
+            .await
+            .unwrap();
+        assert_eq!(heads.tips.len(), 1);
+        assert_eq!(*hundred_batches.lock().unwrap(), vec![32, 1]);
+    }
+
+    #[tokio::test]
+    async fn heads_fails_when_get_manifests_returns_fewer_results_than_ids() {
+        let h = hist().await;
+        let disk = DiskStore::open(h.rig.store_dir()).unwrap();
+        let mut spy = BatchSpy::new(disk, 32);
+        spy.short = true;
+        let eng = Engine::new(spy, keys(1), "reader").unwrap();
+
+        let result = eng.heads().await;
+
+        assert_eq!(
+            result.err(),
+            Some(EngineError::Store(StoreError::Unavailable(
+                io::ErrorKind::Other
+            )))
         );
     }
 }
