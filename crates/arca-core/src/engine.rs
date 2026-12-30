@@ -10027,10 +10027,12 @@ mod tests {
         let clean = "app.toml";
         let data_a: &[u8] = b"from-a";
         let data_b: &[u8] = b"from-b";
-        for (device, at, data) in [("pa", 10u64, data_a), ("pb", 20u64, data_b)] {
-            let other = forked(&rig);
-            let entry = stored_loser(&other, Class::Config, legacy, data).await;
-            let forged = put_forged_raw(&other, |m| {
+        // os dois ramos saem da mesma base, antes de qualquer um ser absorvido
+        let pa = forked(&rig);
+        let pb = forked(&rig);
+        for (other, device, at, data) in [(&pa, "pa", 10u64, data_a), (&pb, "pb", 20u64, data_b)] {
+            let entry = stored_loser(other, Class::Config, legacy, data).await;
+            let forged = put_forged_raw(other, |m| {
                 m.device = device.to_string();
                 m.created_at = at;
                 m.files.push(entry.clone());
@@ -10039,8 +10041,9 @@ mod tests {
             })
             .await;
             assert_ne!(forged, base_id);
-            absorb(&rig, &other);
         }
+        absorb(&rig, &pa);
+        absorb(&rig, &pb);
         // premissa: as duas pontas divergentes estão no armazenamento principal
         let eng = rig.engine("pc");
         let heads = eng.heads().await.unwrap();
