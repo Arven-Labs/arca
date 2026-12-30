@@ -5197,6 +5197,35 @@ mod tests {
         assert_eq!(seen_epochs(&tmp), Some(vec![0]));
     }
 
+    /// Rodada `Ok` com o `.foreign` corrompido (falha de leitura em `note_foreign`): o erro sai
+    /// no fim, mas o que ela leu de época antiga ainda vai para o `.seen` antes disso (P-56 (1)).
+    /// A falha de gravação em `note_foreign` segue o mesmo ramo do `foreign?`.
+    #[tokio::test]
+    async fn a_round_that_cannot_save_the_foreign_file_still_records_the_old_ones_it_read() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let old = old_manifest(1);
+        put_all(&remote, std::slice::from_ref(&old)).await;
+        let foreign = tmp.path().join("pc-estado.json.foreign");
+        fs::write(&foreign, b"nao e json").unwrap();
+        // premissa: o `.foreign` existe e está corrompido
+        assert_eq!(fs::read(&foreign).unwrap(), b"nao e json");
+
+        let source = Refuser::new(remote.clone(), vec![old.0], None);
+        let result = fresh_engine(&tmp, &local, 1).pull(&source).await;
+
+        assert_eq!(result.map(|_| ()), Err(EngineError::CorruptState));
+        assert_eq!(source.gets(), vec![old.0]);
+        assert_eq!(seen_epochs(&tmp), Some(vec![0]));
+
+        // o cache persistiu: outro `Engine` não baixa o antigo de novo
+        let source = Refuser::new(remote, vec![old.0], None);
+        let result = fresh_engine(&tmp, &local, 1).pull(&source).await;
+        assert_eq!(result.map(|_| ()), Err(EngineError::CorruptState));
+        assert!(source.gets().is_empty(), "{:?}", source.gets());
+    }
+
     /// O `.foreign` corrompido não impede a rodada `Ok` de copiar: o erro sai no fim, do
     /// `note_foreign` (a leitura do início, que só alimenta o pulo, falha e segue).
     #[tokio::test]
