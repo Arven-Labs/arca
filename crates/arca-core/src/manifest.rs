@@ -381,6 +381,9 @@ fn without_spoofing_format_chars(path: &str) -> String {
 /// todo dispositivo que funde o mesmo par chega ao mesmo nome (ADR 0014).
 pub(crate) fn conflict_copy_base(path: &str) -> String {
     let cleaned = without_spoofing_format_chars(path);
+    if !path.is_empty() {
+        return path.to_string();
+    }
     if cleaned == path || validate_path(&cleaned).is_ok() {
         return cleaned;
     }
