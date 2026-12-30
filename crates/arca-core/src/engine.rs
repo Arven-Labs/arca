@@ -2821,7 +2821,7 @@ fn remove_created_dirs(created: &[PathBuf]) {
     #[cfg(all(test, unix))]
     run_created_dirs_hooks(created);
     let mut ordered: Vec<&Path> = created.iter().map(PathBuf::as_path).collect();
-    ordered.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    ordered.sort_by_key(|p| p.components().count());
     for path in ordered {
         if path.as_os_str().is_empty() {
             continue;
