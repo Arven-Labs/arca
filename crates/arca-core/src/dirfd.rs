@@ -358,7 +358,7 @@ mod imp {
             let Component::Normal(component) = part else {
                 return Err(io::ErrorKind::InvalidInput.into());
             };
-            fd = match openat(&fd, component, WALK.union(OFlags::NOFOLLOW), Mode::empty()) {
+            fd = match openat(&fd, component, WALK, Mode::empty()) {
                 Ok(next) => next,
                 Err(e) if e == Errno::LOOP || e == Errno::NOTDIR => {
                     return Err(io::ErrorKind::NotADirectory.into())
