@@ -4054,6 +4054,72 @@ mod tests {
         assert_eq!(b.engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
     }
 
+    /// O `.foreign` vale para um `Engine` novo (o Warden cria um por ciclo): pendente ou
+    /// reconhecida, a época mais nova já anotada não é baixada de novo; um id novo continua
+    /// sendo lido e volta a bloquear (P-56 (2)).
+    #[tokio::test]
+    async fn a_new_engine_does_not_download_again_a_foreign_manifest_noted_in_the_file() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let (_a, b, _base) = synced(&tmp, &remote, true).await;
+        let newer = header_of_epoch(2, b"rotacao");
+        remote.put(&newer.0, &newer.1).await.unwrap();
+        b.engine.pull(&remote).await.unwrap();
+        assert_eq!(b.engine.foreign_epochs().await, Ok(vec![at(2, &newer)]));
+
+        let next_engine = || {
+            Engine::new(b.local.clone(), keys(), "b")
+                .unwrap()
+                .with_state(state_of(&tmp, "b"))
+                .with_pull_start(StartAt::Zero)
+        };
+
+        // pendente gravada no `.foreign` por um `Engine` anterior
+        let probe = Probe::new(remote.clone());
+        let report = next_engine().pull(&probe).await.unwrap();
+        assert!(
+            !probe.gets.lock().unwrap().contains(&newer.0),
+            "pendente baixada de novo: {:?}",
+            probe.gets.lock().unwrap()
+        );
+        assert!(report.foreign_epochs.is_empty(), "{report:?}");
+        assert_eq!(
+            next_engine().foreign_epochs().await,
+            Ok(vec![at(2, &newer)])
+        );
+
+        // reconhecida, também não é baixada de novo e fica fora de `foreign_epochs`
+        b.engine
+            .acknowledge_foreign(&[at(2, &newer)])
+            .await
+            .unwrap();
+        assert_eq!(next_engine().foreign_epochs().await, Ok(vec![]));
+        let probe = Probe::new(remote.clone());
+        let report = next_engine().pull(&probe).await.unwrap();
+        assert!(
+            !probe.gets.lock().unwrap().contains(&newer.0),
+            "reconhecida baixada de novo: {:?}",
+            probe.gets.lock().unwrap()
+        );
+        assert!(report.foreign_epochs.is_empty(), "{report:?}");
+
+        // id novo da mesma época continua sendo lido e volta a bloquear
+        let later = header_of_epoch(2, b"depois");
+        remote.put(&later.0, &later.1).await.unwrap();
+        let probe = Probe::new(remote.clone());
+        let report = next_engine().pull(&probe).await.unwrap();
+        assert!(
+            probe.gets.lock().unwrap().contains(&later.0),
+            "id novo não foi lido: {:?}",
+            probe.gets.lock().unwrap()
+        );
+        assert_eq!(report.foreign_epochs, vec![at(2, &later)]);
+        assert_eq!(
+            next_engine().foreign_epochs().await,
+            Ok(vec![at(2, &later)])
+        );
+    }
+
     #[tokio::test]
     async fn the_pending_clears_by_itself_when_the_device_reaches_the_epoch() {
         let tmp = TempDir::new();
