@@ -179,7 +179,7 @@ impl ForeignAcks {
         self.entries
             .iter()
             .chain(self.pending.iter())
-            .filter(|(epoch, _)| *epoch > mine)
+            .filter(|(epoch, _)| *epoch >= mine)
             .map(|(_, hash)| ObjectId {
                 kind: ObjectKind::Manifest,
                 hash: hash.0,
