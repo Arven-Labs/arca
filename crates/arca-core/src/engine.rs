@@ -971,7 +971,8 @@ impl<S: BlobStore> Engine<S> {
     /// então cada rodada tem alguma chance de chegar à época nova (o Warden cria um `Engine` por
     /// ciclo). O mesmo `Engine` lembra, em memória e com teto, o que julgou e o que viu de outra
     /// época, inclusive numa rodada que aborta; entre `Engine`s, com
-    /// `with_state`, só os de época **antiga** são lembrados (`<estado>.seen`, P-55). Com
+    /// `with_state`, os de época **antiga** são lembrados em `<estado>.seen` (P-55) e os de
+    /// época maior (reconhecidos ou pendentes) em `<estado>.foreign` (P-56 (2)). Com
     /// `k` manifests cabendo no orçamento (`k >= 1`) e `n` na lista, a chance por rodada de um
     /// `Engine` novo é cerca de `k / n`, e um backend hostil que controla a ordem e o tamanho da
     /// lista pode torná-la arbitrariamente pequena.
@@ -996,6 +997,15 @@ impl<S: BlobStore> Engine<S> {
     /// pendência e o `Engine` sem `with_state`. Falha ao gravar o arquivo é ignorada. Manifest
     /// forjado, malformado e de época mais nova não entram.
     ///
+    /// **Época mais nova já anotada no `.foreign` (P-56 (2)):** o `pull` lê o `<estado>.foreign`
+    /// (com `with_state`; sem ele, a memória deste `Engine`) antes da rodada e pula, nas duas
+    /// fases, os ids de época **maior** que a das chaves já reconhecidos ou pendentes; eles não
+    /// são baixados nem aparecem em `foreign_epochs` do relatório (continuam bloqueando via
+    /// `foreign_epochs()`). Um id novo da mesma época, ou um par de época `<=` a das chaves,
+    /// segue sendo lido e classificado. Se a leitura do `.foreign` falhar, o conjunto de pulos
+    /// fica vazio e a rodada segue como antes (na rodada `Ok`, o `note_foreign` do fim devolve o
+    /// erro do arquivo).
+    ///
     /// **Época mais nova numa rodada que aborta (P-56):** a que foi lida antes do erro vira
     /// pendência como numa rodada `Ok` (e, como nela, as pendências de época até a da chave
     /// saem). Se a recusa vem antes da leitura dela (num blob, por exemplo), o aparelho não fica
@@ -1019,8 +1029,17 @@ impl<S: BlobStore> Engine<S> {
             Some(state) => run(move || Ok(OldSeen::load(&state))).await?,
             None => OldSeen::new(MAX_OLD),
         };
+        // o que o `.foreign` já anota de época maior não é baixado de novo (P-56 (2)); se a
+        // leitura falhar, o conjunto fica vazio e a rodada segue como antes (quem devolve o
+        // erro do arquivo numa rodada `Ok` é o `note_foreign` no fim)
+        let known_foreign: HashSet<ObjectId> = match self.load_acks().await {
+            Ok(acks) => acks.known_above(mine).into_iter().collect(),
+            Err(_) => HashSet::new(),
+        };
         let known = |id: &ObjectId| {
-            old.is_older(id, mine) || self.foreign_seen.lock().unwrap().contains(id)
+            old.is_older(id, mine)
+                || self.foreign_seen.lock().unwrap().contains(id)
+                || known_foreign.contains(id)
         };
         let classify = |bytes: &[u8]| match Header::decode(bytes) {
             Ok((header, _)) if header.key_epoch == mine => {

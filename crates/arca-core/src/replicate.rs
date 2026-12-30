@@ -141,10 +141,11 @@ pub struct ReplicateReport {
     /// Em ordem `(época, hash)`. Os bytes lidos na fase de gravação gastam o teto de bytes da
     /// rodada (P-45). O `replicate` cru e o `Engine::push` não classificam (`classify_foreign` é
     /// falso no push) e deixam isto vazio. No `Engine::pull`, um já lembrado não volta a aparecer:
-    /// pelo mesmo `Engine` e, se de época antiga e com `with_state`, por um novo (P-55). Um antigo
-    /// lido numa rodada que abortou é lembrado **sem ter aparecido em relatório nenhum** (P-56);
-    /// o de época mais nova também, pelo mesmo `Engine`, e quem precisa saber dele lê
-    /// `Engine::foreign_epochs`, não o relatório.
+    /// pelo mesmo `Engine`; com `with_state`, por um novo também — o de época antiga pelo
+    /// `<estado>.seen` (P-55) e o de época mais nova já anotado no `<estado>.foreign` (reconhecido
+    /// ou pendente, P-56 (2)). Um antigo lido numa rodada que abortou é lembrado **sem ter
+    /// aparecido em relatório nenhum** (P-56); o de época mais nova também, pelo mesmo `Engine`,
+    /// e quem precisa saber dele lê `Engine::foreign_epochs`, não o relatório.
     pub foreign_epochs: Vec<ForeignEpoch>,
 }
 
@@ -649,10 +650,12 @@ fn stop_at_limit(report: &mut ReplicateReport, kind: ObjectKind, limit: Limit) {
 /// da lista pode torná-la arbitrariamente pequena. Num `Engine` que dura, o `judged` e o `known`
 /// tiram da lista o que já foi lido, então a leitura avança, mas só até os tetos deles
 /// (`MAX_SEEN` cada um). Com `with_state`, os de época antiga também saem da lista de um `Engine`
-/// novo (`<estado>.seen`, P-55).
+/// novo (`<estado>.seen`, P-55), e os de época maior já anotados no `<estado>.foreign`
+/// (reconhecidos ou pendentes) saem pelo `known` (P-56 (2)).
 ///
 /// O `known` do `Engine::pull` só recebe uma época estrangeira se `epoch <= mine`, ou se já foi
-/// reconhecida, ou se coube nas 256 pendências; fora disso ela é lida de novo, e gasta orçamento,
+/// reconhecida, ou se coube nas 256 pendências (no mesmo `Engine`, ou num novo com `with_state`
+/// pelo `<estado>.foreign`, P-56 (2)); fora disso ela é lida de novo, e gasta orçamento,
 /// a cada rodada. O que a gravação deste `Engine` pôs em `budget.rejected` sai da lista, até o
 /// teto do cache. Malformado e próprio (aceito ou forjado) vão para `budget.judged`. Objeto que
 /// falha na leitura não entra em nenhum e não conta bytes; o que falha no hash conta os bytes
