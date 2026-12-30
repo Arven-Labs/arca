@@ -435,7 +435,7 @@ pub(crate) fn remove_orphan_temporaries(
                     } else {
                         format!("{prefix}/{name}")
                     };
-                    if rel.len() + 2 <= MAX_PATH_BYTES {
+                    if rel.len() + 2 < MAX_PATH_BYTES {
                         stack.push(rel);
                     }
                 }
