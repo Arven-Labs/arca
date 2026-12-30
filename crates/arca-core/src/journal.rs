@@ -1472,6 +1472,124 @@ mod tests {
         assert!(deep.exists());
     }
 
+    /// P-44 (5): a pasta não-UTF-8 não é descida (o temporário dentro fica), e a irmã em UTF-8
+    /// segue varrida. O limite é o comportamento observável: um `to_string_lossy` no lugar do
+    /// `to_str` também deixa o temporário de dentro (a pasta com U+FFFD não abre e é pulada).
+    #[cfg(unix)]
+    #[test]
+    fn recover_does_not_descend_into_a_non_utf8_folder() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        let estranha = OsStr::from_bytes(b"pasta\xff");
+        fs::create_dir_all(root.join(estranha)).unwrap();
+        fs::create_dir_all(root.join("ok")).unwrap();
+        let inside = root.join(estranha).join(".tmp-0123456789abcdef");
+        let normal = root.join("ok/.tmp-fedcba9876543210");
+        fs::write(&inside, b"sobra").unwrap();
+        fs::write(&normal, b"sobra").unwrap();
+
+        assert_eq!(
+            recover_all(std::slice::from_ref(&root)),
+            Ok(RootRecovery::default())
+        );
+
+        assert_eq!(fs::read(&inside).unwrap(), b"sobra");
+        assert!(!normal.exists());
+    }
+
+    /// P-44 (5): o critério de descida é `rel.len() + 2 <= MAX_PATH_BYTES`: uma pasta com
+    /// `rel.len() + 2 == MAX_PATH_BYTES` é visitada (o temporário dentro sai) e uma com
+    /// `rel.len() + 2 == MAX_PATH_BYTES + 1` não é (o temporário fica). O caminho absoluto passa
+    /// de `PATH_MAX` (a raiz é acrescentada aos 4094/4095 bytes relativos), então criar e
+    /// conferir usa `Folder` (por descritor, um componente por `openat`), não `fs::` por caminho.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn recover_descends_a_folder_at_the_path_limit_and_not_one_byte_past() {
+        fn folder_of_len(n: usize) -> String {
+            let mut s = String::new();
+            while s.len() < n {
+                if !s.is_empty() {
+                    s.push('/');
+                }
+                let take = (n - s.len()).min(254);
+                s.push_str(&"a".repeat(take));
+            }
+            assert_eq!(s.len(), n);
+            s
+        }
+        let at_limit = folder_of_len(MAX_PATH_BYTES - 2);
+        let over_limit = folder_of_len(MAX_PATH_BYTES - 1);
+        assert_eq!(at_limit.len() + 2, MAX_PATH_BYTES);
+        assert_eq!(over_limit.len() + 2, MAX_PATH_BYTES + 1);
+
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        fs::create_dir_all(&root).unwrap();
+        let mut created = Vec::new();
+        for rel in [&at_limit, &over_limit] {
+            let folder = Folder::create_beneath(&root, Path::new(rel), &mut created).unwrap();
+            folder
+                .write_atomic(".tmp-0123456789abcdef", b"sobra")
+                .unwrap();
+        }
+
+        assert_eq!(
+            recover_all(std::slice::from_ref(&root)),
+            Ok(RootRecovery::default())
+        );
+
+        let removed = Folder::open_beneath(&root, Path::new(&at_limit)).unwrap();
+        assert_eq!(
+            removed.stat(".tmp-0123456789abcdef").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let kept = Folder::open_beneath(&root, Path::new(&over_limit)).unwrap();
+        assert!(kept.stat(".tmp-0123456789abcdef").unwrap().is_file);
+    }
+
+    /// P-44 (5): erro de varredura numa raiz para a varredura das raízes seguintes (o `?` do
+    /// laço de `recover_all`): a primeira raiz com pasta ilegível devolve `Io(PermissionDenied)`
+    /// e o temporário da segunda raiz fica; devolvida a permissão, a chamada seguinte varre as
+    /// duas. A ordem varredura → `Journal::remove` é do teste
+    /// `kept_survives_a_failed_sweep_and_is_reported_on_retry`.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_sweep_of_one_root_leaves_the_next_root_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let first = dir.path().join("primeira");
+        let second = dir.path().join("segunda");
+        fs::create_dir_all(first.join("bloqueada")).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let blocked = first.join("bloqueada/.tmp-0123456789abcdef");
+        let next = second.join(".tmp-fedcba9876543210");
+        fs::write(&blocked, b"sobra").unwrap();
+        fs::write(&next, b"sobra").unwrap();
+        fs::set_permissions(first.join("bloqueada"), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(first.join("bloqueada")).is_ok() {
+            // rodando como root: a permissão não barra a abertura, o teste não prova nada
+            fs::set_permissions(first.join("bloqueada"), fs::Permissions::from_mode(0o700))
+                .unwrap();
+            return;
+        }
+        let roots = [first.clone(), second.clone()];
+
+        let result = recover_all(&roots);
+        fs::set_permissions(first.join("bloqueada"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            result,
+            Err(EngineError::Io(io::ErrorKind::PermissionDenied))
+        );
+        assert!(blocked.exists());
+        assert!(next.exists(), "a segunda raiz não devia ter sido varrida");
+
+        assert_eq!(recover_all(&roots), Ok(RootRecovery::default()));
+        assert!(!blocked.exists());
+        assert!(!next.exists());
+    }
+
     /// P-44 (1) e (5): a varredura roda antes de o diário sair; se falhar, o diário fica com
     /// `kept` e a chamada seguinte reporta o original guardado de novo. Antes da ordem nova, o
     /// erro descartava `kept` e o diário já tinha sido apagado.
