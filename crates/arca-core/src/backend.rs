@@ -51,7 +51,10 @@ impl BlobStore for Backend {
         }
     }
 
-    async fn get_manifests(&self, ids: &[ObjectId]) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+    async fn get_manifests(&self, ids: &[ObjectId]) -> Vec<Result<Option<Vec<u8>>, StoreError>>
+    where
+        Self: Sync,
+    {
         #[cfg(feature = "hub")]
         if let Backend::Hub(hub) = self {
             return hub.get_manifests(ids).await;

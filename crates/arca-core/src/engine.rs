@@ -11780,4 +11780,68 @@ mod tests {
             "o cache do Engine novo segue sem os manifests do velho"
         );
     }
+
+    struct BatchSpy {
+        inner: DiskStore,
+        batches: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl BlobStore for BatchSpy {
+        async fn put(&self, id: &ObjectId, bytes: &[u8]) -> Result<(), StoreError> {
+            self.inner.put(id, bytes).await
+        }
+
+        async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
+            self.inner.get(id).await
+        }
+
+        fn manifest_batch_limit(&self) -> usize {
+            32
+        }
+
+        async fn get_manifests(
+            &self,
+            ids: &[ObjectId],
+        ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+            self.batches.lock().unwrap().push(ids.len());
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                out.push(self.inner.get(id).await);
+            }
+            out
+        }
+
+        async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
+            self.inner.has(id).await
+        }
+
+        async fn list(&self, kind: ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
+            self.inner.list(kind).await
+        }
+
+        async fn delete(&self, id: &ObjectId) -> Result<(), StoreError> {
+            self.inner.delete(id).await
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    #[tokio::test]
+    async fn heads_reads_the_manifests_through_get_manifests_in_batches() {
+        let h = hist().await;
+        let disk = DiskStore::open(h.rig.store_dir()).unwrap();
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let spy = BatchSpy {
+            inner: disk,
+            batches: Arc::clone(&batches),
+        };
+        let eng = Engine::new(spy, keys(1), "reader").unwrap();
+
+        let heads = eng.heads().await.unwrap();
+
+        assert_eq!(heads.tips.len(), 1);
+        assert_eq!(*batches.lock().unwrap(), vec![2]);
+    }
 }

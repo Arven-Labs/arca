@@ -35,8 +35,8 @@ pub struct Reply {
 }
 
 /// Quantos bytes de corpo vale a pena ler para este pedido: o teto do `kind` num `PUT` de
-/// objeto, e `0` para todo o resto (inclusive alvo inválido). O chamador recusa com `413`
-/// antes de ler o corpo.
+/// objeto, o teto do lote num `POST /arca/v1/manifests/batch`, e `0` para todo o resto
+/// (inclusive alvo inválido). O chamador recusa com `413` antes de ler o corpo.
 pub fn body_limit(method: &str, target: &str) -> u64 {
     match (method, route(target)) {
         ("PUT", Route::Object(Ok(id))) => max_object_bytes(id.kind),
