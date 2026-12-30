@@ -141,7 +141,7 @@ impl DiskStore {
                         Ok(()) => removed += 1,
                         // sumiu entre a listagem e o `unlink` (o `put` concluiu): nada a apagar
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e),
+                        Err(_) => {}
                     }
                 }
             }
