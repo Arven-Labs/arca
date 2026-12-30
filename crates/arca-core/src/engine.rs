@@ -667,11 +667,6 @@ impl<S: BlobStore + Sync> Engine<S> {
         let batch = self.store.manifest_batch_limit().clamp(1, MAX_BATCH_IDS);
         for chunk in ids.chunks(batch) {
             let results = self.store.get_manifests(chunk).await;
-            if results.len() != chunk.len() {
-                return Err(EngineError::Store(StoreError::Unavailable(
-                    io::ErrorKind::Other,
-                )));
-            }
             for (id, result) in chunk.iter().zip(results) {
                 match self.classify_manifest_bytes(id, result) {
                     Ok(Read::Opened(manifest)) => {
