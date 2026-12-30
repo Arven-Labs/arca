@@ -2,6 +2,14 @@
 
 Mais recente no topo.
 
+### 2026-12-30 — Sessão 260 (individual, P-56 (1): `.seen` gravado antes do erro do `.foreign` na rodada `Ok`; arca#1007)
+
+- **Pedido**: o dono delegou escolher e seguir a próxima frente de código segura e valiosa do PENDING/ROADMAP do arca que não dependa de decisão dele ("o dono não quer decidir nada manualmente agora"). A IA escolheu o restante do P-56 (1), sem decisão do dono, e apresentou plano curto antes do teste vermelho.
+- **Feito**: `crates/arca-core/src/engine.rs` (`Engine::pull`): o resultado de `note_foreign` agora fica em `foreign`, `note_old` roda em seguida e só então `foreign?` devolve o erro (a ordem anterior saía no `?` e pulava o `.seen`); docstrings de `pull` e `note_old` atualizadas. `crates/arca-core/src/replicate.rs`: teste `a_round_that_cannot_save_the_foreign_file_still_records_the_old_ones_it_read` (`.foreign` corrompido + época antiga lida → `Err(CorruptState)`, `.seen` com época 0 e `Engine` novo não baixa o antigo de novo). `project/PENDING.md` P-56 (1) registra a correção e o limite do ramo de gravação sem teste próprio.
+- **Rodada vermelha**: `906ea14` (Rust 52673396140) falhou só no teste novo (`replicate.rs:5221`, `left: None`, `right: Some([0])`, 994 passaram). **Verde**: `fb4a8f4` — Rust 52674144712, Gateway image 52674144687, CI Private Files 52674144805; o commit seguinte só ajusta docstrings/registro.
+- **Revisão**: `adversarial-reviewer` em `fb4a8f4` (`/tmp/opencode/arca-p56-seen/adversarial-reviewer.md`): sem crítico nem importante; S1 (docstring do teste vizinho roubada pelo novo) e S2 (docstring do teste novo dizia "cannot save" para o cenário de leitura corrompida) aplicadas no commit de docstrings; S3 (corpo/registro) neste commit. Sem `security-auditor`: mudança só de ordem de cache local, sem criptografia/validação/segredo. **Mutações**: não rodadas por análise do revisor — reverter a ordem é o próprio commit vermelho `906ea14`, e sumir com o `foreign?` cai nas duas asserções `Err(CorruptState)` do teste novo e no teste vizinho; sem pivô/ramo novo que peça mutação extra.
+- **Não verificado**: o ramo de gravação de `note_foreign` falhando na rodada `Ok` não tem teste próprio (coberto pelo mesmo `Err` adiado, por leitura); o mesmo `Engine` numa segunda chamada não está no teste (por leitura, `OldSeen::load` roda no início de cada `pull`); nada compilado/testado na VM (só `rustfmt --check`); CI só roda Linux. Seguem no P-56: rodada cancelada, `.seen` cheio, `Engine` sem `with_state` e itens 3–7.
+
 ### 2026-12-30 — Sessão 259 (individual, P-54: teste do binário para as chaves públicas de ordem pequena; arca#1006)
 
 - **Pedido**: "Segue a recomendação: siga com a sessão individual de ~10 min que fecha o teste faltante do P-54 no binário real (`crates/arca-gateway/tests/binary_config.rs` + lista de `token.rs:35`), caracterização sem mudança de produção; 1 teste, 1 PR e CI, com o fluxo normal."
