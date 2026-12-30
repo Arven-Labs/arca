@@ -441,7 +441,7 @@ pub(crate) fn remove_orphan_temporaries(
         let folder = match open_in_chain(root, &base, &prefix, &mut chain) {
             Ok(folder) => folder,
             Err(OpenError::NotAFolder) => continue,
-            Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => break,
             Err(OpenError::Io(e)) => return Err(io_error(e)),
         };
         let listed = match folder.list() {
