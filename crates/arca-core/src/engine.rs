@@ -2889,7 +2889,9 @@ fn open_journals(
         if let Err(e) = result {
             // só os diários que este `apply` criou; o de outro dono não é tocado
             made.iter().for_each(|r| Journal::remove(r));
-            remove_created_dirs(&created);
+            created.iter().for_each(|r| {
+                let _ = fs::remove_dir(r);
+            });
             return Err(e);
         }
     }
