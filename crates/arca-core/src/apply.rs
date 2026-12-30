@@ -503,7 +503,7 @@ pub(crate) fn remove_created_dir(path: &Path, created: &[PathBuf]) {
         .parent()
         .filter(|p| !p.as_os_str().is_empty() && *p != Path::new("/"))
     {
-        if created.iter().any(|c| c.as_path() == parent) {
+        if created.iter().any(|c| c.as_path() == path) {
             top = parent;
         } else {
             break;
