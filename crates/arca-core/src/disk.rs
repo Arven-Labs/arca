@@ -10,6 +10,32 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+/// Só nos testes: ponto do laço de `sweep_orphans_at` observado pela costura. O laço roda em
+/// `spawn_blocking`, então a costura é global e cada teste filtra pelo caminho da sua pasta.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SweepStep {
+    BeforeMetadata,
+    BeforeRemove,
+}
+
+#[cfg(test)]
+type SweepHook = Box<dyn FnMut(SweepStep, &Path) + Send>;
+
+#[cfg(test)]
+static SWEEP_HOOKS: std::sync::Mutex<Vec<(usize, SweepHook)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+static NEXT_SWEEP_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn run_sweep_hook(step: SweepStep, path: &Path) {
+    let mut hooks = SWEEP_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, hook) in hooks.iter_mut() {
+        hook(step, path);
+    }
+}
+
 /// Cópia local dos objetos, sempre presente (ADR 0007).
 #[derive(Debug, Clone)]
 pub struct DiskStore {
@@ -96,6 +122,8 @@ impl DiskStore {
                     if !name.to_str().is_some_and(crate::apply::is_temp_name) {
                         continue;
                     }
+                    #[cfg(test)]
+                    run_sweep_hook(SweepStep::BeforeMetadata, &entry.path());
                     // `DirEntry::metadata` também não segue link.
                     let modified = match entry.metadata().and_then(|m| m.modified()) {
                         Ok(modified) => modified,
@@ -107,6 +135,8 @@ impl DiskStore {
                     if !now.duration_since(modified).is_ok_and(|age| age >= min_age) {
                         continue;
                     }
+                    #[cfg(test)]
+                    run_sweep_hook(SweepStep::BeforeRemove, &entry.path());
                     match fs::remove_file(entry.path()) {
                         Ok(()) => removed += 1,
                         // sumiu entre a listagem e o `unlink` (o `put` concluiu): nada a apagar
@@ -979,6 +1009,30 @@ mod tests {
     const HOUR: Duration = Duration::from_secs(3600);
     const FRESH: &str = ".tmp-ffffffffffffffff";
 
+    struct SweepHookGuard(usize);
+
+    impl Drop for SweepHookGuard {
+        fn drop(&mut self) {
+            SWEEP_HOOKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(id, _)| *id != self.0);
+        }
+    }
+
+    #[must_use]
+    fn install_sweep_hook<F>(hook: F) -> SweepHookGuard
+    where
+        F: FnMut(SweepStep, &Path) + Send + 'static,
+    {
+        let id = NEXT_SWEEP_HOOK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SWEEP_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, Box::new(hook)));
+        SweepHookGuard(id)
+    }
+
     /// Instante fixo para os testes de idade (sem o relógio de verdade).
     fn t0() -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)
@@ -1137,6 +1191,224 @@ mod tests {
 
         assert_eq!(s.sweep_orphans(HOUR).await, Ok(1));
         assert_eq!(names(&blob), [FRESH]);
+    }
+
+    #[tokio::test]
+    async fn sweep_skips_a_temporary_that_disappears_before_metadata_and_removes_the_next_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        let manifest = s.root().join("manifest");
+        let orphan = blob.join(ORPHAN);
+        let next = manifest.join(ORPHAN);
+        std::fs::write(&orphan, b"x").unwrap();
+        std::fs::write(&next, b"x").unwrap();
+        set_mtime(&orphan, t0());
+        set_mtime(&next, t0());
+        // premissas: os dois órfãos existem antes da varredura
+        assert!(orphan.exists());
+        assert!(next.exists());
+
+        let target = orphan.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let _hook = install_sweep_hook(move |step, path| {
+            if step == SweepStep::BeforeMetadata && path == target.as_path() {
+                assert!(path.exists());
+                std::fs::remove_file(path).unwrap();
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        // o `metadata` do primeiro dá `NotFound` e é pulado; o de `manifest` é apagado
+        let result = s.sweep_orphans_at(t0(), Duration::ZERO).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(result, Ok(1));
+        assert!(names(&blob).is_empty());
+        assert!(names(&manifest).is_empty());
+    }
+
+    #[tokio::test]
+    async fn sweep_skips_a_temporary_that_disappears_before_removal_and_removes_the_next_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        let manifest = s.root().join("manifest");
+        let orphan = blob.join(ORPHAN);
+        let next = manifest.join(ORPHAN);
+        std::fs::write(&orphan, b"x").unwrap();
+        std::fs::write(&next, b"x").unwrap();
+        set_mtime(&orphan, t0());
+        set_mtime(&next, t0());
+        // premissa: o órfão de `blob` existe e tem idade legível
+        assert!(orphan.exists());
+
+        let target = orphan.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let _hook = install_sweep_hook(move |step, path| {
+            if step == SweepStep::BeforeRemove && path == target.as_path() {
+                assert!(path.exists());
+                std::fs::remove_file(path).unwrap();
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        // o `unlink` do primeiro dá `NotFound` e é pulado; o de `manifest` é apagado
+        let result = s.sweep_orphans_at(t0(), Duration::ZERO).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(result, Ok(1));
+        assert!(names(&blob).is_empty());
+        assert!(names(&manifest).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sweep_stops_at_the_first_metadata_error_and_leaves_the_other_orphan_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        let first = blob.join(ORPHAN);
+        let second = blob.join(FRESH);
+        std::fs::write(&first, b"x").unwrap();
+        std::fs::write(&second, b"x").unwrap();
+        set_mtime(&first, t0() - 2 * HOUR);
+        set_mtime(&second, t0() - 2 * HOUR);
+        std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let can_stat = std::fs::metadata(&first).is_ok();
+        std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if can_stat {
+            // rodando como root: permissão não nega o `stat`, o teste não prova nada
+            return;
+        }
+
+        let dir = blob.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let _hook = install_sweep_hook(move |step, path| {
+            if step == SweepStep::BeforeMetadata && path.parent() == Some(dir.as_path()) {
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // nega o `stat` do primeiro: `metadata` devolve `PermissionDenied`
+                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o400)).unwrap();
+                } else if n == 1 {
+                    // se a varredura ignorasse o erro e continuasse, o 2º voltaria a ser legível
+                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+                }
+            }
+        });
+
+        let result = s.sweep_orphans_at(t0(), HOUR).await;
+        std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            result,
+            Err(StoreError::Unavailable(ErrorKind::PermissionDenied))
+        );
+        // o 2º órfão ficou ao lado: a varredura parou no primeiro erro
+        assert_eq!(names(&blob), [ORPHAN, FRESH]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sweep_stops_at_the_first_removal_error_and_leaves_the_other_orphan_alone() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        let first = blob.join(ORPHAN);
+        let second = blob.join(FRESH);
+        std::fs::write(&first, b"x").unwrap();
+        std::fs::write(&second, b"x").unwrap();
+        set_mtime(&first, t0() - 2 * HOUR);
+        set_mtime(&second, t0() - 2 * HOUR);
+        // premissa: os dois órfãos existem e são arquivos com idade legível
+        assert!(first.is_file() && second.is_file());
+
+        let dir = blob.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let swapped: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let seen = calls.clone();
+        let swapped_hook = swapped.clone();
+        let _hook = install_sweep_hook(move |step, path| {
+            if step == SweepStep::BeforeRemove && path.parent() == Some(dir.as_path()) {
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // troca o arquivo por uma pasta: `remove_file` devolve `IsADirectory`
+                    std::fs::remove_file(path).unwrap();
+                    std::fs::create_dir(path).unwrap();
+                    *swapped_hook.lock().unwrap() = Some(path.to_path_buf());
+                }
+            }
+        });
+
+        let result = s.sweep_orphans_at(t0(), HOUR).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            result,
+            Err(StoreError::Unavailable(ErrorKind::IsADirectory))
+        );
+        let replaced = swapped.lock().unwrap().clone().unwrap();
+        assert!(replaced.is_dir());
+        // o 2º órfão ficou ao lado: a varredura parou no primeiro erro
+        assert_eq!(names(&blob), [ORPHAN, FRESH]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sweep_follows_blob_and_manifest_folders_that_are_symlinks() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        let manifest = s.root().join("manifest");
+        let real_blob = tmp.path().join("real-blob");
+        let real_manifest = tmp.path().join("real-manifest");
+        std::fs::create_dir(&real_blob).unwrap();
+        std::fs::create_dir(&real_manifest).unwrap();
+        std::fs::remove_dir(&blob).unwrap();
+        std::fs::remove_dir(&manifest).unwrap();
+        std::os::unix::fs::symlink(&real_blob, &blob).unwrap();
+        std::os::unix::fs::symlink(&real_manifest, &manifest).unwrap();
+        std::fs::write(real_blob.join(ORPHAN), b"x").unwrap();
+        std::fs::write(real_manifest.join(ORPHAN), b"x").unwrap();
+        set_mtime(&real_blob.join(ORPHAN), t0());
+        set_mtime(&real_manifest.join(ORPHAN), t0());
+        // premissas: as duas pastas são links e os órfãos existem no destino
+        assert!(std::fs::symlink_metadata(&blob)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(std::fs::symlink_metadata(&manifest)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(real_blob.join(ORPHAN).exists());
+        assert!(real_manifest.join(ORPHAN).exists());
+
+        assert_eq!(s.sweep_orphans_at(t0(), Duration::ZERO).await, Ok(2));
+        assert!(names(&real_blob).is_empty());
+        assert!(names(&real_manifest).is_empty());
+        // o link em si não é removido
+        assert!(std::fs::symlink_metadata(&blob)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(std::fs::symlink_metadata(&manifest)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     #[tokio::test]
