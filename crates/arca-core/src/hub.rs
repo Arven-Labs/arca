@@ -499,9 +499,6 @@ fn decode_hex_lower(text: &str) -> Option<Vec<u8>> {
         _ => None,
     };
     let bytes = text.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
-        return None;
-    }
     let (pairs, _) = bytes.as_chunks::<2>();
     let mut out = Vec::with_capacity(pairs.len());
     for &[hi, lo] in pairs {
