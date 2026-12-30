@@ -353,7 +353,11 @@ mod imp {
         let (Some(name), Some(parent)) = (relative.file_name(), relative.parent()) else {
             return Err(io::ErrorKind::InvalidInput.into());
         };
-        let mut fd = open_path_walking(base)?;
+        let mut fd = match open_base(base) {
+            Ok(fd) => fd,
+            Err(OpenError::Io(e)) => return Err(e),
+            Err(OpenError::NotAFolder) => return Err(io::ErrorKind::NotADirectory.into()),
+        };
         for part in parent.components() {
             let Component::Normal(component) = part else {
                 return Err(io::ErrorKind::InvalidInput.into());
