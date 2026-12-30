@@ -446,7 +446,7 @@ pub(crate) fn remove_orphan_temporaries(
         };
         let listed = match folder.list() {
             Ok(listed) => listed,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
             Err(e) => return Err(io_error(e)),
         };
         for entry in listed {
