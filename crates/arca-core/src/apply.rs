@@ -9,7 +9,7 @@
 //!    esperado, relê o novo (`.arca-new-<n>`) para provar que ainda é o do manifest e o põe no
 //!    lugar. Qualquer falha desfaz o diário (`Undo`) ao contrário.
 
-use crate::dirfd::{Folder, FolderLock, OpenError};
+use crate::dirfd::{remove_dir_beneath, Folder, FolderLock, OpenError};
 use crate::disk::create_private_dir;
 use crate::engine::EngineError;
 use crate::manifest::{FileEntry, Hash32};
@@ -485,11 +485,60 @@ pub(crate) fn is_temp_name(name: &str) -> bool {
     hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Remove a pasta vazia `path`, criada pelo `apply`, sem seguir link em nenhum componente de
+/// `created`: sobe até a pasta mais alta da corrente que também está em `created` e abre o
+/// primeiro ancestral fora dela (a base, que pode ter link no caminho, escolhido por quem
+/// configurou a raiz); o resto desce com `remove_dir_beneath`, com `O_NOFOLLOW` nos
+/// componentes criados (P-45: um ancestral trocado por link faz a pasta ficar, não apaga fora).
+/// Erros são ignorados: pasta que a pessoa encheu, sumiu ou trocaram por link continua onde
+/// está. Limite: grafias misturadas do mesmo ancestral (absoluto contra relativo, `./`) não são
+/// reconhecidas como iguais, como em `check_disjoint`.
+pub(crate) fn remove_created_dir(path: &Path, created: &[PathBuf]) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    let mut top = path;
+    while let Some(parent) = top.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if created.iter().any(|c| c.as_path() == parent) {
+            top = parent;
+        } else {
+            break;
+        }
+    }
+    let Some(base) = top.parent() else { return };
+    let relative = if base.as_os_str().is_empty() {
+        path
+    } else {
+        match path.strip_prefix(base) {
+            Ok(relative) => relative,
+            Err(_) => return,
+        }
+    };
+    let base = if base.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        base
+    };
+    let _ = remove_dir_beneath(base, relative);
+}
+
 /// Desfaz o diário ao contrário, sem parar em erro. Um original que não pôde voltar (o destino
 /// foi recriado no meio-tempo, ou a pasta não deixa) **nunca sobrescreve nada**: fica onde
 /// está (`.arca-old-<n>`) e o caminho dele é devolvido.
 pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
     let mut kept = Vec::new();
+    // as pastas criadas que o log conhece: a descida da raiz e dos ancestrais do `stage` para
+    // no primeiro ancestral fora deste conjunto (P-45); as de dentro da raiz não entram (têm o
+    // ramo próprio abaixo e são muitas)
+    let created: Vec<PathBuf> = log
+        .iter()
+        .filter_map(|step| match step {
+            Undo::RemoveDir { root, path } if path == root || !path.starts_with(root) => {
+                Some(path.clone())
+            }
+            _ => None,
+        })
+        .collect();
     for step in log.into_iter().rev() {
         match step {
             Undo::RemoveFile { root, path } => {
@@ -500,17 +549,17 @@ pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
             Undo::RemoveDir { root, path } => {
                 // uma pasta de dentro da raiz sai pela pasta-pai aberta sem seguir link; se ela
                 // não abre, a pasta fica (não cai no caminho absoluto, que seguiria o link). A
-                // raiz (que `open_parent` recusa) e as de cima, criadas por caminho, saem por
-                // caminho; `path` é sempre montado a partir de `root` por `stage`/`place_into`.
-                let inside_root = path != root && path.starts_with(&root);
-                match (open_parent(&root, &path), name_of(&path)) {
-                    (Ok(Some(folder)), Ok(name)) if path != root => {
+                // raiz (que `open_parent` recusa) e as de cima, criadas por `stage`, saem por
+                // `remove_created_dir` (`path` é montado a partir de `root` por
+                // `stage`/`place_into`).
+                if path != root && path.starts_with(&root) {
+                    if let (Ok(Some(folder)), Ok(name)) =
+                        (open_parent(&root, &path), name_of(&path))
+                    {
                         let _ = folder.rmdir(name);
                     }
-                    _ if inside_root => {}
-                    _ => {
-                        let _ = fs::remove_dir(&path);
-                    }
+                } else {
+                    remove_created_dir(&path, &created);
                 }
             }
             Undo::RenameBack { root, aside, orig } => {
