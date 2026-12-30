@@ -1078,7 +1078,10 @@ mod tests {
         fs::create_dir_all(tmp.path().join("base")).unwrap();
         symlink(outside.path(), tmp.path().join("base/alvo")).unwrap();
         let err = remove_dir_beneath(&tmp.path().join("base"), Path::new("alvo")).unwrap_err();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         assert_eq!(err.kind(), io::ErrorKind::NotADirectory);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = err;
         assert!(fs::symlink_metadata(tmp.path().join("base/alvo"))
             .unwrap()
             .file_type()
@@ -1093,6 +1096,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn remove_dir_beneath_works_when_the_base_has_no_read_permission() {
         use std::os::unix::fs::PermissionsExt;

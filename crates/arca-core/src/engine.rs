@@ -2810,7 +2810,9 @@ struct Journals {
 
 /// Remove, sem seguir link em nenhum componente criado, as pastas que o `apply` criou
 /// (`created`: a raiz primeiro, depois os ancestrais), da mais funda para a mais rasa — um
-/// ancestral comum a duas raízes só sai depois das duas. A base é o primeiro ancestral que não
+/// ancestral comum a duas raízes só sai depois das duas (limite: grafias misturadas do mesmo
+/// ancestral, absoluto contra relativo ou `./`, não são reconhecidas, como em `check_disjoint`).
+/// A base é o primeiro ancestral que não
 /// estava em `created` — ele pode ter link no caminho, escolhido por quem configurou a raiz —
 /// e a descida até a pasta usa `remove_dir_beneath`, com `O_NOFOLLOW` nos componentes criados
 /// (P-45: um ancestral trocado por link faz a pasta ficar, não apaga fora). Erros são
@@ -8242,7 +8244,9 @@ mod tests {
     }
 
     /// Controle positivo do ramo de erro de `open_journals`: sem troca de link, as pastas e o
-    /// diário criados para a primeira raiz saem quando a segunda raiz falha.
+    /// diário criados para a primeira raiz saem quando a segunda raiz falha; o gancho exige
+    /// que a pasta existisse antes da limpeza.
+    #[cfg(unix)]
     #[test]
     fn open_journals_failure_removes_the_created_folders_of_the_first_root() {
         let tmp = TempDir::new();
@@ -8251,15 +8255,31 @@ mod tests {
         let blocker = tmp.path().join("arquivo");
         fs::write(&blocker, b"x").unwrap();
         let bad = blocker.join("sub");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<PathBuf>>));
+        let hook_seen = seen.clone();
+        let hook_root = root.clone();
+        let _hook = install_created_dirs_hook(move |created| {
+            if created.contains(&hook_root) {
+                assert!(fs::symlink_metadata(&hook_root)
+                    .unwrap()
+                    .file_type()
+                    .is_dir());
+                *hook_seen.lock().unwrap() = Some(created.to_vec());
+            }
+        });
         let group = ApplyGroup::new(2).unwrap();
         let result = open_journals(&[root.clone(), bad], &[], &group, &mut Vec::new());
+        let seen = seen.lock().unwrap().clone().expect("gancho não rodou");
         assert!(result.is_err());
+        assert!(seen.contains(&root));
         assert!(!Journal::exists(&root));
         assert!(!top.exists(), "sobrou {:?}", tree_dirs(tmp.path()));
     }
 
     /// Raiz relativa: `open_journals` não guarda o caminho vazio como pasta criada, e a
-    /// limpeza tira a raiz e os ancestrais relativos (o pai de topo é `""`, que vira `.`).
+    /// limpeza tira a raiz e os ancestrais relativos (o pai de topo é `""`, que vira `.`);
+    /// o gancho exige que a pasta existisse antes da limpeza e que `created` não tenha `""`.
+    #[cfg(unix)]
     #[test]
     fn open_journals_cleanup_removes_created_folders_for_a_relative_root() {
         let unique = format!(
@@ -8275,19 +8295,37 @@ mod tests {
         let blocker = PathBuf::from(format!("{unique}-arquivo"));
         fs::write(&blocker, b"x").unwrap();
         let bad = blocker.join("sub");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<PathBuf>>));
+        let hook_seen = seen.clone();
+        let hook_root = root.clone();
+        let _hook = install_created_dirs_hook(move |created| {
+            if created.contains(&hook_root) {
+                assert!(fs::symlink_metadata(&hook_root)
+                    .unwrap()
+                    .file_type()
+                    .is_dir());
+                assert!(created.iter().all(|p| !p.as_os_str().is_empty()));
+                *hook_seen.lock().unwrap() = Some(created.to_vec());
+            }
+        });
         let group = ApplyGroup::new(2).unwrap();
         let result = open_journals(&[root.clone(), bad], &[], &group, &mut Vec::new());
+        let seen = seen.lock().unwrap().clone();
         let top_exists = fs::symlink_metadata(&top).is_ok();
         let journal_exists = Journal::exists(&root);
         let _ = fs::remove_dir_all(&top);
         let _ = fs::remove_file(&blocker);
         assert!(result.is_err());
+        let seen = seen.expect("gancho não rodou");
+        assert!(seen.contains(&root));
         assert!(!journal_exists);
         assert!(!top_exists, "sobrou a pasta relativa criada");
     }
 
     /// Ancestral comum a duas raízes criado pelo `apply`: a limpeza mais funda primeiro tira
-    /// as duas raízes e depois o ancestral vazio; a terceira raiz falha em `open_journals`.
+    /// as duas raízes e depois o ancestral vazio; a terceira raiz falha em `open_journals`; o
+    /// gancho exige as três pastas criadas antes da limpeza.
+    #[cfg(unix)]
     #[test]
     fn open_journals_cleanup_removes_a_shared_ancestor_after_its_children() {
         let tmp = TempDir::new();
@@ -8297,9 +8335,33 @@ mod tests {
         let blocker = tmp.path().join("arquivo");
         fs::write(&blocker, b"x").unwrap();
         let bad = blocker.join("sub");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<PathBuf>>));
+        let hook_seen = seen.clone();
+        let hook_vault = vault.clone();
+        let hook_shared = shared.clone();
+        let _hook = install_created_dirs_hook(move |created| {
+            if created.contains(&hook_vault) {
+                assert!(fs::symlink_metadata(&hook_shared)
+                    .unwrap()
+                    .file_type()
+                    .is_dir());
+                assert!(fs::symlink_metadata(&hook_vault)
+                    .unwrap()
+                    .file_type()
+                    .is_dir());
+                *hook_seen.lock().unwrap() = Some(created.to_vec());
+            }
+        });
         let group = ApplyGroup::new(3).unwrap();
-        let result = open_journals(&[vault, config, bad], &[], &group, &mut Vec::new());
+        let result = open_journals(
+            &[vault.clone(), config.clone(), bad],
+            &[],
+            &group,
+            &mut Vec::new(),
+        );
+        let seen = seen.lock().unwrap().clone().expect("gancho não rodou");
         assert!(result.is_err());
+        assert!(seen.contains(&vault) && seen.contains(&config));
         assert!(!shared.exists(), "sobrou {:?}", tree_dirs(tmp.path()));
     }
 
