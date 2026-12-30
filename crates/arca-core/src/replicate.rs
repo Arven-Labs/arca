@@ -3388,11 +3388,13 @@ mod tests {
         assert!(written.is_empty(), "{written:?}");
     }
 
-    /// Sem `with_state` não há arquivo onde gravar o `.seen`, mas o mesmo `Engine` ainda lembra
-    /// os antigos na memória (`foreign_seen`, teto `MAX_SEEN`); só um `Engine` novo relê (teste
-    /// vizinho). É limite estrutural do `Engine` sem estado, não bug (P-56 (1)).
+    /// Sem `with_state` não há arquivo onde gravar o `.seen`: o mesmo `Engine` lembra os antigos
+    /// na memória (`foreign_seen`, teto `MAX_SEEN` — o teto não é exercitado aqui) enquanto o id
+    /// não sai dela; um `Engine` novo relê
+    /// (`without_a_state_file_nothing_is_written_and_a_new_engine_reads_it_again`). É limite
+    /// estrutural do `Engine` sem estado, não bug (P-56 (1)).
     #[tokio::test]
-    async fn without_state_the_same_engine_remembers_the_old_manifests_it_read() {
+    async fn without_state_the_same_engine_remembers_the_old_manifest_it_read() {
         let tmp = TempDir::new();
         let remote = disk(&tmp, "remoto");
         let local = disk(&tmp, "pc-store");
