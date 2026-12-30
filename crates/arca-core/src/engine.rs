@@ -763,7 +763,9 @@ impl<S: BlobStore> Engine<S> {
     /// nada. Guarda os 256 mais recentes (passou, sai o mais antigo, que bloqueia de novo se
     /// ainda existir). Também tira do que está pendente (P-47b). Sem `with_state` o
     /// reconhecimento vale só na memória deste `Engine` e é herdado pelo `Engine` novo do
-    /// `begin_epoch`. Estado ocupado por outra operação: `Busy`.
+    /// `begin_epoch`. **Passe só pares que `foreign_epochs()` devolveu:** a época gravada é
+    /// confiada ao `pull`, que pula sem baixar o id de época maior que a das chaves (P-56 (2));
+    /// um par com a época errada esconderia esse objeto. Estado ocupado por outra operação: `Busy`.
     pub async fn acknowledge_foreign(
         &self,
         acknowledged: &[ForeignEpoch],
@@ -1002,10 +1004,10 @@ impl<S: BlobStore> Engine<S> {
     /// fases, os ids de época **maior** que a das chaves já reconhecidos ou pendentes; eles não
     /// são baixados nem aparecem em `foreign_epochs` do relatório (os pendentes continuam
     /// bloqueando via `foreign_epochs()`; os reconhecidos seguem ignorados). Um id novo da mesma
-    /// época, ou um par de época `<=` a das chaves,
-    /// segue sendo lido e classificado. Se a leitura do `.foreign` falhar, o conjunto de pulos
-    /// fica vazio e a rodada segue como antes (na rodada `Ok`, o `note_foreign` do fim devolve o
-    /// erro do arquivo).
+    /// época segue sendo lido e classificado; um par de época `<=` à das chaves não entra neste
+    /// pulo (pode ainda ser pulado pelo `.seen` ou pelos caches em memória). Se a leitura do
+    /// `.foreign` falhar, o conjunto de pulos fica vazio e a rodada segue como antes (na rodada
+    /// `Ok`, o `note_foreign` do fim devolve o erro do arquivo).
     ///
     /// **Época mais nova numa rodada que aborta (P-56):** a que foi lida antes do erro vira
     /// pendência como numa rodada `Ok` (e, como nela, as pendências de época até a da chave

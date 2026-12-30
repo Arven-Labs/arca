@@ -4164,6 +4164,46 @@ mod tests {
         assert_eq!(repaired.foreign_epochs().await, Ok(vec![]));
     }
 
+    /// Depois de re-parear com a chave da época 2, a pendência `(2, id)` do `.foreign` não pode
+    /// esconder o manifest real da época 2: o `pull` o baixa, aceita e grava (P-56 (2)).
+    #[tokio::test]
+    async fn after_re_pairing_the_pending_newer_epoch_is_downloaded_and_accepted() {
+        let tmp = TempDir::new();
+        let remote = disk(&tmp, "remoto");
+        let local = disk(&tmp, "pc-store");
+        let state = state_of(&tmp, "pc");
+        let keys2 = EpochKeys::derive(&VaultKey::from_bytes([4u8; 32]), 2);
+        let sealed = sample_manifest(2).seal(&keys2).unwrap();
+        let sealed = (sealed.id, sealed.bytes);
+        remote.put(&sealed.0, &sealed.1).await.unwrap();
+
+        // chave velha anota a época 2 como pendência no `.foreign`
+        let old = Engine::new(local.clone(), keys(), "pc")
+            .unwrap()
+            .with_state(state.clone());
+        old.pull(&remote).await.unwrap();
+        assert_eq!(old.foreign_epochs().await, Ok(vec![at(2, &sealed)]));
+        assert!(!local.has(&sealed.0).await.unwrap());
+
+        // re-pareado para a época 2: o manifest da própria época é baixado e aceito
+        let probe = Probe::new(remote.clone());
+        let fresh = Engine::new(local.clone(), keys2, "pc")
+            .unwrap()
+            .with_state(state)
+            .with_pull_start(StartAt::Zero);
+        let report = fresh.pull(&probe).await.unwrap();
+        assert!(
+            probe.gets.lock().unwrap().contains(&sealed.0),
+            "{:?}",
+            probe.gets.lock().unwrap()
+        );
+        assert_eq!(local.has(&sealed.0).await, Ok(true));
+        assert_eq!(report.copied, 1);
+        assert!(report.forged.is_empty() && report.foreign_epochs.is_empty());
+        assert_eq!(fresh.foreign_epochs().await, Ok(vec![]));
+        assert_eq!(fresh.heads().await.unwrap().tips[0].id, sealed.0);
+    }
+
     #[tokio::test]
     async fn pull_is_busy_while_another_process_holds_the_state_and_writes_nothing() {
         let tmp = TempDir::new();
