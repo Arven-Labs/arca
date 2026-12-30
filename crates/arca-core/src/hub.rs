@@ -459,7 +459,7 @@ impl HubStore {
 fn stops_fallback(error: &StoreError) -> bool {
     match error {
         StoreError::Unavailable(io::ErrorKind::InvalidData) => false,
-        StoreError::QuotaExceeded | StoreError::Unavailable(_) => true,
+        StoreError::QuotaExceeded | StoreError::Unavailable(io::ErrorKind::Other) => true,
         StoreError::Corrupt | StoreError::IdMismatch | StoreError::AccountGone => false,
     }
 }
