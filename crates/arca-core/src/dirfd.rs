@@ -344,9 +344,34 @@ mod imp {
     }
 
     /// Remove a pasta vazia `relative` sob `base` sem seguir link em nenhum componente de
-    /// `relative`: `base` (escolhida por quem chama) pode ter link no caminho, e cada
-    /// componente depois dela é aberto com `O_NOFOLLOW`; o último nome sai por
+    /// `relative`: `base` (escolhida por quem chama) pode ter link no caminho e não precisa
+    /// ser legível (`O_PATH` no Linux/Android, como em `remove_root_dir`); cada componente
+    /// depois dela é aberto com `O_PATH|O_NOFOLLOW`, e o último nome sai por
     /// `unlinkat(AT_REMOVEDIR)`, que também não segue link.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn remove_dir_beneath(base: &Path, relative: &Path) -> io::Result<()> {
+        let (Some(name), Some(parent)) = (relative.file_name(), relative.parent()) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let mut fd = open_path_walking(base)?;
+        for part in parent.components() {
+            let Component::Normal(component) = part else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            fd = match openat(&fd, component, WALK.union(OFlags::NOFOLLOW), Mode::empty()) {
+                Ok(next) => next,
+                Err(e) if e == Errno::LOOP || e == Errno::NOTDIR => {
+                    return Err(io::ErrorKind::NotADirectory.into())
+                }
+                Err(e) => return Err(e.into()),
+            };
+        }
+        unlinkat(&fd, name, AtFlags::REMOVEDIR).map_err(Into::into)
+    }
+
+    /// Demais Unix (sem `O_PATH`): abre `base` por caminho, como antes, e desce `relative`
+    /// sem seguir link (`Folder::open_beneath`).
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     pub(crate) fn remove_dir_beneath(base: &Path, relative: &Path) -> io::Result<()> {
         let (Some(name), Some(parent)) = (relative.file_name(), relative.parent()) else {
             return Err(io::ErrorKind::InvalidInput.into());

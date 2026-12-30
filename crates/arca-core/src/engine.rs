@@ -2809,17 +2809,23 @@ struct Journals {
 }
 
 /// Remove, sem seguir link em nenhum componente criado, as pastas que o `apply` criou
-/// (`created`: a raiz primeiro, depois os ancestrais). A base é o primeiro ancestral que não
+/// (`created`: a raiz primeiro, depois os ancestrais), da mais funda para a mais rasa — um
+/// ancestral comum a duas raízes só sai depois das duas. A base é o primeiro ancestral que não
 /// estava em `created` — ele pode ter link no caminho, escolhido por quem configurou a raiz —
-/// e a descida até a pasta usa `Folder::open_beneath`, com `O_NOFOLLOW` nos componentes
-/// criados (P-45: um ancestral trocado por link faz a pasta ficar, não apaga fora). Erros são
+/// e a descida até a pasta usa `remove_dir_beneath`, com `O_NOFOLLOW` nos componentes criados
+/// (P-45: um ancestral trocado por link faz a pasta ficar, não apaga fora). Erros são
 /// ignorados: pasta que a pessoa encheu, sumiu ou trocaram por link continua onde está.
 fn remove_created_dirs(created: &[PathBuf]) {
     #[cfg(all(test, unix))]
     run_created_dirs_hooks(created);
-    for path in created {
-        let mut top = path.as_path();
-        while let Some(parent) = top.parent() {
+    let mut ordered: Vec<&Path> = created.iter().map(PathBuf::as_path).collect();
+    ordered.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+    for path in ordered {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        let mut top = path;
+        while let Some(parent) = top.parent().filter(|p| !p.as_os_str().is_empty()) {
             if created.iter().any(|c| c.as_path() == parent) {
                 top = parent;
             } else {
@@ -2828,7 +2834,7 @@ fn remove_created_dirs(created: &[PathBuf]) {
         }
         let Some(base) = top.parent() else { continue };
         let relative = if base.as_os_str().is_empty() {
-            path.as_path()
+            path
         } else {
             match path.strip_prefix(base) {
                 Ok(relative) => relative,
@@ -2859,7 +2865,9 @@ fn open_journals(
             if fs::symlink_metadata(root).is_err() {
                 // cada pasta que vai faltar, da folha para cima: a falha as tira nessa ordem
                 let mut dir = Some(root.as_path());
-                while let Some(d) = dir.filter(|d| fs::symlink_metadata(d).is_err()) {
+                while let Some(d) =
+                    dir.filter(|d| !d.as_os_str().is_empty() && fs::symlink_metadata(d).is_err())
+                {
                     created.push(d.to_path_buf());
                     dir = d.parent();
                 }
