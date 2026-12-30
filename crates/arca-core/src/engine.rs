@@ -2851,8 +2851,8 @@ fn open_journals(
 }
 
 /// Só nos testes: ponto observável de `mark_committed` antes de gravar o diário de cada raiz;
-/// devolver `Err` faz o `mark` falhar naquela raiz. Filtra pelo caminho da raiz (testes em
-/// paralelo) e o `Drop` do guard tira o gancho.
+/// devolver `Err` faz o `mark` falhar naquela raiz. O hook recebe todas as raízes e deve filtrar
+/// pelo caminho (testes em paralelo); o `Drop` do guard tira o gancho.
 #[cfg(test)]
 type MarkHook = Box<dyn FnMut(&Path) -> Result<(), EngineError> + Send>;
 
@@ -2861,6 +2861,52 @@ static MARK_HOOKS: Mutex<Vec<(usize, MarkHook)>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
 static NEXT_MARK_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Só nos testes: ponto observável no início de `rollback`, antes do `undo_all` (para provar a
+/// ordem "rebaixar o diário antes de desfazer").
+#[cfg(test)]
+type RollbackHook = Box<dyn FnMut() + Send>;
+
+#[cfg(test)]
+static ROLLBACK_HOOKS: Mutex<Vec<(usize, RollbackHook)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+static NEXT_ROLLBACK_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+struct RollbackHookGuard(usize);
+
+#[cfg(test)]
+impl Drop for RollbackHookGuard {
+    fn drop(&mut self) {
+        ROLLBACK_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != self.0);
+    }
+}
+
+#[cfg(test)]
+#[must_use]
+fn install_rollback_hook<F>(hook: F) -> RollbackHookGuard
+where
+    F: FnMut() + Send + 'static,
+{
+    let id = NEXT_ROLLBACK_HOOK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ROLLBACK_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((id, Box::new(hook)));
+    RollbackHookGuard(id)
+}
+
+#[cfg(test)]
+fn run_rollback_hooks() {
+    let mut hooks = ROLLBACK_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, hook) in hooks.iter_mut() {
+        hook();
+    }
+}
 
 #[cfg(test)]
 struct MarkHookGuard(usize);
@@ -2968,6 +3014,8 @@ async fn abandon(log: Vec<Undo>, error: EngineError, journals: Journals) -> Engi
 /// Desfaz o diário e devolve o erro que causou a volta.
 /// Se algum original não pôde voltar (o destino foi recriado), o erro passa a ser `OriginalKept`.
 async fn rollback(log: Vec<Undo>, error: EngineError) -> EngineError {
+    #[cfg(test)]
+    run_rollback_hooks();
     match tokio::task::spawn_blocking(move || undo_all(log)).await {
         Ok(kept) if !kept.is_empty() => EngineError::OriginalKept,
         _ => error,
@@ -7932,50 +7980,68 @@ mod tests {
         assert_eq!(after, expected);
     }
 
-    /// P-46 6: a fiação do `apply` — `mark_committed` grava `committed` na primeira raiz e falha
-    /// na segunda; antes do desfazer, `demote_committed` tem de voltar a primeira para `open`.
+    /// P-46 6: a fiação do `apply` — `mark_committed` grava `committed` no vault e no config e
+    /// falha no secret; **antes** de `rollback`/`undo_all`, `demote_committed` tem de voltar as
+    /// duas raízes já marcadas para `open` (o gancho de rollback lê as fases nesse instante).
     /// O erro é `Io(Other)` para o `abandon` tratá-lo como queda de tarefa e manter os diários no
     /// disco (com outro erro ele os apagaria, e a fase não daria para observar).
     #[tokio::test]
-    async fn apply_demotes_a_marked_root_when_marking_the_next_root_fails() {
+    async fn apply_demotes_marked_roots_before_undoing_when_marking_a_later_root_fails() {
         let rig = Rig::new();
         let vault = rig.dir("vault");
         let config = rig.dir("config");
+        let secret = rig.dir("secret");
         write(&vault, "a.md", b"1");
         write(&config, "c.toml", b"1");
+        write(&secret, "s.json", b"1");
         let roots = Roots {
             vault: Some(vault.clone()),
             config: Some(config.clone()),
-            secret: None,
+            secret: Some(secret.clone()),
         };
         let eng = rig.engine("pc");
         let (v1, ..) = created(eng.snapshot(&roots, 1).await.unwrap());
         write(&vault, "a.md", b"2");
         write(&config, "c.toml", b"2");
+        write(&secret, "s.json", b"2");
         let (v2, ..) = created(eng.snapshot(&roots, 2).await.unwrap());
         // o `apply` roda nas pastas vivas, que precisam estar no estado de v1
         write(&vault, "a.md", b"1");
         write(&config, "c.toml", b"1");
+        write(&secret, "s.json", b"1");
 
-        let failing = config.clone();
-        let _hook = install_mark_hook(move |root| {
+        let failing = secret.clone();
+        let _mark = install_mark_hook(move |root| {
             if root == failing.as_path() {
                 Err(EngineError::Io(io::ErrorKind::Other))
             } else {
                 Ok(())
             }
         });
+        let phases = Arc::new(Mutex::new(Vec::new()));
+        let seen = phases.clone();
+        let watched = [vault.clone(), config.clone(), secret.clone()];
+        let _rollback = install_rollback_hook(move || {
+            let now: Vec<Phase> = watched
+                .iter()
+                .map(|root| Journal::load(root).unwrap().unwrap().phase)
+                .collect();
+            seen.lock().unwrap().push(now);
+        });
 
         let error = eng.apply(Some(&v1), &v2, &roots).await.unwrap_err();
         assert_eq!(error, EngineError::Io(io::ErrorKind::Other));
-        // o desfazer em memória rodou nos dois lados
+        // no início do rollback as três já eram `open` (as duas marcadas foram rebaixadas antes)
+        assert_eq!(*phases.lock().unwrap(), vec![vec![Phase::Open; 3]]);
+        // o desfazer em memória rodou nos três lados
         assert_eq!(fs::read(vault.join("a.md")).unwrap(), b"1");
         assert_eq!(fs::read(config.join("c.toml")).unwrap(), b"1");
-        // os diários ficaram (erro de "tarefa morta") e a primeira raiz voltou para `open`
-        for root in [vault.as_path(), config.as_path()] {
+        assert_eq!(fs::read(secret.join("s.json")).unwrap(), b"1");
+        // os diários ficaram (erro de "tarefa morta") e o `apply` ainda não os removeu
+        for root in [vault.as_path(), config.as_path(), secret.as_path()] {
             let journal = Journal::load(root).unwrap().unwrap();
             assert_eq!(journal.phase, Phase::Open);
-            assert_eq!(journal.peers, Some(2));
+            assert_eq!(journal.peers, Some(3));
         }
     }
 
