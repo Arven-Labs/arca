@@ -1020,6 +1020,7 @@ mod tests {
         }
     }
 
+    #[must_use]
     fn install_sweep_hook<F>(hook: F) -> SweepHookGuard
     where
         F: FnMut(SweepStep, &Path) + Send + 'static,
@@ -1318,7 +1319,7 @@ mod tests {
         assert_eq!(names(&blob), [ORPHAN, FRESH]);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn sweep_stops_at_the_first_removal_error_and_leaves_the_other_orphan_alone() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1382,6 +1383,8 @@ mod tests {
         std::os::unix::fs::symlink(&real_manifest, &manifest).unwrap();
         std::fs::write(real_blob.join(ORPHAN), b"x").unwrap();
         std::fs::write(real_manifest.join(ORPHAN), b"x").unwrap();
+        set_mtime(&real_blob.join(ORPHAN), t0());
+        set_mtime(&real_manifest.join(ORPHAN), t0());
         // premissas: as duas pastas são links e os órfãos existem no destino
         assert!(std::fs::symlink_metadata(&blob)
             .unwrap()
@@ -1394,7 +1397,7 @@ mod tests {
         assert!(real_blob.join(ORPHAN).exists());
         assert!(real_manifest.join(ORPHAN).exists());
 
-        assert_eq!(s.sweep_orphans(Duration::ZERO).await, Ok(2));
+        assert_eq!(s.sweep_orphans_at(t0(), Duration::ZERO).await, Ok(2));
         assert!(names(&real_blob).is_empty());
         assert!(names(&real_manifest).is_empty());
         // o link em si não é removido
