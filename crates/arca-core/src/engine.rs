@@ -2045,10 +2045,6 @@ impl<S: BlobStore + Sync> Engine<S> {
         let (log, result) = with_log(log, move |log| {
             commit(log, &all)?;
             let marks = mark_committed(&marked, &all, &group);
-            if marks.is_err() {
-                // o marcador `committed` não pode ficar no disco enquanto o desfazer corre (P-46 6)
-                demote_committed(&marked);
-            }
             marks
         })
         .await;
@@ -2998,6 +2994,7 @@ fn close_apply(planned: &[Planned], roots: &[PathBuf]) {
 async fn abandon(log: Vec<Undo>, error: EngineError, journals: Journals) -> EngineError {
     let died = error == EngineError::Io(io::ErrorKind::Other);
     let error = rollback(log, error).await;
+    demote_committed(&journals.roots);
     if !died {
         let _ = tokio::task::spawn_blocking(move || {
             journals.roots.iter().for_each(|r| Journal::remove(r));
