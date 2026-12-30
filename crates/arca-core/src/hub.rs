@@ -2094,10 +2094,11 @@ mod tests {
         store.put(&a, &a_bytes).await.unwrap();
         store.put(&b, &b_bytes).await.unwrap();
         let before = hub.seen().len();
-        let mut state = hub.state.lock().unwrap();
-        state.force_sequence.push_back((404, None));
-        state.force_status = Some(403);
-        drop(state);
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.force_sequence.push_back((404, None));
+            state.force_status = Some(403);
+        }
 
         let got = store.get_manifests(&[a, b]).await;
 
