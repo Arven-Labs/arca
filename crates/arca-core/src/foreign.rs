@@ -146,7 +146,7 @@ impl ForeignAcks {
         if self.entries.len() > MAX_ACKS {
             let extra = self.entries.len() - MAX_ACKS;
             for removed in self.entries.drain(..extra) {
-                self.acknowledged.remove(&removed);
+                let _ = removed;
             }
         }
     }
