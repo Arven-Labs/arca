@@ -10,7 +10,9 @@ use crate::apply::{
     undo_all, Item, Kind, Planned, Undo,
 };
 use crate::crypto::{open, seal, EpochKeys, VaultKey};
-use crate::dirfd::{create_root_dir, remove_root_dir, Folder, FolderLock, OpenError};
+use crate::dirfd::{
+    create_root_dir, remove_dir_beneath, remove_root_dir, Folder, FolderLock, OpenError,
+};
 use crate::disk::{create_private_dir, write_atomic};
 use crate::envelope::Header;
 use crate::error::Error;
@@ -2806,6 +2808,50 @@ struct Journals {
     created: Vec<PathBuf>,
 }
 
+/// Remove, sem seguir link em nenhum componente criado, as pastas que o `apply` criou
+/// (`created`: a raiz primeiro, depois os ancestrais), da mais funda para a mais rasa — um
+/// ancestral comum a duas raízes só sai depois das duas (limite: grafias misturadas do mesmo
+/// ancestral, absoluto contra relativo ou `./`, não são reconhecidas, como em `check_disjoint`).
+/// A base é o primeiro ancestral que não estava em `created` — ele pode ter link no caminho,
+/// escolhido por quem configurou a raiz —
+/// e a descida até a pasta usa `remove_dir_beneath`, com `O_NOFOLLOW` nos componentes criados
+/// (P-45: um ancestral trocado por link faz a pasta ficar, não apaga fora). Erros são
+/// ignorados: pasta que a pessoa encheu, sumiu ou trocaram por link continua onde está.
+fn remove_created_dirs(created: &[PathBuf]) {
+    #[cfg(all(test, unix))]
+    run_created_dirs_hooks(created);
+    let mut ordered: Vec<&Path> = created.iter().map(PathBuf::as_path).collect();
+    ordered.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for path in ordered {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        let mut top = path;
+        while let Some(parent) = top.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if created.iter().any(|c| c.as_path() == parent) {
+                top = parent;
+            } else {
+                break;
+            }
+        }
+        let Some(base) = top.parent() else { continue };
+        let relative = if base.as_os_str().is_empty() {
+            path
+        } else {
+            match path.strip_prefix(base) {
+                Ok(relative) => relative,
+                Err(_) => continue,
+            }
+        };
+        let base = if base.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            base
+        };
+        let _ = remove_dir_beneath(base, relative);
+    }
+}
+
 /// Grava o diário `open` de cada raiz (criando a raiz, privada, se ela ainda não existe) e
 /// devolve as raízes criadas. Se algum falhar, nenhum diário fica e as raízes criadas saem.
 fn open_journals(
@@ -2821,7 +2867,9 @@ fn open_journals(
             if fs::symlink_metadata(root).is_err() {
                 // cada pasta que vai faltar, da folha para cima: a falha as tira nessa ordem
                 let mut dir = Some(root.as_path());
-                while let Some(d) = dir.filter(|d| fs::symlink_metadata(d).is_err()) {
+                while let Some(d) =
+                    dir.filter(|d| !d.as_os_str().is_empty() && fs::symlink_metadata(d).is_err())
+                {
                     created.push(d.to_path_buf());
                     dir = d.parent();
                 }
@@ -2841,13 +2889,59 @@ fn open_journals(
         if let Err(e) = result {
             // só os diários que este `apply` criou; o de outro dono não é tocado
             made.iter().for_each(|r| Journal::remove(r));
-            created.iter().for_each(|r| {
-                let _ = fs::remove_dir(r);
-            });
+            remove_created_dirs(&created);
             return Err(e);
         }
     }
     Ok(created)
+}
+
+/// Só nos testes: ponto observável no início de `remove_created_dirs`, antes de apagar as
+/// pastas que o `apply` criou; recebe a lista criada para o teste filtrar pela sua pasta
+/// temporária (testes em paralelo). O `Drop` do guard tira o gancho.
+#[cfg(all(test, unix))]
+type CreatedDirsHook = Box<dyn FnMut(&[PathBuf]) + Send>;
+
+#[cfg(all(test, unix))]
+static CREATED_DIRS_HOOKS: Mutex<Vec<(usize, CreatedDirsHook)>> = Mutex::new(Vec::new());
+
+#[cfg(all(test, unix))]
+static NEXT_CREATED_DIRS_HOOK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(all(test, unix))]
+struct CreatedDirsHookGuard(usize);
+
+#[cfg(all(test, unix))]
+impl Drop for CreatedDirsHookGuard {
+    fn drop(&mut self) {
+        CREATED_DIRS_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != self.0);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[must_use]
+fn install_created_dirs_hook<F>(hook: F) -> CreatedDirsHookGuard
+where
+    F: FnMut(&[PathBuf]) + Send + 'static,
+{
+    let id = NEXT_CREATED_DIRS_HOOK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    CREATED_DIRS_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((id, Box::new(hook)));
+    CreatedDirsHookGuard(id)
+}
+
+#[cfg(all(test, unix))]
+fn run_created_dirs_hooks(created: &[PathBuf]) {
+    let mut hooks = CREATED_DIRS_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, hook) in hooks.iter_mut() {
+        hook(created);
+    }
 }
 
 /// Só nos testes: ponto observável de `mark_committed` antes de gravar o diário de cada raiz;
@@ -3001,10 +3095,8 @@ async fn abandon(log: Vec<Undo>, error: EngineError, journals: Journals) -> Engi
     if !died {
         let _ = tokio::task::spawn_blocking(move || {
             journals.roots.iter().for_each(|r| Journal::remove(r));
-            // raiz que o `apply` criou: sai de novo se ficou vazia (`remove_dir` não apaga o resto)
-            journals.created.iter().for_each(|r| {
-                let _ = fs::remove_dir(r);
-            });
+            // raiz que o `apply` criou: sai de novo se ficou vazia (não apaga o resto)
+            remove_created_dirs(&journals.created);
         })
         .await;
     }
@@ -8067,6 +8159,210 @@ mod tests {
         let root = top.join("p2").join("raiz");
         assert!(eng.apply(None, &h.v2, &vault_only(&root)).await.is_err());
         assert!(!top.exists(), "sobrou {:?}", tree_dirs(h.rig.tmp.path()));
+    }
+
+    /// P-45: a limpeza do `open_journals` quando uma raiz seguinte falha não pode seguir um
+    /// link que trocou um ancestral criado: a pasta de fora (com a mesma estrutura `p2/raiz`)
+    /// fica intacta. O gancho roda no início de `remove_created_dirs`, depois de o diário da
+    /// primeira raiz já ter sido removido.
+    #[cfg(unix)]
+    #[test]
+    fn open_journals_cleanup_does_not_remove_an_ancestor_through_a_swapped_symlink() {
+        let tmp = TempDir::new();
+        let top = tmp.path().join("p1");
+        let root = top.join("p2").join("raiz");
+        let blocker = tmp.path().join("arquivo");
+        fs::write(&blocker, b"x").unwrap();
+        let bad = blocker.join("sub");
+        let outside = tmp.path().join("fora");
+        fs::create_dir_all(outside.join("p2").join("raiz")).unwrap();
+        let moved = tmp.path().join("p1-original");
+        let target_root = root.clone();
+        let hook_top = top.clone();
+        let hook_outside = outside.clone();
+        let hook_moved = moved.clone();
+        let _hook = install_created_dirs_hook(move |created| {
+            if created.contains(&target_root)
+                && fs::symlink_metadata(&hook_top).is_ok_and(|m| m.file_type().is_dir())
+            {
+                fs::rename(&hook_top, &hook_moved).unwrap();
+                std::os::unix::fs::symlink(&hook_outside, &hook_top).unwrap();
+            }
+        });
+        let group = ApplyGroup::new(2).unwrap();
+        let result = open_journals(&[root, bad], &[], &group, &mut Vec::new());
+        assert!(result.is_err());
+        assert!(fs::symlink_metadata(&top).unwrap().file_type().is_symlink());
+        assert!(moved.join("p2").join("raiz").is_dir());
+        assert!(outside.join("p2").join("raiz").is_dir());
+        assert!(outside.join("p2").is_dir());
+    }
+
+    /// P-45: o `abandon` de um `apply` que falhou no meio também não pode apagar, pela pasta
+    /// criada, um diretório de fora alcançado por um ancestral trocado por link; a limpeza
+    /// normal das pastas criadas já tem controle no teste vizinho.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_apply_does_not_remove_an_ancestor_through_a_swapped_symlink() {
+        let h = hist().await;
+        let eng = h.rig.engine("pc");
+        let heads = eng.heads().await.unwrap();
+        let blob = heads.tips[0]
+            .manifest
+            .files
+            .iter()
+            .find(|f| f.path == "new.md")
+            .unwrap()
+            .blob;
+        let id = ObjectId {
+            kind: ObjectKind::Blob,
+            hash: blob.0,
+        };
+        fs::remove_file(h.rig.store_dir().join(id.to_string())).unwrap();
+        let top = h.rig.tmp.path().join("p1");
+        let root = top.join("p2").join("raiz");
+        let outside = h.rig.tmp.path().join("fora");
+        fs::create_dir_all(outside.join("p2").join("raiz")).unwrap();
+        let moved = h.rig.tmp.path().join("p1-original");
+        let target_root = root.clone();
+        let hook_top = top.clone();
+        let hook_outside = outside.clone();
+        let hook_moved = moved.clone();
+        let _hook = install_created_dirs_hook(move |created| {
+            if created.contains(&target_root)
+                && fs::symlink_metadata(&hook_top).is_ok_and(|m| m.file_type().is_dir())
+            {
+                fs::rename(&hook_top, &hook_moved).unwrap();
+                std::os::unix::fs::symlink(&hook_outside, &hook_top).unwrap();
+            }
+        });
+        assert!(eng.apply(None, &h.v2, &vault_only(&root)).await.is_err());
+        assert!(fs::symlink_metadata(&top).unwrap().file_type().is_symlink());
+        assert!(moved.join("p2").join("raiz").is_dir());
+        assert!(outside.join("p2").join("raiz").is_dir());
+        assert!(outside.join("p2").is_dir());
+    }
+
+    /// Controle positivo do ramo de erro de `open_journals`: sem troca de link, as pastas e o
+    /// diário criados para a primeira raiz saem quando a segunda raiz falha; o gancho exige
+    /// que a pasta existisse antes da limpeza.
+    #[cfg(unix)]
+    #[test]
+    fn open_journals_failure_removes_the_created_folders_of_the_first_root() {
+        let tmp = TempDir::new();
+        let top = tmp.path().join("p1");
+        let root = top.join("p2").join("raiz");
+        let blocker = tmp.path().join("arquivo");
+        fs::write(&blocker, b"x").unwrap();
+        let bad = blocker.join("sub");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<PathBuf>>));
+        let hook_seen = seen.clone();
+        let hook_root = root.clone();
+        let _hook = install_created_dirs_hook(move |created| {
+            if created.contains(&hook_root) {
+                assert!(fs::symlink_metadata(&hook_root)
+                    .unwrap()
+                    .file_type()
+                    .is_dir());
+                *hook_seen.lock().unwrap() = Some(created.to_vec());
+            }
+        });
+        let group = ApplyGroup::new(2).unwrap();
+        let result = open_journals(&[root.clone(), bad], &[], &group, &mut Vec::new());
+        let seen = seen.lock().unwrap().clone().expect("gancho não rodou");
+        assert!(result.is_err());
+        assert!(seen.contains(&root));
+        assert!(!Journal::exists(&root));
+        assert!(!top.exists(), "sobrou {:?}", tree_dirs(tmp.path()));
+    }
+
+    /// Raiz relativa: `open_journals` não guarda o caminho vazio como pasta criada, e a
+    /// limpeza tira a raiz e os ancestrais relativos (o pai de topo é `""`, que vira `.`);
+    /// o gancho exige que a pasta existisse antes da limpeza e que `created` não tenha `""`.
+    #[cfg(unix)]
+    #[test]
+    fn open_journals_cleanup_removes_created_folders_for_a_relative_root() {
+        let unique = format!(
+            ".arca-p45-rel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let top = PathBuf::from(&unique);
+        let root = top.join("p2").join("raiz");
+        let blocker = PathBuf::from(format!("{unique}-arquivo"));
+        fs::write(&blocker, b"x").unwrap();
+        let bad = blocker.join("sub");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<PathBuf>>));
+        let hook_seen = seen.clone();
+        let hook_root = root.clone();
+        let _hook = install_created_dirs_hook(move |created| {
+            if created.contains(&hook_root) {
+                assert!(fs::symlink_metadata(&hook_root)
+                    .unwrap()
+                    .file_type()
+                    .is_dir());
+                assert!(created.iter().all(|p| !p.as_os_str().is_empty()));
+                *hook_seen.lock().unwrap() = Some(created.to_vec());
+            }
+        });
+        let group = ApplyGroup::new(2).unwrap();
+        let result = open_journals(&[root.clone(), bad], &[], &group, &mut Vec::new());
+        let seen = seen.lock().unwrap().clone();
+        let top_exists = fs::symlink_metadata(&top).is_ok();
+        let journal_exists = Journal::exists(&root);
+        let _ = fs::remove_dir_all(&top);
+        let _ = fs::remove_file(&blocker);
+        assert!(result.is_err());
+        let seen = seen.expect("gancho não rodou");
+        assert!(seen.contains(&root));
+        assert!(!journal_exists);
+        assert!(!top_exists, "sobrou a pasta relativa criada");
+    }
+
+    /// Ancestral comum a duas raízes criado pelo `apply`: a limpeza mais funda primeiro tira
+    /// as duas raízes e depois o ancestral vazio; a terceira raiz falha em `open_journals`; o
+    /// gancho exige as três pastas criadas antes da limpeza.
+    #[cfg(unix)]
+    #[test]
+    fn open_journals_cleanup_removes_a_shared_ancestor_after_its_children() {
+        let tmp = TempDir::new();
+        let shared = tmp.path().join("shared");
+        let vault = shared.join("vault");
+        let config = shared.join("config");
+        let blocker = tmp.path().join("arquivo");
+        fs::write(&blocker, b"x").unwrap();
+        let bad = blocker.join("sub");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<PathBuf>>));
+        let hook_seen = seen.clone();
+        let hook_vault = vault.clone();
+        let hook_shared = shared.clone();
+        let _hook = install_created_dirs_hook(move |created| {
+            if created.contains(&hook_vault) {
+                assert!(fs::symlink_metadata(&hook_shared)
+                    .unwrap()
+                    .file_type()
+                    .is_dir());
+                assert!(fs::symlink_metadata(&hook_vault)
+                    .unwrap()
+                    .file_type()
+                    .is_dir());
+                *hook_seen.lock().unwrap() = Some(created.to_vec());
+            }
+        });
+        let group = ApplyGroup::new(3).unwrap();
+        let result = open_journals(
+            &[vault.clone(), config.clone(), bad],
+            &[],
+            &group,
+            &mut Vec::new(),
+        );
+        let seen = seen.lock().unwrap().clone().expect("gancho não rodou");
+        assert!(result.is_err());
+        assert!(seen.contains(&vault) && seen.contains(&config));
+        assert!(!shared.exists(), "sobrou {:?}", tree_dirs(tmp.path()));
     }
 
     fn tree_dirs(root: &Path) -> Vec<String> {

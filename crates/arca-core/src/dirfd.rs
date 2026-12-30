@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use std::io::{self, Read};
 use std::time::SystemTime;
 
-pub(crate) use imp::{create_root_dir, remove_root_dir, Folder, FolderLock};
+pub(crate) use imp::{create_root_dir, remove_dir_beneath, remove_root_dir, Folder, FolderLock};
 
 /// Conta os `Folder::sync` desta thread, só nos testes: queda de energia não é testável, mas
 /// "o `commit` sincronizou cada pasta" é.
@@ -343,6 +343,46 @@ mod imp {
         std::fs::remove_dir(path)
     }
 
+    /// Remove a pasta vazia `relative` sob `base` sem seguir link em nenhum componente de
+    /// `relative`: `base` (escolhida por quem chama) pode ter link no caminho e não precisa
+    /// ser legível (`O_PATH` no Linux/Android, como em `remove_root_dir`); cada componente
+    /// depois dela é aberto com `O_PATH|O_NOFOLLOW`, e o último nome sai por
+    /// `unlinkat(AT_REMOVEDIR)`, que também não segue link.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn remove_dir_beneath(base: &Path, relative: &Path) -> io::Result<()> {
+        let (Some(name), Some(parent)) = (relative.file_name(), relative.parent()) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let mut fd = open_path_walking(base)?;
+        for part in parent.components() {
+            let Component::Normal(component) = part else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            fd = match openat(&fd, component, WALK.union(OFlags::NOFOLLOW), Mode::empty()) {
+                Ok(next) => next,
+                Err(e) if e == Errno::LOOP || e == Errno::NOTDIR => {
+                    return Err(io::ErrorKind::NotADirectory.into())
+                }
+                Err(e) => return Err(e.into()),
+            };
+        }
+        unlinkat(&fd, name, AtFlags::REMOVEDIR).map_err(Into::into)
+    }
+
+    /// Demais Unix (sem `O_PATH`): abre `base` por caminho, como antes, e desce `relative`
+    /// sem seguir link (`Folder::open_beneath`).
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub(crate) fn remove_dir_beneath(base: &Path, relative: &Path) -> io::Result<()> {
+        let (Some(name), Some(parent)) = (relative.file_name(), relative.parent()) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let folder = Folder::open_beneath(base, parent).map_err(|e| match e {
+            OpenError::NotAFolder => io::Error::from(io::ErrorKind::NotADirectory),
+            OpenError::Io(e) => e,
+        })?;
+        unlinkat(&folder.fd, name, AtFlags::REMOVEDIR).map_err(Into::into)
+    }
+
     /// Uma subpasta de `fd`, sem seguir link.
     fn open_subfolder(fd: &OwnedFd, name: &OsStr) -> Result<OwnedFd, OpenError> {
         super::probe::count_open();
@@ -665,6 +705,11 @@ mod imp {
     /// Fora do Unix remove pelo caminho, como antes.
     pub(crate) fn remove_root_dir(path: &Path) -> io::Result<()> {
         fs::remove_dir(path)
+    }
+
+    /// Fora do Unix remove pelo caminho, como antes: o `Folder` não guarda descritor.
+    pub(crate) fn remove_dir_beneath(base: &Path, relative: &Path) -> io::Result<()> {
+        fs::remove_dir(base.join(relative))
     }
 
     impl FolderLock {
@@ -998,6 +1043,84 @@ mod tests {
         let _ = fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755));
         result.unwrap();
         assert!(fs::symlink_metadata(blocked.join("a")).is_err());
+    }
+
+    #[test]
+    fn remove_dir_beneath_removes_an_empty_folder_under_a_symlinked_base() {
+        let base = TempDir::new();
+        let real = TempDir::new();
+        create_root_dir(&real.path().join("pai/filho")).unwrap();
+        symlink(real.path(), base.path().join("link")).unwrap();
+        remove_dir_beneath(&base.path().join("link"), Path::new("pai/filho")).unwrap();
+        assert!(fs::symlink_metadata(real.path().join("pai/filho")).is_err());
+        fs::write(real.path().join("pai/keep"), b"x").unwrap();
+        assert!(remove_dir_beneath(&base.path().join("link"), Path::new("pai")).is_err());
+        assert!(real.path().join("pai/keep").is_file());
+    }
+
+    #[test]
+    fn remove_dir_beneath_refuses_a_link_in_the_relative_path() {
+        let tmp = TempDir::new();
+        let outside = TempDir::new();
+        fs::create_dir_all(outside.path().join("alvo")).unwrap();
+        fs::create_dir_all(tmp.path().join("base/p1")).unwrap();
+        fs::rename(tmp.path().join("base/p1"), tmp.path().join("base/p1-real")).unwrap();
+        symlink(outside.path(), tmp.path().join("base/p1")).unwrap();
+        let err = remove_dir_beneath(&tmp.path().join("base"), Path::new("p1/alvo")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotADirectory);
+        assert!(outside.path().join("alvo").is_dir());
+    }
+
+    #[test]
+    fn remove_dir_beneath_does_not_follow_a_link_at_the_last_name() {
+        let tmp = TempDir::new();
+        let outside = TempDir::new();
+        fs::create_dir_all(tmp.path().join("base")).unwrap();
+        symlink(outside.path(), tmp.path().join("base/alvo")).unwrap();
+        let err = remove_dir_beneath(&tmp.path().join("base"), Path::new("alvo")).unwrap_err();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_eq!(err.kind(), io::ErrorKind::NotADirectory);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = err;
+        assert!(fs::symlink_metadata(tmp.path().join("base/alvo"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(outside.path().is_dir());
+    }
+
+    #[test]
+    fn remove_dir_beneath_refuses_an_empty_relative_path() {
+        let tmp = TempDir::new();
+        let err = remove_dir_beneath(tmp.path(), Path::new("")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn remove_dir_beneath_works_when_the_base_has_no_read_permission() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new();
+        let base = tmp.path().join("blocked");
+        fs::create_dir(&base).unwrap();
+        create_root_dir(&base.join("p1/p2")).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o311)).unwrap();
+        let privileged = fs::read_dir(&base).is_ok();
+        let (first, second) = if privileged {
+            (Ok(()), Ok(()))
+        } else {
+            (
+                remove_dir_beneath(&base, Path::new("p1/p2")),
+                remove_dir_beneath(&base, Path::new("p1")),
+            )
+        };
+        let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o755));
+        if privileged {
+            return;
+        }
+        first.unwrap();
+        second.unwrap();
+        assert!(fs::symlink_metadata(base.join("p1")).is_err());
     }
 
     #[test]
