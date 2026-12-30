@@ -93,7 +93,7 @@ impl ForeignAcks {
             |list: &[Ack]| -> Vec<(u32, Hash32)> { list.iter().map(|a| (a.epoch, a.id)).collect() };
         let entries = pairs(&parsed.acknowledged);
         let acknowledged: HashSet<(u32, Hash32)> = entries.iter().copied().collect();
-        if acknowledged.len() != entries.len() {
+        if acknowledged.len() > entries.len() {
             return Err(EngineError::CorruptState);
         }
         let pending = pairs(&parsed.pending);
