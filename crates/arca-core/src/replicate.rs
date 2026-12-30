@@ -5212,7 +5212,8 @@ mod tests {
 
         assert_eq!(result.map(|_| ()), Err(EngineError::CorruptState));
         assert!(b.local.has(&base).await.unwrap());
-        assert!(!probe.puts.lock().unwrap().is_empty());
+        // a origem foi lida antes do erro que o `note_foreign` do fim devolveu
+        assert!(probe.gets.lock().unwrap().contains(&base));
     }
 
     #[tokio::test]
