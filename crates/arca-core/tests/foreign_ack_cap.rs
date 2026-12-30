@@ -27,8 +27,8 @@
 //! `self.load()` (chaves velhas), que só roda na **primeira tentativa** (`own.is_empty()`, sem
 //! manifest da época nova). Na **retomada** só o `next.load()` roda, e o veto de >4096 forjados de
 //! época 2 (que vem do `self.load()`) não se aplica. **Nenhum teste aqui fixa a retomada**; ela foi
-//! medida no arca#222 para 257 (passa) e refeita para 4097 neste PR; com 1 forjado de época 2 também, e, com um pendente de época 3,
-//! está em `tests/begin_epoch_inherits_acks.rs`.
+//! medida no arca#222 para 257 e com 1 forjado de época 2 (passa), e refeita para 4097 neste PR;
+//! a retomada com um pendente de época 3 está em `tests/begin_epoch_inherits_acks.rs`.
 //!
 //! Cenário: o dispositivo `a` (época 1, chave velha) publica um manifest legítimo com um arquivo
 //! de Vault. Um atacante grava no **mesmo** armazenamento N manifests de uma época maior, cifrados

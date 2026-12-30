@@ -65,7 +65,10 @@ pub(crate) fn path(state: &Path) -> PathBuf {
 
 impl ForeignAcks {
     /// Lista vazia se o arquivo não existe. Ilegível, de versão desconhecida, com campo a mais,
-    /// grande demais, com mais do que o teto, link ou pasta no lugar: `CorruptState`.
+    /// grande demais, com mais do que o teto, com par `(época, id)` repetido numa lista, link ou
+    /// pasta no lugar: `CorruptState`. O mesmo par nas duas listas é aceito e inerte (nenhum
+    /// caminho de gravação o produz: `acknowledge` tira de `pending`; `add_pending` recusa se já
+    /// reconhecido; `unacknowledged` filtra por `contains`).
     pub(crate) fn load(state: &Path) -> Result<ForeignAcks, EngineError> {
         let file = path(state);
         // `symlink_metadata`: um link no lugar do arquivo não é seguido, vale como corrupção
