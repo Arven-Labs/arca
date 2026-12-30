@@ -236,7 +236,7 @@ async fn manifests_batch<S: BlobStore>(store: &S, body: &[u8]) -> Reply {
         // o prefixo já está em `out` e o fecho `]}` ocupa 2.
         let entry_len = 82 + 2 * bytes.len() + if first { 0 } else { 1 };
         if out.len() + entry_len + 2 > MAX_BATCH_RESPONSE_BYTES {
-            break;
+            continue;
         }
         if !first {
             out.push(b',');
