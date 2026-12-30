@@ -2,6 +2,16 @@
 
 Mais recente no topo.
 
+### 2026-12-29 — Sessão 257 (individual, P-25: repasse de `NotADirectory` e parada no primeiro erro na varredura do `DiskStore`; arca#995)
+
+- **Escolha (da IA, delegada)**: o dono mandou seguir a próxima fatia segura do PENDING; li o P-25 inteiro e `sweep_orphans_at` em `crates/arca-core/src/disk.rs`: faltava prova do repasse do `kind` de `read_dir` e do que acontece com os demais órfãos depois do primeiro erro. Nenhuma decisão do dono.
+- **Feito**: `crates/arca-core/src/disk.rs`, só testes: `sweep_reports_a_folder_that_is_not_a_folder_and_leaves_the_next_one_alone` (blob trocado por arquivo regular → `Unavailable(NotADirectory)`, sem vazar caminho, e o órfão de `manifest` intocado) e asserção nova em `sweep_of_an_unreadable_folder_fails_without_the_path` (o órfão de `blob` já foi apagado antes do erro em `manifest`). Relógio fixo (`t0()`/`set_mtime`) e premissas explícitas depois da revisão (`43f3cd7`). Nenhuma linha de produção mudou.
+- **Testes**: caracterização, verdes de primeira (sem rodada vermelha: o código atual já repassa o `kind` e para no primeiro erro).
+- **Revisão**: `adversarial-reviewer` em `170f58c` (`/tmp/opencode/arca-p25-varredura/adversarial-reviewer.md`): sem crítico; 2 importantes (atualizar PENDING/SESSIONS neste PR; tabela de mutações no registro) e 3 sugestões (relógio fixo, premissas, ordem `blob` → `manifest` como contrato) aplicadas em `43f3cd7` (delta só teste, sem releitura). Sem `security-auditor`: nenhuma linha de produção.
+- **Mutações** (base `43f3cd7`, CI verde; arca#996 a #998, fechados; lidos com `ci-falhas.sh` em `Rust`): **M1** (`read_dir` com erro ignorado via `continue`) caiu exatamente nos 3 previstos: `disk::tests::sweep_of_a_missing_folder_fails_without_the_path`, `disk::tests::sweep_of_an_unreadable_folder_fails_without_the_path`, `disk::tests::sweep_reports_a_folder_that_is_not_a_folder_and_leaves_the_next_one_alone`; **M2** (ordem `manifest` antes de `blob`) caiu exatamente nos 2 previstos: `disk::tests::sweep_of_an_unreadable_folder_fails_without_the_path`, `disk::tests::sweep_reports_a_folder_that_is_not_a_folder_and_leaves_the_next_one_alone`; **M3** (`read_dir` mapeia o erro para `PermissionDenied`) caiu exatamente nos 2 previstos: `disk::tests::sweep_of_a_missing_folder_fails_without_the_path`, `disk::tests::sweep_reports_a_folder_that_is_not_a_folder_and_leaves_the_next_one_alone`. Nenhum sobrevivente.
+- **CI de `43f3cd7`**: `Rust` (52645827027), `CI Private Files` (52645827015) e `Gateway image` (52645827018) verdes.
+- **Não verificado**: nada de produção; seguem sem prova no P-25 os braços `NotFound` de `metadata`/`unlink`, `entry?`/`file_type()?`, outros `kind` de `metadata`/`unlink`, a parada no primeiro erro de `metadata`/`remove_file` (um `Err` com o órfão ao lado não distingue "parou" de "continuou e ignorou"), `blob/`/`manifest/` sendo link e o ramo Windows; os testes não rodaram na VM (só `rustfmt --check`), o CI só roda Linux.
+
 ### 2026-12-29 — Sessão 256 (individual, P-42b: vizinho U+FF00 e nome só com o caractere; arca#992)
 
 - **Escolha do dono**: próxima tarefa segura do PENDING; li o P-42b inteiro (sem decisão nova): faltava o vizinho `a\u{FF00}b.md` (mutação `'\u{FEFF}'..='\u{FF00}'` sobrevivia por leitura) e o nome só com o caractere de formatação.

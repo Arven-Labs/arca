@@ -900,15 +900,20 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new();
         let s = store(&tmp);
+        let blob = s.root().join("blob");
         let manifest = s.root().join("manifest");
-        std::fs::write(s.root().join("blob").join(ORPHAN), b"x").unwrap();
+        let orphan = blob.join(ORPHAN);
+        // relógio fixo: o órfão de `blob` seria apagado pela idade se a varredura o alcançasse
+        std::fs::write(&orphan, b"x").unwrap();
+        set_mtime(&orphan, t0());
+        assert!(orphan.exists());
         std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::read_dir(&manifest).is_ok() {
             // rodando como root: permissão não barra a leitura, o teste não prova nada
             std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o700)).unwrap();
             return;
         }
-        let result = s.sweep_orphans(Duration::ZERO).await;
+        let result = s.sweep_orphans_at(t0(), Duration::ZERO).await;
         std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(
             result,
@@ -919,6 +924,40 @@ mod tests {
             !text.contains("arca-test") && !text.contains("store"),
             "{text}"
         );
+        // a pasta anterior (`blob`) já tinha sido varrida antes do erro em `manifest`
+        assert!(names(&blob).is_empty());
+    }
+
+    #[tokio::test]
+    async fn sweep_reports_a_folder_that_is_not_a_folder_and_leaves_the_next_one_alone() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        let manifest = s.root().join("manifest");
+        let orphan = manifest.join(ORPHAN);
+        std::fs::remove_dir_all(&blob).unwrap();
+        std::fs::write(&blob, b"x").unwrap();
+        // relógio fixo: o órfão de `manifest` seria apagado pela idade se a varredura chegasse nele
+        std::fs::write(&orphan, b"x").unwrap();
+        set_mtime(&orphan, t0());
+        // premissas: `blob` não é pasta e o órfão de `manifest` existe antes da varredura
+        assert!(blob.is_file());
+        assert!(orphan.exists());
+
+        let result = s.sweep_orphans_at(t0(), Duration::ZERO).await;
+        let text = format!("{result:?}");
+        assert_eq!(
+            result,
+            Err(StoreError::Unavailable(ErrorKind::NotADirectory)),
+            "{text}"
+        );
+        assert!(
+            !text.contains("arca-test") && !text.contains("store"),
+            "{text}"
+        );
+        // a ordem é `blob` -> `manifest` e a varredura para no primeiro erro: o órfão de
+        // `manifest` não foi apagado
+        assert!(orphan.exists());
     }
 
     #[tokio::test]
