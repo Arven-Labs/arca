@@ -995,9 +995,9 @@ impl<S: BlobStore> Engine<S> {
     /// anotados não são baixados de novo. A rodada que aborta depois de ler algum manifest (recusa
     /// ou outro erro da origem, `put` do destino) **também anota** o que já tinha lido (P-56), e
     /// devolve o mesmo erro; os ids aí anotados não saem em relatório nenhum. Não anotam no
-    /// `.seen`: a rodada cancelada (o future solto), a rodada `Ok` que falha ao ler ou gravar a
-    /// pendência e o `Engine` sem `with_state`. Falha ao gravar o arquivo é ignorada. Manifest
-    /// forjado, malformado e de época mais nova não entram.
+    /// `.seen`: a rodada cancelada (o future solto) e o `Engine` sem `with_state`. Na rodada `Ok`
+    /// que falha ao ler ou gravar a pendência, o `.seen` é gravado antes de o erro sair. Falha ao
+    /// gravar o arquivo é ignorada. Manifest forjado, malformado e de época mais nova não entram.
     ///
     /// **Época mais nova já anotada no `.foreign` (P-56 (2)):** o `pull` lê o `<estado>.foreign`
     /// (com `with_state`; sem ele, a memória deste `Engine`) antes da rodada e pula, nas duas
@@ -1081,17 +1081,18 @@ impl<S: BlobStore> Engine<S> {
             self.note_old(old, mine, &report.foreign_epochs).await;
             return Err(e.into());
         }
-        self.note_foreign(mine, &report.foreign_epochs).await?;
-        // depois da pendência, que é bloqueio; isto é só cache
+        let foreign = self.note_foreign(mine, &report.foreign_epochs).await;
+        // mesmo que a pendência falhe, o cache de época antiga é gravado antes do erro
         self.note_old(old, mine, &report.foreign_epochs).await;
+        foreign?;
         Ok(report)
     }
 
     /// Anota no `<estado>.seen` os de época antiga (P-55). Só com `with_state`. **A falha de
-    /// gravação é ignorada** (decisão do dono), sem aviso próprio: na rodada `Ok` o `pull` segue
-    /// e, na que aborta, o erro dela é o devolvido; nos dois casos os ids ficam só na memória
-    /// deste `Engine` (se a pendência pôde ser lida e gravada), e o histórico volta a gastar o
-    /// teto num `Engine` novo.
+    /// gravação é ignorada** (decisão do dono), sem aviso próprio: na rodada `Ok` o `pull`
+    /// devolve o erro da pendência, se houver, e, na que aborta, o erro dela; nos dois casos os
+    /// ids ficam só na memória deste `Engine` (se a pendência pôde ser lida e gravada), e o
+    /// histórico volta a gastar o teto num `Engine` novo.
     async fn note_old(&self, mut old: OldSeen, mine: u32, seen: &[ForeignEpoch]) {
         let Some(state) = self.state.clone() else {
             return;
