@@ -195,9 +195,6 @@ fn parse_batch_request(body: &[u8]) -> Result<Vec<ObjectId>, ()> {
         let id = format!("manifest/{item}")
             .parse::<ObjectId>()
             .map_err(|_| ())?;
-        if ids.contains(&id) {
-            return Err(());
-        }
         ids.push(id);
     }
     Ok(ids)
