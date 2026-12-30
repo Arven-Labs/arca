@@ -17,6 +17,12 @@ pub const MAX_BLOB_OBJECT_BYTES: u64 = crate::scan::MAX_FILE_BYTES + 1024;
 pub const MAX_MANIFEST_OBJECT_BYTES: u64 = crate::manifest::MAX_MANIFEST_JSON_BYTES as u64 + 1024;
 /// Ids por página de listagem, no máximo.
 pub const MAX_PAGE_IDS: usize = 1000;
+/// Ids por lote da leitura de manifests (`POST /arca/v1/manifests/batch`, ADR 0020).
+pub const MAX_BATCH_IDS: usize = 32;
+/// Teto do corpo do pedido de lote (JSON com ids em hex).
+pub const MAX_BATCH_REQUEST_BYTES: u64 = 8 * 1024;
+/// Teto do corpo da resposta do lote (JSON com os manifests em hex).
+pub const MAX_BATCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Corpo fixo da resposta `410` de conta excluída (ADR 0019 item 9); sem dado da conta.
 pub const ACCOUNT_GONE_BODY: &str = "account gone";
 
@@ -34,6 +40,7 @@ pub struct Reply {
 pub fn body_limit(method: &str, target: &str) -> u64 {
     match (method, route(target)) {
         ("PUT", Route::Object(Ok(id))) => max_object_bytes(id.kind),
+        ("POST", Route::ManifestBatch) => MAX_BATCH_REQUEST_BYTES,
         _ => 0,
     }
 }
@@ -51,6 +58,8 @@ enum Route<'a> {
     Object(Result<ObjectId, ()>),
     /// `/arca/v1/objects?...`, com a consulta (sem o `?`).
     List(&'a str),
+    /// `/arca/v1/manifests/batch`, só `POST` e sem consulta.
+    ManifestBatch,
     NotFound,
 }
 
@@ -59,6 +68,12 @@ fn route(target: &str) -> Route<'_> {
         Some((path, query)) => (path, Some(query)),
         None => (target, None),
     };
+    if path == "/arca/v1/manifests/batch" {
+        return match query {
+            None => Route::ManifestBatch,
+            Some(_) => Route::NotFound,
+        };
+    }
     let Some(rest) = path.strip_prefix("/arca/v1/objects") else {
         return Route::NotFound;
     };
@@ -105,6 +120,10 @@ pub async fn handle<S: BlobStore>(store: &S, method: &str, target: &str, body: &
         Route::NotFound => fail(404, "not found"),
         Route::List(query) => match method {
             "GET" => list(store, query).await,
+            _ => fail(405, "method not allowed"),
+        },
+        Route::ManifestBatch => match method {
+            "POST" => manifests_batch(store, body).await,
             _ => fail(405, "method not allowed"),
         },
         Route::Object(id) => {
@@ -155,6 +174,82 @@ async fn head<S: BlobStore>(store: &S, id: &ObjectId) -> Reply {
         Ok(false) => reply(404, "text/plain; charset=utf-8", Vec::new()),
         Err(e) => from_store(e),
     }
+}
+
+/// O pedido do lote: só `ids` (hex de 64 minúsculos, 1 a `MAX_BATCH_IDS`, sem repetição). A rota
+/// é só de manifests; o id não carrega o tipo.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchRequest {
+    ids: Vec<String>,
+}
+
+fn parse_batch_request(body: &[u8]) -> Result<Vec<ObjectId>, ()> {
+    let request: BatchRequest = serde_json::from_slice(body).map_err(|_| ())?;
+    if request.ids.is_empty() || request.ids.len() > MAX_BATCH_IDS {
+        return Err(());
+    }
+    let mut ids = Vec::with_capacity(request.ids.len());
+    for item in &request.ids {
+        // `ObjectId::from_str` aceita só 64 hex minúsculos; aqui o prefixo é o da rota.
+        let id = format!("manifest/{item}")
+            .parse::<ObjectId>()
+            .map_err(|_| ())?;
+        if ids.contains(&id) {
+            return Err(());
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn write_hex(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.reserve(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[usize::from(byte >> 4)]);
+        out.push(HEX[usize::from(byte & 0x0f)]);
+    }
+}
+
+/// `POST /arca/v1/manifests/batch`: devolve os manifests que existem, em ordem e em hex, sem
+/// passar do teto de resposta. Id que não existe fica de fora; os que não couberem (ou vierem
+/// depois de um que não coube) também ficam de fora, e o cliente pede esses pelo `GET` de sempre.
+/// Erro de armazenamento derruba o lote inteiro com o mesmo status do `GET`.
+async fn manifests_batch<S: BlobStore>(store: &S, body: &[u8]) -> Reply {
+    if body.len() as u64 > MAX_BATCH_REQUEST_BYTES {
+        return fail(413, "batch request too large");
+    }
+    let Ok(ids) = parse_batch_request(body) else {
+        return fail(400, "bad batch request");
+    };
+    let mut out = Vec::new();
+    out.extend_from_slice(br#"{"results":["#);
+    let mut first = true;
+    for id in ids {
+        let bytes = match verified_get(store, &id).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(e) => return from_store(e),
+        };
+        // `{"id":"<64>","hex":"<2n>"}` tem 82 + 2n bytes, mais 1 de vírgula se não for o 1º;
+        // o prefixo já está em `out` e o fecho `]}` ocupa 2.
+        let entry_len = 82 + 2 * bytes.len() + if first { 0 } else { 1 };
+        if out.len() + entry_len + 2 > MAX_BATCH_RESPONSE_BYTES {
+            break;
+        }
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        out.extend_from_slice(br#"{"id":""#);
+        write_hex(&mut out, &id.hash);
+        out.extend_from_slice(br#"","hex":""#);
+        write_hex(&mut out, &bytes);
+        out.extend_from_slice(br#""}"#);
+    }
+    out.extend_from_slice(b"]}");
+    reply(200, "application/json", out)
 }
 
 /// Os parâmetros da listagem já validados.
@@ -774,5 +869,132 @@ mod tests {
             let reply = handle(&Down, method, &target, &body).await;
             assert_eq!(reply.status, 503, "{method} {target}");
         }
+    }
+
+    // ---- lote de manifests (POST /arca/v1/manifests/batch) ----
+
+    const BATCH: &str = "/arca/v1/manifests/batch";
+
+    fn batch_body(ids: &[ObjectId]) -> Vec<u8> {
+        let ids: Vec<String> = ids.iter().map(hex).collect();
+        serde_json::to_vec(&serde_json::json!({ "ids": ids })).unwrap()
+    }
+
+    fn batch_entries(reply: &Reply) -> Vec<(String, Vec<u8>)> {
+        assert_eq!(
+            reply.status,
+            200,
+            "{:?}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        assert_eq!(reply.content_type, "application/json");
+        let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                let id = item["id"].as_str().unwrap().to_string();
+                let hex = item["hex"].as_str().unwrap();
+                let bytes = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                    .collect();
+                (id, bytes)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn batch_returns_existing_manifests_in_request_order_and_skips_missing() {
+        let (_dir, store) = setup();
+        let (a, a_bytes) = obj(ObjectKind::Manifest, b"a");
+        let (b, b_bytes) = obj(ObjectKind::Manifest, b"b");
+        let (missing, _) = obj(ObjectKind::Manifest, b"missing");
+        put(&store, &a, &a_bytes).await;
+        put(&store, &b, &b_bytes).await;
+        let reply = handle(&store, "POST", BATCH, &batch_body(&[b, missing, a])).await;
+        let got = batch_entries(&reply);
+        assert_eq!(got, vec![(hex(&b), b_bytes), (hex(&a), a_bytes)]);
+    }
+
+    #[tokio::test]
+    async fn batch_serves_only_manifests_not_a_blob_with_the_same_hex() {
+        let (_dir, store) = setup();
+        let (blob, blob_bytes) = obj(ObjectKind::Blob, b"nao e manifest");
+        put(&store, &blob, &blob_bytes).await;
+        let request = format!(r#"{{"ids":["{}"]}}"#, hex(&blob));
+        let reply = handle(&store, "POST", BATCH, request.as_bytes()).await;
+        assert!(batch_entries(&reply).is_empty());
+        assert_eq!(store.get(&blob).await.unwrap(), Some(blob_bytes));
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_bad_requests_and_wrong_methods() {
+        let (_dir, store) = setup();
+        let (a, a_bytes) = obj(ObjectKind::Manifest, b"a");
+        put(&store, &a, &a_bytes).await;
+        let good = hex(&a);
+        let mut thirty_three = Vec::new();
+        for i in 0..33u8 {
+            let (id, _) = obj(ObjectKind::Manifest, &[i]);
+            thirty_three.push(hex(&id));
+        }
+        let casos = [
+            "".to_string(),
+            "{}".to_string(),
+            format!(r#"{{"ids":["{good}","{good}"]}}"#),
+            format!(r#"{{"ids":["{}"]}}"#, good.to_uppercase()),
+            format!(r#"{{"ids":["{}"]}}"#, &good[..63]),
+            format!(r#"{{"ids":["{good}"],"x":1}}"#),
+            serde_json::json!({ "ids": [] }).to_string(),
+            serde_json::json!({ "ids": thirty_three }).to_string(),
+        ];
+        for body in casos {
+            let reply = handle(&store, "POST", BATCH, body.as_bytes()).await;
+            assert_eq!(reply.status, 400, "{body}");
+        }
+        let padding = MAX_BATCH_REQUEST_BYTES as usize + 1;
+        let mut huge = batch_body(&[a]);
+        huge.resize(padding, b' ');
+        assert_eq!(handle(&store, "POST", BATCH, &huge).await.status, 413);
+        for method in ["GET", "PUT", "HEAD", "DELETE"] {
+            assert_eq!(
+                handle(&store, method, BATCH, b"").await.status,
+                405,
+                "{method}"
+            );
+        }
+        assert_eq!(
+            handle(&store, "POST", &format!("{BATCH}?x=1"), &batch_body(&[a]))
+                .await
+                .status,
+            404
+        );
+        assert_eq!(body_limit("POST", BATCH), MAX_BATCH_REQUEST_BYTES);
+        assert_eq!(body_limit("GET", BATCH), 0);
+    }
+
+    #[tokio::test]
+    async fn batch_omits_the_tail_when_a_manifest_does_not_fit_the_response_cap() {
+        let (_dir, store) = setup();
+        let (small, small_bytes) = obj(ObjectKind::Manifest, b"pequeno");
+        put(&store, &small, &small_bytes).await;
+        let big = vec![b'x'; MAX_BATCH_RESPONSE_BYTES / 2];
+        let big_id = ObjectId::of(ObjectKind::Manifest, &big);
+        store.put(&big_id, &big).await.unwrap();
+
+        let reply = handle(&store, "POST", BATCH, &batch_body(&[small, big_id, small])).await;
+        assert_eq!(batch_entries(&reply), vec![(hex(&small), small_bytes)]);
+
+        let reply = handle(&store, "POST", BATCH, &batch_body(&[big_id, small])).await;
+        assert!(batch_entries(&reply).is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_maps_a_store_failure_to_the_same_status_as_get() {
+        let (id, _) = obj(ObjectKind::Manifest, b"x");
+        let reply = handle(&Down, "POST", BATCH, &batch_body(&[id])).await;
+        assert_eq!(reply.status, 503);
     }
 }

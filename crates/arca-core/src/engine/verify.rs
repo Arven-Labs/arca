@@ -63,7 +63,7 @@ pub struct RestoreCheck {
     pub bytes: u64,
 }
 
-impl<S: BlobStore> Engine<S> {
+impl<S: BlobStore + Sync> Engine<S> {
     /// Ver `VerifyMode`. `Unavailable` ao listar ou abrir os manifests é `Err` (tentar de
     /// novo), exceto `Unavailable(InvalidData)`, que vai para `rejected` (teto de leitura/HTTP
     /// 400 do hub; ver `engine.rs`); numa checagem de blob vira `unreadable` e a rodada segue,

@@ -598,18 +598,25 @@ impl<F: StoreFactory> Gateway<F> {
                     return served;
                 }
             };
-            let Some(id) = put_object_id(target) else {
-                served.answer = Answer::text(400, "bad object id");
-                return served;
-            };
-            let precheck = self.precheck(&label, &id, length, entitlement.cota).await;
-            if let Err(error) = precheck {
-                self.discard_on_store_refusal(&mut served, head, &error);
-                served.answer = store_error_answer(error, self.limits.retry_after_secs);
-                return served;
-            }
-            if length > limit {
-                served.answer = Answer::text(413, "object too large");
+            if method == "PUT" {
+                let Some(id) = put_object_id(target) else {
+                    served.answer = Answer::text(400, "bad object id");
+                    return served;
+                };
+                let precheck = self.precheck(&label, &id, length, entitlement.cota).await;
+                if let Err(error) = precheck {
+                    self.discard_on_store_refusal(&mut served, head, &error);
+                    served.answer = store_error_answer(error, self.limits.retry_after_secs);
+                    return served;
+                }
+                if length > limit {
+                    served.answer = Answer::text(413, "object too large");
+                    return served;
+                }
+            } else if length > limit {
+                // Lote de manifests (`POST /arca/v1/manifests/batch`, ADR 0020): leitura, sem
+                // cota nem reserva; o corpo pequeno tem o mesmo teto declarado do `server`.
+                served.answer = Answer::text(413, "batch too large");
                 return served;
             }
             let body = match http::read_body(
@@ -857,8 +864,8 @@ fn has_body(head: &RequestHead) -> bool {
     })
 }
 
-/// Tamanho do corpo que vale descartar numa recusa: só `PUT` de objeto, sem
-/// `Transfer-Encoding`, um `Content-Length` numérico e `0 < length <=` teto do objeto.
+/// Tamanho do corpo que vale descartar numa recusa: `PUT` de objeto ou lote de manifests, sem
+/// `Transfer-Encoding`, um `Content-Length` numérico e `0 < length <=` teto da rota.
 fn discardable_upload_length(head: &RequestHead) -> Option<u64> {
     let limit = server::body_limit(&head.method, &head.target);
     if head.headers_named("transfer-encoding").next().is_some()
@@ -1240,6 +1247,10 @@ mod tests {
         format!("/arca/v1/objects/{id}")
     }
 
+    fn id_hex(id: &ObjectId) -> String {
+        id.to_string().split_once('/').unwrap().1.to_string()
+    }
+
     fn request(method: &str, target: &str, token: Option<&str>, body: &[u8]) -> Vec<u8> {
         let mut text =
             format!("{method} {target} HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n");
@@ -1478,6 +1489,72 @@ mod tests {
         assert_eq!(list.status, 200);
         let json: Value = serde_json::from_slice(&list.body).unwrap();
         assert_eq!(json["ids"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn batch_route_serves_manifests_with_read_token_and_no_quota() {
+        let setup = Setup::new();
+        let gateway = setup.gateway(test_limits(), vec![]);
+        let addr = serve(gateway).await;
+        let (a, a_bytes) = obj(ObjectKind::Manifest, b"a");
+        let (b, b_bytes) = obj(ObjectKind::Manifest, b"b");
+        setup.backend.put_object(&label_a(), &a, &a_bytes);
+        setup.backend.put_object(&label_a(), &b, &b_bytes);
+        let ro = ro_token(SUB_A, 0);
+        let payload = serde_json::json!({ "ids": [id_hex(&b), id_hex(&a)] }).to_string();
+        let resp = send_ok(
+            addr,
+            &request(
+                "POST",
+                "/arca/v1/manifests/batch",
+                Some(&ro),
+                payload.as_bytes(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            resp.status,
+            200,
+            "{:?}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        assert_eq!(
+            resp.headers.get("content-type").map(String::as_str),
+            Some("application/json")
+        );
+        let json: Value = serde_json::from_slice(&resp.body).unwrap();
+        let results = json["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["id"], id_hex(&b));
+        assert_eq!(unhex(results[0]["hex"].as_str().unwrap()), b_bytes);
+        assert_eq!(results[1]["id"], id_hex(&a));
+        assert_eq!(unhex(results[1]["hex"].as_str().unwrap()), a_bytes);
+        assert_eq!(setup.backend.puts(), 0);
+        assert_eq!(setup.ledger.usage_for_test(&label_a()).unwrap(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn batch_route_checks_framing_size_and_method() {
+        let setup = Setup::new();
+        let gateway = setup.gateway(test_limits(), vec![]);
+        let addr = serve(gateway).await;
+        let ro = ro_token(SUB_A, 0);
+        let no_length = format!(
+            "POST /arca/v1/manifests/batch HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {ro}\r\n\r\n"
+        );
+        assert_eq!(send_ok(addr, no_length.as_bytes()).await.status, 411);
+        let oversized = format!(
+            "POST /arca/v1/manifests/batch HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {ro}\r\nContent-Length: {}\r\n\r\n",
+            arca_core::server::MAX_BATCH_REQUEST_BYTES + 1
+        );
+        assert_eq!(send_ok(addr, oversized.as_bytes()).await.status, 413);
+        let empty = format!(
+            "POST /arca/v1/manifests/batch HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {ro}\r\nContent-Length: 0\r\n\r\n"
+        );
+        assert_eq!(send_ok(addr, empty.as_bytes()).await.status, 400);
+        let wrong_method =
+            format!("GET /arca/v1/manifests/batch HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {ro}\r\n\r\n");
+        assert_eq!(send_ok(addr, wrong_method.as_bytes()).await.status, 405);
     }
 
     #[tokio::test]

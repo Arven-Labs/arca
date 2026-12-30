@@ -9,7 +9,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::{ready, Future};
@@ -65,6 +65,8 @@ pub(crate) struct HubState {
     pub redirect_to: Option<String>,
     /// No `GET`, devolve bytes diferentes dos guardados.
     pub lie_on_get: bool,
+    /// Corpo fixo (com `200`) para `POST /arca/v1/manifests/batch`, antes do `server::handle`.
+    pub force_batch_body: Option<Vec<u8>>,
 }
 
 type Shared = Arc<Mutex<HubState>>;
@@ -90,6 +92,7 @@ impl TestHub {
                 "/arca/v1/objects/{kind}/{hex}",
                 get(get_object).put(put_object).delete(refuse_delete),
             )
+            .route("/arca/v1/manifests/batch", post(batch_manifests))
             .layer(DefaultBodyLimit::disable())
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -284,6 +287,28 @@ async fn get_object(
         return (StatusCode::OK, b"outros bytes".to_vec()).into_response();
     }
     response
+}
+
+async fn batch_manifests(
+    State(state): State<Shared>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(stop) = gate(&state, &method, &uri, &headers) {
+        return stop;
+    }
+    let forced = state.lock().unwrap().force_batch_body.clone();
+    if let Some(forced) = forced {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            forced,
+        )
+            .into_response();
+    }
+    serve(&state, &method, &uri, &body).await
 }
 
 async fn refuse_delete(
