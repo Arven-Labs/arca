@@ -20,8 +20,17 @@ pub(crate) use imp::{create_root_dir, remove_root_dir, Folder, FolderLock};
 #[cfg(test)]
 pub(crate) mod probe {
     use std::cell::Cell;
+    #[cfg(unix)]
+    use std::cell::RefCell;
+    #[cfg(unix)]
+    use std::ffi::OsStr;
     thread_local!(static SYNCS: Cell<usize> = const { Cell::new(0) });
     thread_local!(static OPENS: Cell<usize> = const { Cell::new(0) });
+    #[cfg(unix)]
+    thread_local!(static LIST_ENTRY_HOOK: RefCell<Option<ListEntryHook>> =
+        const { RefCell::new(None) });
+    #[cfg(unix)]
+    type ListEntryHook = Box<dyn FnMut(&OsStr)>;
     pub(crate) fn count_sync() {
         SYNCS.with(|c| c.set(c.get() + 1));
     }
@@ -35,6 +44,22 @@ pub(crate) mod probe {
     }
     pub(crate) fn opens() -> usize {
         OPENS.with(Cell::get)
+    }
+    /// Gancho de teste chamado por `Folder::list` (Unix) entre o nome da entrada e o `statat`,
+    /// para o teste simular deterministicamente uma entrada que some (P-44 (5)); é da thread
+    /// do teste, não global.
+    #[cfg(unix)]
+    pub(crate) fn set_list_entry_hook(hook: Option<ListEntryHook>) {
+        LIST_ENTRY_HOOK.with(|cell| *cell.borrow_mut() = hook);
+    }
+    #[cfg(unix)]
+    pub(crate) fn run_list_entry_hook(name: &OsStr) {
+        LIST_ENTRY_HOOK.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some(hook) = slot.as_mut() {
+                hook(name);
+            }
+        });
     }
 }
 #[cfg(not(test))]
@@ -522,9 +547,8 @@ mod imp {
         /// seguir link, na ordem do sistema de arquivos. Não monta caminho: `name` é só o
         /// componente, então o `PATH_MAX` não se aplica. Erro ao olhar uma entrada (inclusive uma
         /// que sumiu entre a leitura e o `statat`) sobe, não vira "ausente". Se a própria pasta
-        /// foi removida depois de aberta, o `rustix` do Linux devolve `ENOENT`; no backend libc
-        /// (macOS) a listagem sai vazia, sem erro (lido no código do `rustix` 1.1.6 pelo
-        /// revisor, não testado).
+        /// foi removida depois de aberta, no Linux 7.3 (ext4 e tmpfs) o `openat` de `.` pelo fd
+        /// ainda abre e a listagem sai vazia, sem erro; no backend libc (macOS) não foi medido.
         pub(crate) fn list(&self) -> io::Result<Vec<Listed>> {
             let mut listed = Vec::new();
             for entry in Dir::read_from(&self.fd)? {
@@ -533,6 +557,8 @@ mod imp {
                 if matches!(name.to_bytes(), b"." | b"..") {
                     continue;
                 }
+                #[cfg(test)]
+                super::probe::run_list_entry_hook(OsStr::from_bytes(name.to_bytes()));
                 let st = statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
                 let kind = match FileType::from_raw_mode(st.st_mode) {
                     FileType::RegularFile => ListedKind::File {

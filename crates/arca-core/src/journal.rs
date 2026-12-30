@@ -351,6 +351,28 @@ fn remove_aside(folder: &Folder, name: &str) -> Result<(), EngineError> {
     }
 }
 
+/// Só nos testes: ponto da varredura de `remove_orphan_temporaries` observado pela costura,
+/// antes de `open_in_chain` abrir a pasta. O caminho passado ao gancho é o absoluto da pasta alvo
+/// (`root` para a raiz), então cada teste filtra pela sua pasta temporária mesmo com os testes em
+/// paralelo.
+#[cfg(all(test, unix))]
+type BeforeOpenHook = Box<dyn FnMut(&Path) + Send>;
+
+#[cfg(all(test, unix))]
+static BEFORE_OPEN_HOOKS: std::sync::Mutex<Vec<(usize, BeforeOpenHook)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(test, unix))]
+static NEXT_SWEEP_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(all(test, unix))]
+fn run_before_open_hooks(path: &Path) {
+    let mut hooks = BEFORE_OPEN_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, hook) in hooks.iter_mut() {
+        hook(path);
+    }
+}
+
 /// Apaga temporários órfãos do `write_atomic` (`.tmp-<16 hex minúsculo>`, arquivo regular) em
 /// toda a árvore de `root`, sem seguir link (P-44 5, P-25). O `recover` chama isto sob a trava
 /// das raízes, antes de remover os diários: se a varredura falhar, os diários ficam e a próxima
@@ -412,6 +434,10 @@ pub(crate) fn remove_orphan_temporaries(
     let mut stack = vec![String::new()];
     let mut chain: Vec<(String, Folder)> = Vec::new();
     while let Some(prefix) = stack.pop() {
+        #[cfg(all(test, unix))]
+        let target = root.join(&prefix);
+        #[cfg(all(test, unix))]
+        run_before_open_hooks(&target);
         let folder = match open_in_chain(root, &base, &prefix, &mut chain) {
             Ok(folder) => folder,
             Err(OpenError::NotAFolder) => continue,
@@ -1588,6 +1614,162 @@ mod tests {
         assert_eq!(recover_all(&roots), Ok(RootRecovery::default()));
         assert!(!blocked.exists());
         assert!(!next.exists());
+    }
+
+    #[cfg(unix)]
+    struct SweepHookGuard(usize);
+
+    #[cfg(unix)]
+    impl Drop for SweepHookGuard {
+        fn drop(&mut self) {
+            BEFORE_OPEN_HOOKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(id, _)| *id != self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[must_use]
+    fn install_sweep_hook<F>(hook: F) -> SweepHookGuard
+    where
+        F: FnMut(&Path) + Send + 'static,
+    {
+        let id = NEXT_SWEEP_HOOK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        BEFORE_OPEN_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, Box::new(hook)));
+        SweepHookGuard(id)
+    }
+
+    /// P-44 (5): pasta que sumiu entre a listagem do pai e a abertura seguinte em
+    /// `remove_orphan_temporaries` (`open_in_chain` devolve `Io(NotFound)`) é pulada (`continue`)
+    /// e a varredura segue: a irmã `segura` perde o `.tmp-`. Sem a costura a corrida não é
+    /// determinística; o gancho apaga a pasta antes de abri-la.
+    #[cfg(unix)]
+    #[test]
+    fn recover_skips_a_folder_that_disappears_before_it_is_opened() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        let gone = root.join("sumiu");
+        let safe = root.join("segura");
+        fs::create_dir_all(&gone).unwrap();
+        fs::create_dir_all(&safe).unwrap();
+        let orphan = safe.join(".tmp-0123456789abcdef");
+        fs::write(&orphan, b"sobra").unwrap();
+        // premissa: a pasta alvo existe e a órfã da irmã também
+        assert!(gone.is_dir() && orphan.is_file());
+
+        let target = gone.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let _hook = install_sweep_hook(move |path| {
+            if path == target.as_path() {
+                assert!(path.is_dir());
+                fs::remove_dir(path).unwrap();
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        assert_eq!(
+            recover_all(std::slice::from_ref(&root)),
+            Ok(RootRecovery::default())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!gone.exists());
+        assert!(!orphan.exists());
+    }
+
+    /// P-44 (5): pasta trocada por arquivo comum entre a listagem do pai e a abertura seguinte
+    /// (`open_in_chain` devolve `NotAFolder`) é pulada (`continue`) e a varredura segue: a irmã
+    /// `segura` perde o `.tmp-`. O gancho remove a pasta e põe um arquivo no mesmo lugar.
+    #[cfg(unix)]
+    #[test]
+    fn recover_skips_a_folder_swapped_for_a_file_before_it_is_opened() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        let swapped = root.join("trocada");
+        let safe = root.join("segura");
+        fs::create_dir_all(&swapped).unwrap();
+        fs::create_dir_all(&safe).unwrap();
+        let orphan = safe.join(".tmp-0123456789abcdef");
+        fs::write(&orphan, b"sobra").unwrap();
+        assert!(swapped.is_dir() && orphan.is_file());
+
+        let target = swapped.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let _hook = install_sweep_hook(move |path| {
+            if path == target.as_path() {
+                assert!(path.is_dir());
+                fs::remove_dir(path).unwrap();
+                fs::write(path, b"agora arquivo").unwrap();
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        assert_eq!(
+            recover_all(std::slice::from_ref(&root)),
+            Ok(RootRecovery::default())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(swapped.is_file());
+        assert_eq!(fs::read(&swapped).unwrap(), b"agora arquivo");
+        assert!(!orphan.exists());
+    }
+
+    /// P-44 (5): entrada que some entre o `readdir` e o `statat` de `Folder::list` faz `list`
+    /// devolver `NotFound`, a pasta é pulada (`continue`) e a varredura segue. O gancho
+    /// `dirfd::probe` (thread-local) apaga o arquivo `ENTRY` depois de o nome ser lido; o `.tmp-`
+    /// da mesma pasta fica (a pasta foi pulada antes de apagar os dela) e o da irmã sai.
+    #[cfg(unix)]
+    #[test]
+    fn recover_skips_a_folder_whose_listing_hits_a_vanished_entry() {
+        use std::ffi::OsStr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        const ENTRY: &str = "entrada-que-some-p44-5";
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        let skipped = root.join("pulada");
+        let safe = root.join("segura");
+        fs::create_dir_all(&skipped).unwrap();
+        fs::create_dir_all(&safe).unwrap();
+        let vanishing = skipped.join(ENTRY);
+        let inside = skipped.join(".tmp-0123456789abcdef");
+        let sibling = safe.join(".tmp-fedcba9876543210");
+        fs::write(&vanishing, b"x").unwrap();
+        fs::write(&inside, b"sobra").unwrap();
+        fs::write(&sibling, b"sobra").unwrap();
+        // premissa: a entrada que some e os dois temporários existem
+        assert!(vanishing.is_file() && inside.is_file() && sibling.is_file());
+
+        let target = vanishing.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        crate::dirfd::probe::set_list_entry_hook(Some(Box::new(move |name| {
+            if name == OsStr::new(ENTRY) {
+                assert!(target.is_file());
+                fs::remove_file(&target).unwrap();
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
+        let result = recover_all(std::slice::from_ref(&root));
+        crate::dirfd::probe::set_list_entry_hook(None);
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(result, Ok(RootRecovery::default()));
+        assert!(!vanishing.exists());
+        assert!(inside.exists(), "a pasta pulada não devia ter sido varrida");
+        assert!(!sibling.exists());
     }
 
     /// P-44 (1) e (5): a varredura roda antes de o diário sair; se falhar, o diário fica com
