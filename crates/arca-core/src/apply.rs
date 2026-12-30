@@ -872,9 +872,55 @@ mod tests {
         );
     }
 
-    /// O caminho normal continua removendo as pastas criadas dentro da raiz; a raiz e os
-    /// ancestrais criados por caminho (`stage`) ainda saem pelo fallback `fs::remove_dir` (o
-    /// resíduo que o P-45 registra).
+    /// P-45 (B): a raiz e os ancestrais criados por `stage` também saem do `undo_all` sem
+    /// seguir link em nenhum componente criado: trocar um ancestral por um link para fora não
+    /// pode apagar a pasta vazia do lado de fora (antes, o fallback `fs::remove_dir` seguia o
+    /// link).
+    #[cfg(unix)]
+    #[test]
+    fn undo_does_not_remove_root_or_ancestors_through_a_swapped_symlink() {
+        let dir = TempDir::new();
+        let base = dir.path().join("a");
+        let root = base.join("b/raiz");
+        let outside = dir.path().join("fora");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(outside.join("b/raiz")).unwrap();
+        let log = vec![
+            Undo::RemoveDir {
+                root: root.clone(),
+                path: base.clone(),
+            },
+            Undo::RemoveDir {
+                root: root.clone(),
+                path: base.join("b"),
+            },
+            Undo::RemoveDir {
+                root: root.clone(),
+                path: root.clone(),
+            },
+        ];
+
+        fs::rename(&base, dir.path().join("a-de-verdade")).unwrap();
+        std::os::unix::fs::symlink(&outside, &base).unwrap();
+        // premissa: o link está no lugar e as pastas de fora (vazias) existem antes do desfazer
+        assert!(fs::symlink_metadata(&base)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(outside.join("b/raiz").is_dir() && dir.path().join("a-de-verdade/b/raiz").is_dir());
+
+        undo_all(log);
+
+        assert!(outside.join("b/raiz").is_dir(), "apagou fora da raiz");
+        assert!(outside.join("b").is_dir(), "apagou fora da raiz");
+        assert!(
+            dir.path().join("a-de-verdade/b/raiz").is_dir(),
+            "apagou a pasta da raiz renomeada"
+        );
+    }
+
+    /// O caminho normal continua removendo as pastas criadas dentro da raiz e a raiz com os
+    /// ancestrais criados por caminho (`stage`).
     #[test]
     fn undo_removes_created_folders_inside_the_root_and_its_created_ancestors() {
         let dir = TempDir::new();
