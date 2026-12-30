@@ -217,7 +217,7 @@ fn write_hex(out: &mut Vec<u8>, bytes: &[u8]) {
 /// depois de um que não coube) também ficam de fora, e o cliente pede esses pelo `GET` de sempre.
 /// Erro de armazenamento derruba o lote inteiro com o mesmo status do `GET`.
 async fn manifests_batch<S: BlobStore>(store: &S, body: &[u8]) -> Reply {
-    if body.len() as u64 > MAX_BATCH_REQUEST_BYTES {
+    if body.len() as u64 >= MAX_BATCH_REQUEST_BYTES {
         return fail(413, "batch request too large");
     }
     let Ok(ids) = parse_batch_request(body) else {
