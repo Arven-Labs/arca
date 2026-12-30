@@ -178,7 +178,6 @@ impl ForeignAcks {
     pub(crate) fn known_above(&self, mine: u32) -> Vec<ObjectId> {
         self.entries
             .iter()
-            .chain(self.pending.iter())
             .filter(|(epoch, _)| *epoch > mine)
             .map(|(_, hash)| ObjectId {
                 kind: ObjectKind::Manifest,
