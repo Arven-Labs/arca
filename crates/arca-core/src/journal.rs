@@ -1472,9 +1472,9 @@ mod tests {
         assert!(deep.exists());
     }
 
-    /// P-44 (5): `name.to_str()` devolve `None` para a pasta não-UTF-8, e a varredura não desce
-    /// nela (os temporários dentro ficam); um arquivo não-UTF-8 no mesmo nível também fica, e a
-    /// pasta irmã em UTF-8 segue varrida.
+    /// P-44 (5): a pasta não-UTF-8 não é descida (o temporário dentro fica), e a irmã em UTF-8
+    /// segue varrida. O limite é o comportamento observável: um `to_string_lossy` no lugar do
+    /// `to_str` também deixa o temporário de dentro (a pasta com U+FFFD não abre e é pulada).
     #[cfg(unix)]
     #[test]
     fn recover_does_not_descend_into_a_non_utf8_folder() {
@@ -1486,10 +1486,8 @@ mod tests {
         fs::create_dir_all(root.join(estranha)).unwrap();
         fs::create_dir_all(root.join("ok")).unwrap();
         let inside = root.join(estranha).join(".tmp-0123456789abcdef");
-        let skipped_file = root.join(OsStr::from_bytes(b"nome\xfe.txt"));
         let normal = root.join("ok/.tmp-fedcba9876543210");
         fs::write(&inside, b"sobra").unwrap();
-        fs::write(&skipped_file, b"da pessoa").unwrap();
         fs::write(&normal, b"sobra").unwrap();
 
         assert_eq!(
@@ -1498,7 +1496,6 @@ mod tests {
         );
 
         assert_eq!(fs::read(&inside).unwrap(), b"sobra");
-        assert_eq!(fs::read(&skipped_file).unwrap(), b"da pessoa");
         assert!(!normal.exists());
     }
 
@@ -1552,10 +1549,11 @@ mod tests {
         assert!(kept.stat(".tmp-0123456789abcdef").unwrap().is_file);
     }
 
-    /// P-44 (5): erro de varredura numa raiz para a varredura das raízes seguintes (o `?` de
-    /// `recover_all` antes de `Journal::remove`): a primeira raiz com pasta ilegível devolve
-    /// `Io(PermissionDenied)` e o temporário da segunda raiz fica; devolvida a permissão, a
-    /// chamada seguinte varre as duas.
+    /// P-44 (5): erro de varredura numa raiz para a varredura das raízes seguintes (o `?` do
+    /// laço de `recover_all`): a primeira raiz com pasta ilegível devolve `Io(PermissionDenied)`
+    /// e o temporário da segunda raiz fica; devolvida a permissão, a chamada seguinte varre as
+    /// duas. A ordem varredura → `Journal::remove` é do teste
+    /// `kept_survives_a_failed_sweep_and_is_reported_on_retry`.
     #[cfg(unix)]
     #[test]
     fn a_failed_sweep_of_one_root_leaves_the_next_root_untouched() {
@@ -1579,6 +1577,7 @@ mod tests {
         let roots = [first.clone(), second.clone()];
 
         let result = recover_all(&roots);
+        fs::set_permissions(first.join("bloqueada"), fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(
             result,
             Err(EngineError::Io(io::ErrorKind::PermissionDenied))
@@ -1586,7 +1585,6 @@ mod tests {
         assert!(blocked.exists());
         assert!(next.exists(), "a segunda raiz não devia ter sido varrida");
 
-        fs::set_permissions(first.join("bloqueada"), fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(recover_all(&roots), Ok(RootRecovery::default()));
         assert!(!blocked.exists());
         assert!(!next.exists());
