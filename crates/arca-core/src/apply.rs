@@ -500,7 +500,8 @@ pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
             Undo::RemoveDir { root, path } => {
                 // uma pasta de dentro da raiz sai pela pasta-pai aberta sem seguir link; se ela
                 // não abre, a pasta fica (não cai no caminho absoluto, que seguiria o link). A
-                // raiz e as de cima, criadas por caminho, saem por caminho
+                // raiz (que `open_parent` recusa) e as de cima, criadas por caminho, saem por
+                // caminho; `path` é sempre montado a partir de `root` por `stage`/`place_into`.
                 let inside_root = path != root && path.starts_with(&root);
                 match (open_parent(&root, &path), name_of(&path)) {
                     (Ok(Some(folder)), Ok(name)) if path != root => {
@@ -846,7 +847,7 @@ mod tests {
         let dir = TempDir::new();
         let root = dir.path().join("raiz");
         let outside = dir.path().join("fora");
-        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(root.join("sub/alvo")).unwrap();
         fs::create_dir_all(outside.join("alvo")).unwrap();
         let log = vec![Undo::RemoveDir {
             root: root.clone(),
@@ -855,16 +856,58 @@ mod tests {
 
         fs::rename(root.join("sub"), dir.path().join("sub-de-verdade")).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
-        // premissa: o link está no lugar e a pasta vazia de fora existe antes do desfazer
+        // premissa: o link está no lugar e as duas pastas vazias existem antes do desfazer
         assert!(fs::symlink_metadata(root.join("sub"))
             .unwrap()
             .file_type()
             .is_symlink());
-        assert!(outside.join("alvo").is_dir());
+        assert!(outside.join("alvo").is_dir() && dir.path().join("sub-de-verdade/alvo").is_dir());
 
         undo_all(log);
 
         assert!(outside.join("alvo").is_dir(), "apagou fora da raiz");
+        assert!(
+            dir.path().join("sub-de-verdade/alvo").is_dir(),
+            "apagou a pasta da raiz renomeada"
+        );
+    }
+
+    /// O caminho normal continua removendo as pastas criadas dentro da raiz; a raiz e os
+    /// ancestrais criados por caminho (`stage`) ainda saem pelo fallback `fs::remove_dir` (o
+    /// resíduo que o P-45 registra).
+    #[test]
+    fn undo_removes_created_folders_inside_the_root_and_its_created_ancestors() {
+        let dir = TempDir::new();
+        let base = dir.path().join("a");
+        let root = base.join("b/raiz");
+        let inside = root.join("sub/novo");
+        fs::create_dir_all(&inside).unwrap();
+        let log = vec![
+            Undo::RemoveDir {
+                root: root.clone(),
+                path: base.clone(),
+            },
+            Undo::RemoveDir {
+                root: root.clone(),
+                path: base.join("b"),
+            },
+            Undo::RemoveDir {
+                root: root.clone(),
+                path: root.clone(),
+            },
+            Undo::RemoveDir {
+                root: root.clone(),
+                path: root.join("sub"),
+            },
+            Undo::RemoveDir {
+                root: root.clone(),
+                path: inside.clone(),
+            },
+        ];
+
+        undo_all(log);
+
+        assert!(!inside.exists() && !base.exists(), "sobras do desfazer");
     }
 
     /// Um FIFO onde o arquivo deveria estar não trava o `plan`: abrir um FIFO sem `O_NONBLOCK`
