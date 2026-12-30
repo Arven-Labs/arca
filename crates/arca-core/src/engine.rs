@@ -2850,6 +2850,54 @@ fn open_journals(
     Ok(created)
 }
 
+/// Só nos testes: ponto observável de `mark_committed` antes de gravar o diário de cada raiz;
+/// devolver `Err` faz o `mark` falhar naquela raiz. Filtra pelo caminho da raiz (testes em
+/// paralelo) e o `Drop` do guard tira o gancho.
+#[cfg(test)]
+type MarkHook = Box<dyn FnMut(&Path) -> Result<(), EngineError> + Send>;
+
+#[cfg(test)]
+static MARK_HOOKS: Mutex<Vec<(usize, MarkHook)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+static NEXT_MARK_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+struct MarkHookGuard(usize);
+
+#[cfg(test)]
+impl Drop for MarkHookGuard {
+    fn drop(&mut self) {
+        MARK_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != self.0);
+    }
+}
+
+#[cfg(test)]
+#[must_use]
+fn install_mark_hook<F>(hook: F) -> MarkHookGuard
+where
+    F: FnMut(&Path) -> Result<(), EngineError> + Send + 'static,
+{
+    let id = NEXT_MARK_HOOK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    MARK_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((id, Box::new(hook)));
+    MarkHookGuard(id)
+}
+
+#[cfg(test)]
+fn run_mark_hooks(root: &Path) -> Result<(), EngineError> {
+    let mut hooks = MARK_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, hook) in hooks.iter_mut() {
+        hook(root)?;
+    }
+    Ok(())
+}
+
 /// Depois do `commit`: todos os arquivos já foram trocados, então a recuperação passa a
 /// terminar em vez de desfazer.
 fn mark_committed(
@@ -2860,6 +2908,8 @@ fn mark_committed(
     for root in roots {
         let mut journal = Journal::open(root, planned).in_apply(group);
         journal.phase = Phase::Committed;
+        #[cfg(test)]
+        run_mark_hooks(root)?;
         journal.save(root)?;
     }
     Ok(())
@@ -7880,6 +7930,53 @@ mod tests {
             .collect();
         let after: Vec<Journal> = roots.iter().map(load).collect();
         assert_eq!(after, expected);
+    }
+
+    /// P-46 6: a fiação do `apply` — `mark_committed` grava `committed` na primeira raiz e falha
+    /// na segunda; antes do desfazer, `demote_committed` tem de voltar a primeira para `open`.
+    /// O erro é `Io(Other)` para o `abandon` tratá-lo como queda de tarefa e manter os diários no
+    /// disco (com outro erro ele os apagaria, e a fase não daria para observar).
+    #[tokio::test]
+    async fn apply_demotes_a_marked_root_when_marking_the_next_root_fails() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        let config = rig.dir("config");
+        write(&vault, "a.md", b"1");
+        write(&config, "c.toml", b"1");
+        let roots = Roots {
+            vault: Some(vault.clone()),
+            config: Some(config.clone()),
+            secret: None,
+        };
+        let eng = rig.engine("pc");
+        let (v1, ..) = created(eng.snapshot(&roots, 1).await.unwrap());
+        write(&vault, "a.md", b"2");
+        write(&config, "c.toml", b"2");
+        let (v2, ..) = created(eng.snapshot(&roots, 2).await.unwrap());
+        // o `apply` roda nas pastas vivas, que precisam estar no estado de v1
+        write(&vault, "a.md", b"1");
+        write(&config, "c.toml", b"1");
+
+        let failing = config.clone();
+        let _hook = install_mark_hook(move |root| {
+            if root == failing.as_path() {
+                Err(EngineError::Io(io::ErrorKind::Other))
+            } else {
+                Ok(())
+            }
+        });
+
+        let error = eng.apply(Some(&v1), &v2, &roots).await.unwrap_err();
+        assert_eq!(error, EngineError::Io(io::ErrorKind::Other));
+        // o desfazer em memória rodou nos dois lados
+        assert_eq!(fs::read(vault.join("a.md")).unwrap(), b"1");
+        assert_eq!(fs::read(config.join("c.toml")).unwrap(), b"1");
+        // os diários ficaram (erro de "tarefa morta") e a primeira raiz voltou para `open`
+        for root in [vault.as_path(), config.as_path()] {
+            let journal = Journal::load(root).unwrap().unwrap();
+            assert_eq!(journal.phase, Phase::Open);
+            assert_eq!(journal.peers, Some(2));
+        }
     }
 
     /// Achado 9: raiz aninhada que o próprio `apply` criou (`p1/p2/raiz`) sai inteira se falhar.
