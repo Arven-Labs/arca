@@ -1036,7 +1036,11 @@ impl<S: BlobStore> Engine<S> {
         // leitura falhar, o conjunto fica vazio e a rodada segue como antes (quem devolve o
         // erro do arquivo numa rodada `Ok` é o `note_foreign` no fim)
         let known_foreign: HashSet<ObjectId> = match self.load_acks().await {
-            Ok(acks) => acks.known_above(mine).into_iter().collect(),
+            Ok(acks) => acks
+                .known_above(mine)
+                .into_iter()
+                .filter(|id| id.kind != ObjectKind::Manifest)
+                .collect(),
             Err(_) => HashSet::new(),
         };
         let known = |id: &ObjectId| {
