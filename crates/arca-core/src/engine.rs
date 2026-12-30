@@ -3096,7 +3096,9 @@ async fn abandon(log: Vec<Undo>, error: EngineError, journals: Journals) -> Engi
         let _ = tokio::task::spawn_blocking(move || {
             journals.roots.iter().for_each(|r| Journal::remove(r));
             // raiz que o `apply` criou: sai de novo se ficou vazia (não apaga o resto)
-            remove_created_dirs(&journals.created);
+            journals.created.iter().for_each(|r| {
+                let _ = fs::remove_dir(r);
+            });
         })
         .await;
     }
