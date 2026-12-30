@@ -498,12 +498,15 @@ pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
                 }
             }
             Undo::RemoveDir { root, path } => {
-                // uma pasta de dentro da raiz sai pela pasta-pai aberta sem seguir link; a raiz
-                // (e as de cima, que foram criadas por caminho) saem por caminho
+                // uma pasta de dentro da raiz sai pela pasta-pai aberta sem seguir link; se ela
+                // não abre, a pasta fica (não cai no caminho absoluto, que seguiria o link). A
+                // raiz e as de cima, criadas por caminho, saem por caminho
+                let inside_root = path != root && path.starts_with(&root);
                 match (open_parent(&root, &path), name_of(&path)) {
                     (Ok(Some(folder)), Ok(name)) if path != root => {
                         let _ = folder.rmdir(name);
                     }
+                    _ if inside_root => {}
                     _ => {
                         let _ = fs::remove_dir(&path);
                     }

@@ -3030,8 +3030,9 @@ struct Created {
 /// pasta **vazia**: se a pessoa pôs algo dentro, a pasta e o conteúdo ficam.
 ///
 /// Se a pasta-pai não abre (sumiu, virou link ou arquivo), o `undo_all` de `apply.rs` não apaga o
-/// arquivo (fica) e, para uma pasta, cai em `fs::remove_dir(path)` por caminho absoluto, que
-/// segue link e só remove pasta vazia: a promessa "sem seguir link" vale só quando o pai abre.
+/// arquivo nem a pasta criada dentro da raiz (ficam). A raiz e as pastas acima dela, criadas por
+/// caminho, ainda caem em `fs::remove_dir(path)`, que segue link no meio do caminho e só remove
+/// pasta vazia: a promessa "sem seguir link" vale para dentro da raiz.
 fn undo_restore(created: Created) {
     let _ = undo_all(created.steps);
     for root in &created.roots {
