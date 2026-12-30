@@ -1021,6 +1021,80 @@ mod tests {
     }
 
     #[test]
+    fn remove_dir_beneath_removes_an_empty_folder_under_a_symlinked_base() {
+        let base = TempDir::new();
+        let real = TempDir::new();
+        create_root_dir(&real.path().join("pai/filho")).unwrap();
+        symlink(real.path(), base.path().join("link")).unwrap();
+        remove_dir_beneath(&base.path().join("link"), Path::new("pai/filho")).unwrap();
+        assert!(fs::symlink_metadata(real.path().join("pai/filho")).is_err());
+        fs::write(real.path().join("pai/keep"), b"x").unwrap();
+        assert!(remove_dir_beneath(&base.path().join("link"), Path::new("pai")).is_err());
+        assert!(real.path().join("pai/keep").is_file());
+    }
+
+    #[test]
+    fn remove_dir_beneath_refuses_a_link_in_the_relative_path() {
+        let tmp = TempDir::new();
+        let outside = TempDir::new();
+        fs::create_dir_all(outside.path().join("alvo")).unwrap();
+        fs::create_dir_all(tmp.path().join("base/p1")).unwrap();
+        fs::rename(tmp.path().join("base/p1"), tmp.path().join("base/p1-real")).unwrap();
+        symlink(outside.path(), tmp.path().join("base/p1")).unwrap();
+        let err = remove_dir_beneath(&tmp.path().join("base"), Path::new("p1/alvo")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotADirectory);
+        assert!(outside.path().join("alvo").is_dir());
+    }
+
+    #[test]
+    fn remove_dir_beneath_does_not_follow_a_link_at_the_last_name() {
+        let tmp = TempDir::new();
+        let outside = TempDir::new();
+        fs::create_dir_all(tmp.path().join("base")).unwrap();
+        symlink(outside.path(), tmp.path().join("base/alvo")).unwrap();
+        let err = remove_dir_beneath(&tmp.path().join("base"), Path::new("alvo")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotADirectory);
+        assert!(fs::symlink_metadata(tmp.path().join("base/alvo"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(outside.path().is_dir());
+    }
+
+    #[test]
+    fn remove_dir_beneath_refuses_an_empty_relative_path() {
+        let tmp = TempDir::new();
+        let err = remove_dir_beneath(tmp.path(), Path::new("")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn remove_dir_beneath_works_when_the_base_has_no_read_permission() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new();
+        let base = tmp.path().join("blocked");
+        fs::create_dir(&base).unwrap();
+        create_root_dir(&base.join("p1/p2")).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o311)).unwrap();
+        let privileged = fs::read_dir(&base).is_ok();
+        let (first, second) = if privileged {
+            (Ok(()), Ok(()))
+        } else {
+            (
+                remove_dir_beneath(&base, Path::new("p1/p2")),
+                remove_dir_beneath(&base, Path::new("p1")),
+            )
+        };
+        let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o755));
+        if privileged {
+            return;
+        }
+        first.unwrap();
+        second.unwrap();
+        assert!(fs::symlink_metadata(base.join("p1")).is_err());
+    }
+
+    #[test]
     fn is_empty_ignores_dot_entries_and_sees_any_entry() {
         let tmp = TempDir::new();
         create_root_dir(&tmp.path().join("vazia")).unwrap();
