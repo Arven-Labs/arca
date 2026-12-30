@@ -1903,12 +1903,13 @@ mod tests {
             objects.push((id, bytes));
         }
         let ids: Vec<ObjectId> = objects.iter().map(|(id, _)| *id).collect();
+        let before = hub.seen().len();
         let got = store.get_manifests(&ids).await;
         assert_eq!(got.len(), ids.len());
         for ((id, bytes), result) in objects.iter().zip(got) {
             assert_eq!(result, Ok(Some(bytes.clone())), "{id}");
         }
-        let seen = hub.seen();
+        let seen = hub.seen().split_off(before);
         assert_eq!(seen.len(), 2, "{seen:?}");
         assert!(seen
             .iter()
@@ -1923,6 +1924,7 @@ mod tests {
             let (b, b_bytes) = obj(ObjectKind::Manifest, b"b");
             store.put(&a, &a_bytes).await.unwrap();
             store.put(&b, &b_bytes).await.unwrap();
+            let before = hub.seen().len();
             hub.state
                 .lock()
                 .unwrap()
@@ -1930,7 +1932,7 @@ mod tests {
                 .push_back((status, None));
             let got = store.get_manifests(&[a, b]).await;
             assert_eq!(got, vec![Ok(Some(a_bytes)), Ok(Some(b_bytes))], "{status}");
-            let seen = hub.seen();
+            let seen = hub.seen().split_off(before);
             assert_eq!(seen.len(), 3, "{status}: {seen:?}");
             assert_eq!(
                 (seen[0].method.as_str(), seen[0].path.as_str()),
@@ -1996,9 +1998,10 @@ mod tests {
             hex_text(&a_bytes)
         );
         hub.state.lock().unwrap().force_batch_body = Some(body.into_bytes());
+        let before = hub.seen().len();
         let got = store.get_manifests(&[a, b]).await;
         assert_eq!(got, vec![Ok(Some(a_bytes)), Ok(Some(b_bytes))]);
-        let seen = hub.seen();
+        let seen = hub.seen().split_off(before);
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].method, "POST");
         assert_eq!(seen[1].method, "GET");
@@ -2019,10 +2022,11 @@ mod tests {
             let (b, b_bytes) = obj(ObjectKind::Manifest, b"b");
             store.put(&a, &a_bytes).await.unwrap();
             store.put(&b, &b_bytes).await.unwrap();
+            let before = hub.seen().len();
             hub.state.lock().unwrap().force_status = Some(status);
             let got = store.get_manifests(&[a, b]).await;
             assert_eq!(got, vec![Err(expected.clone()), Err(expected)], "{status}");
-            let seen = hub.seen();
+            let seen = hub.seen().split_off(before);
             assert_eq!(seen.len(), 1, "{status}: {seen:?}");
             assert_eq!(seen[0].method, "POST");
         }
@@ -2034,9 +2038,10 @@ mod tests {
         let (a, a_bytes) = obj(ObjectKind::Manifest, b"a");
         let (missing, _) = obj(ObjectKind::Manifest, b"missing");
         store.put(&a, &a_bytes).await.unwrap();
+        let before = hub.seen().len();
         let got = store.get_manifests(&[a, missing]).await;
         assert_eq!(got, vec![Ok(Some(a_bytes)), Ok(None)]);
-        let seen = hub.seen();
+        let seen = hub.seen().split_off(before);
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].method, "POST");
         assert_eq!(seen[1].method, "GET");
@@ -2048,9 +2053,10 @@ mod tests {
         assert_eq!(store.manifest_batch_limit(), MAX_BATCH_IDS);
         let (blob, bytes) = obj(ObjectKind::Blob, b"b");
         store.put(&blob, &bytes).await.unwrap();
+        let before = hub.seen().len();
         let got = store.get_manifests(&[blob]).await;
         assert_eq!(got, vec![Ok(Some(bytes))]);
-        let seen = hub.seen();
+        let seen = hub.seen().split_off(before);
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].method, "GET");
     }

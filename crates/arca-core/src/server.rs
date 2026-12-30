@@ -980,11 +980,13 @@ mod tests {
         let (_dir, store) = setup();
         let (small, small_bytes) = obj(ObjectKind::Manifest, b"pequeno");
         put(&store, &small, &small_bytes).await;
+        let (after, after_bytes) = obj(ObjectKind::Manifest, b"depois");
+        put(&store, &after, &after_bytes).await;
         let big = vec![b'x'; MAX_BATCH_RESPONSE_BYTES / 2];
         let big_id = ObjectId::of(ObjectKind::Manifest, &big);
         store.put(&big_id, &big).await.unwrap();
 
-        let reply = handle(&store, "POST", BATCH, &batch_body(&[small, big_id, small])).await;
+        let reply = handle(&store, "POST", BATCH, &batch_body(&[small, big_id, after])).await;
         assert_eq!(batch_entries(&reply), vec![(hex(&small), small_bytes)]);
 
         let reply = handle(&store, "POST", BATCH, &batch_body(&[big_id, small])).await;
