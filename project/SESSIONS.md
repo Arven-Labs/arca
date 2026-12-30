@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-30 — Sessão 259 (individual, P-54: teste do binário para as chaves públicas de ordem pequena; arca#1006)
+
+- **Pedido**: "Segue a recomendação: siga com a sessão individual de ~10 min que fecha o teste faltante do P-54 no binário real (`crates/arca-gateway/tests/binary_config.rs` + lista de `token.rs:35`), caracterização sem mudança de produção; 1 teste, 1 PR e CI, com o fluxo normal."
+- **Feito**: `crates/arca-gateway/tests/binary_config.rs` ganhou a const `SMALL_ORDER` (8 hex copiados de `src/token.rs:35`, como `tests/token.rs:712`), o teste `the_binary_refuses_each_small_order_public_key_without_echoing_it` (roda o binário real com cada chave e exige `(Some(1), "", "arca-gateway: invalid token verification configuration\n")`, sem eco) e docstring do módulo atualizada. Nenhuma linha de produção mudou. `project/PENDING.md` (P-54) registra a fatia e o limite da lista copiada.
+- **Testes**: caracterização, verde de primeira (sem rodada vermelha). Premissa lida: `GatewayConfig::from_lookup` mapeia `Verifier::new`/`WeakKey` para `ConfigError::InvalidTokenConfig` (`config.rs:229`), `main.rs:70-72` imprime `arca-gateway: {error}` e sai 1; `parse_token_keys`/`Verifier::new` rodam antes de `ENV_S3_*`. **CI de `bd76d8175792922072a7697bc7a78f58f14f57fb`**: `Rust` 52666363135 (log: `tests/binary_config.rs`: 3 passed, 0 failed, incluindo o teste novo), `Gateway image` 52666363262 e `CI Private Files` 52666363096, todos `success`.
+- **Revisão**: `adversarial-reviewer` em `bd76d81` (`/tmp/opencode/arca-p54-binary/adversarial-reviewer.md`): sem crítico; 1 importante (I1: PENDING/SESSIONS precisavam entrar no commit do PR, aplicado) e 3 sugestões (S2: limite da lista copiada no PENDING, aplicado; S1 controle vizinho de ordem pequena no binário e S3 helper da tupla de recusa, não aplicados). Sem `security-auditor`: nenhuma linha de produção.
+- **Mutações**: não rodadas (escopo pedido: 1 teste, 1 PR e CI); limite registrado. A prova do teste fica no CI e na leitura do caminho de recusa.
+- **Não verificado**: mutações não rodadas; nada compilado na VM (só `rustfmt --check`); o CI só roda Linux; a lista hex duplicada pode divergir se `SMALL_ORDER_PUBLIC_KEYS` mudar (unitário de `token.rs`/`config.rs` também tem cópia própria).
+
 ### 2026-12-29 — Sessão 258 (individual, P-56 (2): o `pull` pula época estrangeira já anotada no `.foreign`; arca#999)
 
 - **Pedido**: "Segue em código: o dono pediu para continuar em código em tudo. Pegue a próxima fatia segura do PENDING do arca e siga o fluxo; se depender de decisão do dono, pare e mostre." Escolha da IA (delegada): P-56 (2), li o item inteiro e `Engine::pull`/`foreign.rs`/`replicate.rs`; nenhuma decisão do dono.
