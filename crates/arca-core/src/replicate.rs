@@ -5197,10 +5197,9 @@ mod tests {
         assert_eq!(seen_epochs(&tmp), Some(vec![0]));
     }
 
-    /// O `.foreign` corrompido não impede a rodada `Ok` de copiar: o erro sai no fim, do
-    /// `note_foreign` (a leitura do início, que só alimenta o pulo, falha e segue).
-    /// Rodada `Ok` cujo `.foreign` está corrompido: o erro sai no fim (`note_foreign`), mas o
-    /// que ela leu de época antiga ainda vai para o `.seen` antes disso (P-56 (1)).
+    /// Rodada `Ok` com o `.foreign` corrompido (falha de leitura em `note_foreign`): o erro sai
+    /// no fim, mas o que ela leu de época antiga ainda vai para o `.seen` antes disso (P-56 (1)).
+    /// A falha de gravação em `note_foreign` segue o mesmo ramo do `foreign?`.
     #[tokio::test]
     async fn a_round_that_cannot_save_the_foreign_file_still_records_the_old_ones_it_read() {
         let tmp = TempDir::new();
@@ -5227,6 +5226,8 @@ mod tests {
         assert!(source.gets().is_empty(), "{:?}", source.gets());
     }
 
+    /// O `.foreign` corrompido não impede a rodada `Ok` de copiar: o erro sai no fim, do
+    /// `note_foreign` (a leitura do início, que só alimenta o pulo, falha e segue).
     #[tokio::test]
     async fn a_round_that_copies_with_a_corrupt_foreign_file_fails_closed_at_the_end() {
         let tmp = TempDir::new();
