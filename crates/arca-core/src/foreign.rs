@@ -176,9 +176,8 @@ impl ForeignAcks {
     /// um par de época `<= mine` não entra, porque depois de re-parear o mesmo id pode ser da
     /// época do dispositivo e abrir com as chaves dele.
     pub(crate) fn known_above(&self, mine: u32) -> Vec<ObjectId> {
-        self.entries
+        self.pending
             .iter()
-            .chain(self.pending.iter())
             .filter(|(epoch, _)| *epoch > mine)
             .map(|(_, hash)| ObjectId {
                 kind: ObjectKind::Manifest,
