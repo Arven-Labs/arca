@@ -486,19 +486,23 @@ pub(crate) fn is_temp_name(name: &str) -> bool {
 }
 
 /// Remove a pasta vazia `path`, criada pelo `apply`, sem seguir link em nenhum componente de
-/// `created`: sobe até a pasta mais alta da corrente que também está em `created` e abre o
-/// primeiro ancestral fora dela (a base, que pode ter link no caminho, escolhido por quem
-/// configurou a raiz); o resto desce com `remove_dir_beneath`, com `O_NOFOLLOW` nos
-/// componentes criados (P-45: um ancestral trocado por link faz a pasta ficar, não apaga fora).
-/// Erros são ignorados: pasta que a pessoa encheu, sumiu ou trocaram por link continua onde
-/// está. Limite: grafias misturadas do mesmo ancestral (absoluto contra relativo, `./`) não são
-/// reconhecidas como iguais, como em `check_disjoint`.
+/// `created` no Unix (fora dele `remove_dir_beneath` remove por caminho, como antes): sobe até
+/// a pasta mais alta da corrente que também está em `created` (nunca `/`) e abre o primeiro
+/// ancestral fora dela (a base, que pode ter link no caminho, escolhido por quem configurou a
+/// raiz); o resto desce com `remove_dir_beneath`, com `O_NOFOLLOW` nos componentes criados
+/// (P-45: um ancestral trocado por link faz a pasta ficar, não apaga fora). Erros são ignorados:
+/// pasta que a pessoa encheu, sumiu ou trocaram por link continua onde está. Limite: grafias
+/// misturadas do mesmo ancestral (absoluto contra relativo, `./`) não são reconhecidas como
+/// iguais, como em `check_disjoint`.
 pub(crate) fn remove_created_dir(path: &Path, created: &[PathBuf]) {
     if path.as_os_str().is_empty() {
         return;
     }
     let mut top = path;
-    while let Some(parent) = top.parent().filter(|p| !p.as_os_str().is_empty()) {
+    while let Some(parent) = top
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && *p != Path::new("/"))
+    {
         if created.iter().any(|c| c.as_path() == parent) {
             top = parent;
         } else {
@@ -924,7 +928,8 @@ mod tests {
     /// P-45 (B): a raiz e os ancestrais criados por `stage` também saem do `undo_all` sem
     /// seguir link em nenhum componente criado: trocar um ancestral por um link para fora não
     /// pode apagar a pasta vazia do lado de fora (antes, o fallback `fs::remove_dir` seguia o
-    /// link).
+    /// link). O controle positivo é
+    /// `undo_removes_created_folders_inside_the_root_and_its_created_ancestors`.
     #[cfg(unix)]
     #[test]
     fn undo_does_not_remove_root_or_ancestors_through_a_swapped_symlink() {
@@ -965,6 +970,43 @@ mod tests {
         assert!(
             dir.path().join("a-de-verdade/b/raiz").is_dir(),
             "apagou a pasta da raiz renomeada"
+        );
+        assert!(fs::symlink_metadata(&base)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    /// Duas raízes com um ancestral criado em comum: o `undo_all` remove as raízes antes do
+    /// ancestral (ordem de criação ao reverso) e cada raiz usa a mesma base pelo `created`.
+    #[test]
+    fn undo_removes_a_shared_ancestor_after_both_created_roots() {
+        let dir = TempDir::new();
+        let shared = dir.path().join("shared");
+        let vault = shared.join("vault");
+        let config = shared.join("config");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        let log = vec![
+            Undo::RemoveDir {
+                root: vault.clone(),
+                path: shared.clone(),
+            },
+            Undo::RemoveDir {
+                root: vault.clone(),
+                path: vault.clone(),
+            },
+            Undo::RemoveDir {
+                root: config.clone(),
+                path: config.clone(),
+            },
+        ];
+
+        undo_all(log);
+
+        assert!(
+            !vault.exists() && !config.exists() && !shared.exists(),
+            "sobras do desfazer"
         );
     }
 
