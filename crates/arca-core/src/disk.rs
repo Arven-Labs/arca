@@ -900,8 +900,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new();
         let s = store(&tmp);
+        let blob = s.root().join("blob");
         let manifest = s.root().join("manifest");
-        std::fs::write(s.root().join("blob").join(ORPHAN), b"x").unwrap();
+        std::fs::write(blob.join(ORPHAN), b"x").unwrap();
         std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::read_dir(&manifest).is_ok() {
             // rodando como root: permissão não barra a leitura, o teste não prova nada
@@ -919,6 +920,35 @@ mod tests {
             !text.contains("arca-test") && !text.contains("store"),
             "{text}"
         );
+        // a pasta anterior (`blob`) já tinha sido varrida antes do erro em `manifest`
+        assert!(names(&blob).is_empty());
+    }
+
+    #[tokio::test]
+    async fn sweep_reports_a_folder_that_is_not_a_folder_and_leaves_the_next_one_alone() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let blob = s.root().join("blob");
+        let manifest = s.root().join("manifest");
+        std::fs::remove_dir_all(&blob).unwrap();
+        std::fs::write(&blob, b"x").unwrap();
+        std::fs::write(manifest.join(ORPHAN), b"x").unwrap();
+        // premissa: o órfão de `manifest` existe antes da varredura
+        assert!(manifest.join(ORPHAN).exists());
+
+        let result = s.sweep_orphans(Duration::ZERO).await;
+        let text = format!("{result:?}");
+        assert_eq!(
+            result,
+            Err(StoreError::Unavailable(ErrorKind::NotADirectory)),
+            "{text}"
+        );
+        assert!(
+            !text.contains("arca-test") && !text.contains("store"),
+            "{text}"
+        );
+        // parou no primeiro erro: o órfão da pasta seguinte não foi apagado
+        assert!(manifest.join(ORPHAN).exists());
     }
 
     #[tokio::test]
