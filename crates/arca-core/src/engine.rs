@@ -8056,6 +8056,39 @@ mod tests {
         assert!(!tmp.exists());
     }
 
+    /// P-44 (5): a trava das raízes não é só adquirida antes da varredura, fica viva durante
+    /// `recover_all` — uma segunda trava na mesma pasta, aberta por outro fd (`flock` é por
+    /// descrição de arquivo aberto, `dirfd.rs`), dá `Busy` no gancho da varredura de temporários.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recover_holds_the_folder_lock_while_sweeping_temporaries() {
+        use crate::journal::install_before_open_hook;
+        use std::sync::{Arc, Mutex};
+
+        let h = hist().await;
+        let tmp = h.target.join(".tmp-0123456789abcdef");
+        fs::write(&tmp, b"sobra").unwrap();
+        let eng = h.rig.engine("pc");
+        let roots = vault_only(&h.target);
+
+        let target = h.target.clone();
+        let busy = Arc::new(Mutex::new(Vec::new()));
+        let seen = busy.clone();
+        let _hook = install_before_open_hook(move |path| {
+            if path == target.as_path() {
+                let locked = matches!(
+                    lock_roots(std::slice::from_ref(&target)),
+                    Err(EngineError::Busy)
+                );
+                seen.lock().unwrap().push(locked);
+            }
+        });
+
+        assert_eq!(eng.recover(&roots).await, Ok(Recovered::default()));
+        assert_eq!(*busy.lock().unwrap(), vec![true]);
+        assert!(!tmp.exists());
+    }
+
     #[tokio::test]
     async fn recover_reports_what_it_would_not_touch() {
         let h = hist().await;

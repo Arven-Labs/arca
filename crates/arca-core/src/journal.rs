@@ -373,6 +373,35 @@ fn run_before_open_hooks(path: &Path) {
     }
 }
 
+#[cfg(all(test, unix))]
+pub(crate) struct BeforeOpenHookGuard(usize);
+
+#[cfg(all(test, unix))]
+impl Drop for BeforeOpenHookGuard {
+    fn drop(&mut self) {
+        BEFORE_OPEN_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != self.0);
+    }
+}
+
+/// Só nos testes: instala um gancho chamado antes de `open_in_chain` na varredura de
+/// `remove_orphan_temporaries`; o `Drop` do guard tira o gancho.
+#[cfg(all(test, unix))]
+#[must_use]
+pub(crate) fn install_before_open_hook<F>(hook: F) -> BeforeOpenHookGuard
+where
+    F: FnMut(&Path) + Send + 'static,
+{
+    let id = NEXT_SWEEP_HOOK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    BEFORE_OPEN_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((id, Box::new(hook)));
+    BeforeOpenHookGuard(id)
+}
+
 /// Apaga temporários órfãos do `write_atomic` (`.tmp-<16 hex minúsculo>`, arquivo regular) em
 /// toda a árvore de `root`, sem seguir link (P-44 5, P-25). O `recover` chama isto sob a trava
 /// das raízes, antes de remover os diários: se a varredura falhar, os diários ficam e a próxima
@@ -1616,33 +1645,6 @@ mod tests {
         assert!(!next.exists());
     }
 
-    #[cfg(unix)]
-    struct SweepHookGuard(usize);
-
-    #[cfg(unix)]
-    impl Drop for SweepHookGuard {
-        fn drop(&mut self) {
-            BEFORE_OPEN_HOOKS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|(id, _)| *id != self.0);
-        }
-    }
-
-    #[cfg(unix)]
-    #[must_use]
-    fn install_sweep_hook<F>(hook: F) -> SweepHookGuard
-    where
-        F: FnMut(&Path) + Send + 'static,
-    {
-        let id = NEXT_SWEEP_HOOK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        BEFORE_OPEN_HOOKS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((id, Box::new(hook)));
-        SweepHookGuard(id)
-    }
-
     /// Duas subpastas irmãs e os papéis pela ordem real do `read_dir` da raiz: a pilha de
     /// `remove_orphan_temporaries` é LIFO, então a pasta devolvida por último é visitada
     /// primeiro (a que falha); a primeira é a irmã que a varredura só alcança se o erro da
@@ -1681,7 +1683,7 @@ mod tests {
         let target = gone.clone();
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
-        let _hook = install_sweep_hook(move |path| {
+        let _hook = install_before_open_hook(move |path| {
             if path == target.as_path() {
                 assert!(path.is_dir());
                 fs::remove_dir(path).unwrap();
@@ -1716,7 +1718,7 @@ mod tests {
         let target = swapped.clone();
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
-        let _hook = install_sweep_hook(move |path| {
+        let _hook = install_before_open_hook(move |path| {
             if path == target.as_path() {
                 assert!(path.is_dir());
                 fs::remove_dir(path).unwrap();
