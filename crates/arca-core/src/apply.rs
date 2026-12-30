@@ -835,6 +835,35 @@ mod tests {
         );
     }
 
+    /// A pasta-pai de uma pasta criada dentro da raiz foi trocada por um link depois do `stage`:
+    /// o desfazer não pode apagar, pelo caminho absoluto, uma pasta vazia do lado de fora.
+    #[cfg(unix)]
+    #[test]
+    fn undo_does_not_remove_a_folder_through_a_parent_swapped_for_a_symlink() {
+        let dir = TempDir::new();
+        let root = dir.path().join("raiz");
+        let outside = dir.path().join("fora");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(outside.join("alvo")).unwrap();
+        let log = vec![Undo::RemoveDir {
+            root: root.clone(),
+            path: root.join("sub/alvo"),
+        }];
+
+        fs::rename(root.join("sub"), dir.path().join("sub-de-verdade")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+        // premissa: o link está no lugar e a pasta vazia de fora existe antes do desfazer
+        assert!(fs::symlink_metadata(root.join("sub"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(outside.join("alvo").is_dir());
+
+        undo_all(log);
+
+        assert!(outside.join("alvo").is_dir(), "apagou fora da raiz");
+    }
+
     /// Um FIFO onde o arquivo deveria estar não trava o `plan`: abrir um FIFO sem `O_NONBLOCK`
     /// esperaria um escritor para sempre.
     #[cfg(unix)]
