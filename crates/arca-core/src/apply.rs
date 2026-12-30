@@ -537,7 +537,7 @@ pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
     let created: Vec<PathBuf> = log
         .iter()
         .filter_map(|step| match step {
-            Undo::RemoveDir { root, path } if path == root || !path.starts_with(root) => {
+            Undo::RemoveDir { root, path } if path != root && path.starts_with(root) => {
                 Some(path.clone())
             }
             _ => None,
