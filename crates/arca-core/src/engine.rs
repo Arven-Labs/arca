@@ -1037,7 +1037,7 @@ impl<S: BlobStore> Engine<S> {
         // erro do arquivo numa rodada `Ok` é o `note_foreign` no fim)
         let known_foreign: HashSet<ObjectId> = match self.load_acks().await {
             Ok(acks) => acks.known_above(mine).into_iter().collect(),
-            Err(_) => HashSet::new(),
+            Err(e) => return Err(e),
         };
         let known = |id: &ObjectId| {
             old.is_older(id, mine)
