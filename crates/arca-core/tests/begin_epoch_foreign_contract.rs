@@ -25,9 +25,9 @@
 //! - (b) Retomada com forjados de época 2 **e** um manifest de época 2 que abre com a chave nova:
 //!   passa (`Unchanged`), porque só o `next.load()` roda. O veto de um `self.load()` na retomada
 //!   viria já com 0 ou 1 forjado, porque o próprio manifest publicado (época 2) é "mais novo" para
-//!   as chaves velhas; os 257 só o tornam irrecuperável (257 + 1 > `MAX_ACKS`). Por isso há o caso
+//!   as chaves velhas; os 4097 só o tornam irrecuperável (4097 + 1 > `MAX_ACKS`). Por isso há o caso
 //!   com 1 forjado (o `Engine` velho está vetado e a retomada passa: a retomada não chama
-//!   `self.load()`, sem depender do teto) e o com 257. O controle (257 forjados sem o manifest da
+//!   `self.load()`, sem depender do teto) e o com 4097. O controle (4097 forjados sem o manifest da
 //!   tentativa anterior) dá `NeedsNewKey`.
 //! - (d) Depois de uma rotação bem-sucedida com **um** forjado de época 2 no armazenamento (que
 //!   foi reconhecido para a rotação passar), o `snapshot` do `Engine` novo dá `Diverged { tips: 1,
@@ -309,17 +309,17 @@ async fn with_state_a_forged_epoch_2_object_gives_the_same_veto_as_a_legitimate_
     a_forged_epoch_2_object_gives_the_same_veto(true).await;
 }
 
-/// Quantos forjados passam do teto de reconhecidos (`MAX_ACKS` = 256, `foreign.rs`, privado ao
+/// Quantos forjados passam do teto de reconhecidos (`MAX_ACKS` = 4096, `foreign.rs`, privado ao
 /// crate; `foreign_ack_cap.rs` prova a fronteira).
-const FORGED: usize = 257;
+const FORGED: usize = 4097;
 
 /// (b) Retomada: uma tentativa anterior de `a` com K2 publicou o manifest de época 2 e caiu antes
 /// de gravar o estado (simulada por um `Engine` sem estado, que o `begin_epoch` não grava), e
 /// depois `forged_count` forjados de época 2 foram gravados. O `begin_epoch(K2)` toma o caminho da
 /// retomada: só o `next.load()` roda, e nada veta. Um `self.load()` aqui vetaria já com 0 ou 1
 /// forjado, porque o próprio manifest publicado (época 2) é "mais novo" para as chaves velhas
-/// (premissa 2 afirma isso para o `Engine` velho); só o teto de 256 tornaria o veto irrecuperável
-/// (`forged_count + 1` > 256 com 257). Com 1 forjado o teto não entra: o caso documenta que "a
+/// (premissa 2 afirma isso para o `Engine` velho); só o teto de 4096 tornaria o veto irrecuperável
+/// (`forged_count + 1` > 4096 com 4097). Com 1 forjado o teto não entra: o caso documenta que "a
 /// retomada não chama `self.load()`" e que a causa não é o teto (não é detector de mutação a mais,
 /// ver o teste com 1 forjado).
 async fn resuming_with_forged_epoch_2_objects_goes_through(with_state: bool, forged_count: usize) {
@@ -387,18 +387,18 @@ async fn resuming_with_forged_epoch_2_objects_goes_through(with_state: bool, for
 }
 
 #[tokio::test]
-async fn without_state_resuming_with_257_forged_epoch_2_objects_goes_through() {
+async fn without_state_resuming_with_4097_forged_epoch_2_objects_goes_through() {
     resuming_with_forged_epoch_2_objects_goes_through(false, FORGED).await;
 }
 
 #[tokio::test]
-async fn with_state_resuming_with_257_forged_epoch_2_objects_goes_through() {
+async fn with_state_resuming_with_4097_forged_epoch_2_objects_goes_through() {
     resuming_with_forged_epoch_2_objects_goes_through(true, FORGED).await;
 }
 
 /// Documenta a atribuição: com 1 forjado o `Engine` velho já está vetado (o manifest publicado
 /// basta) e a retomada passa, ou seja, ela não chama `self.load()` e a causa não é o teto. Não é
-/// um detector de mutação a mais: o caso de 257 já cai com qualquer mutação que faça a retomada
+/// um detector de mutação a mais: o caso de 4097 já cai com qualquer mutação que faça a retomada
 /// chamar `self.load()`.
 #[tokio::test]
 async fn without_state_resuming_with_1_forged_epoch_2_object_goes_through_though_the_old_engine_is_vetoed(
@@ -412,17 +412,18 @@ async fn with_state_resuming_with_1_forged_epoch_2_object_goes_through_though_th
     resuming_with_forged_epoch_2_objects_goes_through(true, 1).await;
 }
 
-/// (b) Controle: os mesmos 257 forjados de época 2 **sem** o manifest da tentativa anterior. A
+/// (b) Controle: os mesmos 4097 forjados de época 2 **sem** o manifest da tentativa anterior. A
 /// 1ª tentativa roda o `self.load()` das chaves velhas e o veto é permanente (reconhecer tudo
 /// deixa 1 sem reconhecer, `foreign_ack_cap.rs`). É a diferença para o teste de cima: o que muda
 /// é só haver ou não um manifest que abre com K2.
 #[tokio::test]
-async fn control_the_same_257_forged_objects_without_the_earlier_manifest_veto_the_first_attempt() {
+async fn control_the_same_4097_forged_objects_without_the_earlier_manifest_veto_the_first_attempt()
+{
     let (lab, engine) = setup(false).await;
     let forged = flood(&lab.store, FORGED, NEXT_EPOCH).await;
     let forged_hashes: HashSet<[u8; 32]> = forged.iter().map(|id| id.hash).collect();
     assert_eq!(lab.manifest_count().await, FORGED + 1);
-    // premissa: com K2 não há ponta (1ª tentativa) e os 257 são ilegíveis
+    // premissa: com K2 não há ponta (1ª tentativa) e os 4097 são ilegíveis
     let (tips, unreadable) = what_the_new_keys_see(&lab).await;
     assert!(tips.is_empty());
     assert_eq!(unreadable, forged_hashes);
@@ -443,7 +444,7 @@ async fn control_the_same_257_forged_objects_without_the_earlier_manifest_veto_t
 
 /// (d) Um **único** forjado de época 2 no armazenamento. A rotação passa depois de a pessoa
 /// reconhecê-lo (sem isso é o veto do item (a)); o `Engine` novo o vê como ilegível da própria
-/// época (`rejected`), e o `snapshot` seguinte recusa com `Diverged`. O ADR mediu isto para 256;
+/// época (`rejected`), e o `snapshot` seguinte recusa com `Diverged`. O ADR mediu isto para 4096;
 /// aqui é para 1.
 async fn one_forged_epoch_2_object_makes_the_next_snapshot_diverge(with_state: bool) {
     let (lab, engine) = setup(with_state).await;

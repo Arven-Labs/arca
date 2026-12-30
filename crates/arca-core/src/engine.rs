@@ -760,8 +760,8 @@ impl<S: BlobStore> Engine<S> {
 
     /// Reconhece `acknowledged`: o que a pessoa **viu** em `foreign_epochs`, par a par
     /// `(época, id)` (ADR 0018). O consumidor deve mostrar a lista antes de chamar. Não apaga
-    /// nada. Guarda os 256 mais recentes (passou, sai o mais antigo, que bloqueia de novo se
-    /// ainda existir). Também tira do que está pendente (P-47b). Sem `with_state` o
+    /// nada. Guarda os `MAX_ACKS` mais recentes (hoje 4096; passou, sai o mais antigo, que
+    /// bloqueia de novo se ainda existir). Também tira do que está pendente (P-47b). Sem `with_state` o
     /// reconhecimento vale só na memória deste `Engine` e é herdado pelo `Engine` novo do
     /// `begin_epoch`. **Passe só pares que `foreign_epochs()` devolveu:** a época gravada é
     /// confiada ao `pull`, que pula sem baixar o id de época maior que a das chaves (P-56 (2));
@@ -3874,18 +3874,18 @@ mod tests {
         assert!(third.foreign_epochs().await.unwrap().is_empty());
     }
 
-    /// Passou do teto, sai o mais antigo: nunca é erro, e o que saiu bloqueia de novo.
+    /// Passou do teto (4096), sai o mais antigo: nunca é erro, e o que saiu bloqueia de novo.
     #[tokio::test]
     async fn past_the_cap_the_oldest_acknowledgements_leave_without_an_error() {
         let rig = Rig::new();
         let vault = rig.dir("vault");
         rotated(&rig, &vault).await;
-        for counter in 2..=300u64 {
+        for counter in 2..=4140u64 {
             put_epoch_manifest(&rig, 2, None, counter).await;
         }
         let stale = guarded(&rig, "pc", &state_path(&rig));
         let all = stale.foreign_epochs().await.unwrap();
-        assert_eq!(all.len(), 300);
+        assert_eq!(all.len(), 4140);
 
         stale.acknowledge_foreign(&all).await.unwrap();
         assert_eq!(stale.foreign_epochs().await.unwrap(), &all[..44]);

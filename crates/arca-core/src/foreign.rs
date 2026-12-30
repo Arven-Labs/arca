@@ -273,37 +273,75 @@ mod tests {
         assert_eq!(acks.entries.len(), 1);
     }
 
+    /// O novo teto de reconhecidos é 4096.
+    const CAP_4096: usize = 4096;
+
+    fn hash_id(n: u32) -> ObjectId {
+        let mut hash = [0u8; 32];
+        hash[..4].copy_from_slice(&n.to_be_bytes());
+        ObjectId {
+            kind: ObjectKind::Manifest,
+            hash,
+        }
+    }
+
     /// Passou do teto: sai o mais antigo, nunca vira erro.
     #[test]
     fn past_the_cap_the_oldest_leave_and_the_newest_stay() {
         let mut acks = ForeignAcks::default();
-        for n in 0..300u32 {
-            let mut hash = [0u8; 32];
-            hash[..4].copy_from_slice(&n.to_be_bytes());
-            acks.add(
-                2,
-                &ObjectId {
-                    kind: ObjectKind::Manifest,
-                    hash,
-                },
-            );
+        for n in 0..(CAP_4096 as u32 + 44) {
+            acks.add(2, &hash_id(n));
         }
-        assert_eq!(acks.entries.len(), MAX_ACKS);
-        let at = |n: u32| {
-            let mut hash = [0u8; 32];
-            hash[..4].copy_from_slice(&n.to_be_bytes());
-            ObjectId {
-                kind: ObjectKind::Manifest,
-                hash,
-            }
-        };
-        assert!(!acks.contains(2, &at(0)));
-        assert!(!acks.contains(2, &at(43)));
-        assert!(acks.contains(2, &at(44)));
-        assert!(acks.contains(2, &at(299)));
+        assert_eq!(acks.entries.len(), CAP_4096);
+        assert!(!acks.contains(2, &hash_id(0)));
+        assert!(!acks.contains(2, &hash_id(43)));
+        assert!(acks.contains(2, &hash_id(44)));
+        assert!(acks.contains(2, &hash_id(CAP_4096 as u32 + 43)));
     }
 
-    /// Ilegível, de versão desconhecida, com campo a mais, grande demais, link ou pasta no lugar:
+    /// O arquivo com 4096 reconhecidos e 256 pendências cabe no teto de bytes e volta igual.
+    #[test]
+    fn the_largest_acknowledged_and_pending_lists_fit_and_round_trip() {
+        const PENDING_256: usize = 256;
+        let tmp = TempDir::new();
+        let state = state_in(&tmp);
+        let mut acks = ForeignAcks::default();
+        for n in 0..CAP_4096 as u32 {
+            acks.add(2, &hash_id(n));
+        }
+        for n in 0..PENDING_256 as u32 {
+            assert!(acks.add_pending(3, &hash_id(0x8000_0000 + n)));
+        }
+        assert_eq!(acks.entries.len(), CAP_4096);
+        acks.save(&state).unwrap();
+        let len = fs::metadata(path(&state)).unwrap().len();
+        assert!(len <= MAX_FOREIGN_BYTES, "{len} > {MAX_FOREIGN_BYTES}");
+        let loaded = ForeignAcks::load(&state).unwrap();
+        assert_eq!(loaded, acks);
+    }
+
+    /// O limite de bytes aceita JSON válido de 1 MiB e recusa 1 MiB + 1 byte.
+    #[test]
+    fn the_file_size_limit_accepts_the_valid_limit_and_refuses_one_byte_more() {
+        let hex = "ab".repeat(32);
+        let good = format!(r#"{{"version":1,"acknowledged":[{{"epoch":2,"id":"{hex}"}}]}}"#);
+        let mut at = good.clone().into_bytes();
+        at.resize(1024 * 1024, b' ');
+        let mut over = at.clone();
+        over.push(b' ');
+
+        let tmp = TempDir::new();
+        let state = state_in(&tmp);
+        fs::write(path(&state), at).unwrap();
+        assert_eq!(ForeignAcks::load(&state).unwrap().entries.len(), 1);
+
+        let tmp = TempDir::new();
+        let state = state_in(&tmp);
+        fs::write(path(&state), over).unwrap();
+        assert_eq!(ForeignAcks::load(&state), Err(EngineError::CorruptState));
+    }
+
+    /// Ilegível, de versão desconhecida, com campo a mais, link ou pasta no lugar:
     /// nunca vale como "ninguém reconhecido" (isso desligaria o bloqueio ao contrário).
     #[test]
     fn a_bad_file_is_corrupt_and_never_counts_as_empty() {
@@ -316,7 +354,6 @@ mod tests {
                 "campo a mais",
                 br#"{"version":1,"acknowledged":[],"extra":1}"#.to_vec(),
             ),
-            ("grande demais", vec![b' '; 64 * 1024 + 1]),
         ];
         for (name, bytes) in cases {
             let tmp = TempDir::new();

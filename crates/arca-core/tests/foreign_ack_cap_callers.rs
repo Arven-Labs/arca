@@ -1,24 +1,24 @@
-//! O teto de reconhecidos (`MAX_ACKS` = 256, `foreign.rs`) nos chamadores de `load()` que
+//! O teto de reconhecidos (`MAX_ACKS` = 4096, `foreign.rs`) nos chamadores de `load()` que
 //! `foreign_ack_cap.rs` só dava "por leitura" (ADR 0018, "Ainda não corrigido, por escolha",
 //! fato 2): `verify`, `conflicts_between`, `merge_with_losers` e `snapshot_allowing_empty`. Este
 //! arquivo torna isso fato: um teste por operação.
 //!
 //! Cenário: o dispositivo `a` (época 1, sem estado) publicou um manifest legítimo; o armazenamento
 //! recebe N manifests de época 2 cifrados com chave que `a` não tem. Para cada operação:
-//! - com **257** forjados, ela dá `NeedsNewKey { have: 1, found: 2 }`, e reconhecer tudo (duas
+//! - com **4097** forjados, ela dá `NeedsNewKey { have: 1, found: 2 }`, e reconhecer tudo (duas
 //!   vezes) deixa exatamente 1 sem reconhecer, então continua dando o mesmo erro;
-//! - com **256** (cenário novo, o mesmo código), reconhecer tudo destrava: a operação roda e dá o
+//! - com **4096** (cenário novo, o mesmo código), reconhecer tudo destrava: a operação roda e dá o
 //!   resultado normal de um armazenamento com uma ponta só (afirmado em `call`).
 //!
 //! Cada cenário afirma antes a **premissa**: o backend lista 1 + N manifests, os N têm id
 //! distinto, cabeçalho de época 2 e não abrem nem com as chaves de `a` nem com as da época 2; e
 //! `a` os vê todos como estrangeiros não reconhecidos (o que prova que a operação chegou ao caminho
 //! do teto, e não a outro erro). A operação ser vetada por `load()` (e não por outra checagem) é o
-//! que o 257 vs. 256 prova: só o número de forjados muda.
+//! que o 4097 vs. 4096 prova: só o número de forjados muda.
 //!
 //! Resposta, confirmada no CI (run 46083349358): os quatro testes passam. São
 //! caracterização do comportamento atual: ficam vermelhos no dia em que a operação deixar de
-//! chamar `load()` (o 257 deixa de vetar) ou em que o teto deixar de travar; é esse o sinal para
+//! chamar `load()` (o 4097 deixa de vetar) ou em que o teto deixar de travar; é esse o sinal para
 //! atualizar o ADR 0018.
 
 mod common;
@@ -180,45 +180,57 @@ async fn call(op: Op, lab: &Lab, engine: &Engine<Backend>) -> Result<(), EngineE
     Ok(())
 }
 
-/// 257 vetam, mesmo reconhecendo tudo (duas rodadas, sobra sempre 1); 256 destravam com um
+/// 4097 vetam, mesmo reconhecendo tudo (duas rodadas, sobra sempre 1); 4096 destravam com um
 /// reconhecimento. Em nenhum caso a operação escreve no armazenamento.
 async fn the_cap_decides_whether_the_operation_runs(op: Op) {
-    const OVER: usize = 257;
-    const AT: usize = 256;
+    const OVER: usize = 4097;
+    const AT: usize = 4096;
 
     let (lab, engine) = scene(OVER).await;
-    assert_eq!(call(op, &lab, &engine).await, Err(blocked()), "{op:?}, 257");
+    assert_eq!(
+        call(op, &lab, &engine).await,
+        Err(blocked()),
+        "{op:?}, 4097"
+    );
     for round in 0..2 {
         let left = acknowledge_everything(&engine).await;
         assert_eq!(left.len(), 1, "{op:?}, rodada {round}: {left:?}");
-        assert_eq!(call(op, &lab, &engine).await, Err(blocked()), "{op:?}, 257");
+        assert_eq!(
+            call(op, &lab, &engine).await,
+            Err(blocked()),
+            "{op:?}, 4097"
+        );
     }
     assert_eq!(lab.manifest_count().await, OVER + 1);
 
     let (lab, engine) = scene(AT).await;
-    assert_eq!(call(op, &lab, &engine).await, Err(blocked()), "{op:?}, 256");
+    assert_eq!(
+        call(op, &lab, &engine).await,
+        Err(blocked()),
+        "{op:?}, 4096"
+    );
     assert!(acknowledge_everything(&engine).await.is_empty());
-    assert_eq!(call(op, &lab, &engine).await, Ok(()), "{op:?}, 256");
+    assert_eq!(call(op, &lab, &engine).await, Ok(()), "{op:?}, 4096");
     assert_eq!(lab.manifest_count().await, AT + 1);
 }
 
 #[tokio::test]
-async fn verify_is_vetoed_by_257_foreign_manifests_and_runs_with_256_acknowledged() {
+async fn verify_is_vetoed_by_4097_foreign_manifests_and_runs_with_4096_acknowledged() {
     the_cap_decides_whether_the_operation_runs(Op::Verify).await;
 }
 
 #[tokio::test]
-async fn conflicts_between_is_vetoed_by_257_foreign_manifests_and_runs_with_256_acknowledged() {
+async fn conflicts_between_is_vetoed_by_4097_foreign_manifests_and_runs_with_4096_acknowledged() {
     the_cap_decides_whether_the_operation_runs(Op::ConflictsBetween).await;
 }
 
 #[tokio::test]
-async fn merge_with_losers_is_vetoed_by_257_foreign_manifests_and_runs_with_256_acknowledged() {
+async fn merge_with_losers_is_vetoed_by_4097_foreign_manifests_and_runs_with_4096_acknowledged() {
     the_cap_decides_whether_the_operation_runs(Op::MergeWithLosers).await;
 }
 
 #[tokio::test]
-async fn snapshot_allowing_empty_is_vetoed_by_257_foreign_manifests_and_runs_with_256_acknowledged()
-{
+async fn snapshot_allowing_empty_is_vetoed_by_4097_foreign_manifests_and_runs_with_4096_acknowledged(
+) {
     the_cap_decides_whether_the_operation_runs(Op::SnapshotAllowingEmpty).await;
 }
