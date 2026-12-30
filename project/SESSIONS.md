@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2026-12-30 — Sessão 268 (individual, P-44 (5): trava viva durante a varredura do `recover`; arca#1037)
+
+- **Pedido**: o dono aprovou a recomendação da abertura: fechar a lacuna de teste do P-44 (5) da trava durante `recover_all`, teste de caracterização sem mudar produção, sessão individual.
+- **Feito**: `crates/arca-core/src/journal.rs`: `BeforeOpenHookGuard`/`install_before_open_hook` (só `#[cfg(all(test, unix))]`) saíram do `mod tests` para o módulo (`pub(crate)`) e os dois testes de `journal.rs` usam o nome novo. `crates/arca-core/src/engine.rs`: teste `recover_holds_the_folder_lock_while_sweeping_temporaries` (`#[cfg(unix)]`) instala o gancho existente (antes de `open_in_chain`), tenta `lock_roots` na mesma pasta por outro fd durante a varredura e exige `Err(EngineError::Busy)` (`flock` é por descrição de arquivo aberto, `dirfd.rs:463-469`), confere `vec![true]` e que o `.tmp-` foi apagado. `project/PENDING.md` P-44 (5) atualizado. Nenhuma linha muda o build normal (tudo `#[cfg(test)]`/`#[cfg(all(test, unix))]`).
+- **Testes**: caracterização, verde de primeira (`2ff7d35`): Rust 52777675481 (`recover_holds_the_folder_lock_while_sweeping_temporaries ... ok`, 1015 na lib), Gateway image 52777675117, CI Private Files 52777675277.
+- **Revisão**: `adversarial-reviewer` em `2ff7d35` (`/tmp/opencode/arca-p44-trava/adversarial-reviewer.md`): 1 importante (registro do projeto e a frase velha do PENDING, aplicado no commit de registro) e 1 sugestão (limite de uma raiz só, registrado no PENDING e aqui). Sem `security-auditor`: nenhuma linha de produção.
+- **Mutações** (base `2ff7d35`, CI verde; arca#1038, fechado, branch apagada; lido com `ci-falhas.sh` em `Rust`): M1 (`69d714c`, `let _locks = lock_roots(&dirs)?;` → `drop(lock_roots(&dirs)?);`): caiu só `engine::tests::recover_holds_the_folder_lock_while_sweeping_temporaries`. Nenhum sobrevivente.
+- **Não verificado**: nada compilado/testado na VM (só `rustfmt --edition 2021 --check`); o CI só roda Linux (`#[cfg(unix)]` não exercitado fora do Unix); o teste cobre uma raiz só (o `lock_roots` pega todas antes de varrer, sem caminho que solte por raiz); custo da varredura a cada `recover` segue sem medição.
+
 ### 2026-12-30 — Sessão 267 (individual, P-44 (5): `NotFound`/`NotAFolder` de `open_in_chain` e erro de `list` na varredura; arca#1033)
 
 - **Pedido**: o dono aprovou a recomendação da abertura: fechar a lacuna de teste do P-44 (5) que sobrou em `remove_orphan_temporaries` (ramo de erro de `list` e `open_in_chain` `NotFound`/`NotAFolder`), teste de caracterização sem mudar produção, sessão individual.
