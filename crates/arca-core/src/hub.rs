@@ -465,7 +465,7 @@ fn decode_hex_lower(text: &str) -> Option<Vec<u8>> {
         _ => None,
     };
     let bytes = text.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     let (pairs, _) = bytes.as_chunks::<2>();
@@ -636,7 +636,10 @@ impl BlobStore for HubStore {
         MAX_BATCH_IDS
     }
 
-    async fn get_manifests(&self, ids: &[ObjectId]) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+    async fn get_manifests(&self, ids: &[ObjectId]) -> Vec<Result<Option<Vec<u8>>, StoreError>>
+    where
+        Self: Sync,
+    {
         let mut out = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(MAX_BATCH_IDS) {
             if chunk.iter().any(|id| id.kind != ObjectKind::Manifest) {
