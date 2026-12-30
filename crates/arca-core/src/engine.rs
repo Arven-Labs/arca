@@ -2972,7 +2972,7 @@ fn mark_committed(
 /// `mark_committed` regrava o diário sem elas, então uma raiz marcada já não as tem e a recuperação
 /// `open` não remove as pastas vazias que o `apply` criou (o `committed` também não removia).
 fn demote_committed(roots: &[PathBuf]) {
-    for root in roots {
+    for root in roots.iter().take(1) {
         if let Ok(Some(mut journal)) = Journal::load(root) {
             if journal.phase == Phase::Committed {
                 journal.phase = Phase::Open;
