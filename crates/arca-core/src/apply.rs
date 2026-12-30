@@ -523,7 +523,10 @@ pub(crate) fn remove_created_dir(path: &Path, created: &[PathBuf]) {
     } else {
         base
     };
-    let _ = remove_dir_beneath(base, relative);
+    if relative.as_os_str().is_empty() {
+        let _ = remove_dir_beneath(base, relative);
+    }
+    let _ = fs::remove_dir(base.join(relative));
 }
 
 /// Desfaz o diário ao contrário, sem parar em erro. Um original que não pôde voltar (o destino
