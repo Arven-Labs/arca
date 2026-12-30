@@ -1,15 +1,15 @@
-//! O teto de reconhecimentos (`MAX_ACKS` = 256, `foreign.rs`) contra um armazenamento hostil
+//! O teto de reconhecimentos (`MAX_ACKS` = 4096, `foreign.rs`) contra um armazenamento hostil
 //! (P-49, Sessão 131, ADR 0018 "Ainda não corrigido, por escolha"). Pergunta: um `Engine` ligado
-//! **direto** a um backend que lista mais de 256 manifests de época mais nova, que ele não abre,
+//! **direto** a um backend que lista mais de 4096 manifests de época mais nova, que ele não abre,
 //! fica travado? O `apply` agora chama `load()` sempre (arca#211), então ele entra na pergunta
 //! junto com `heads`, `merge` e `snapshot`, e o `begin_epoch` também (ele chama `load()` com as
 //! chaves novas e, **só na primeira tentativa**, de novo com as velhas; ver abaixo).
 //!
 //! Por que o teto é alcançável: `load()` lê **todos** os manifests do armazenamento do `Engine`
 //! (`scan_manifests`) e, para cada um de época maior que a das chaves, `unacknowledged` só o
-//! descarta se o par `(época, id)` está nos reconhecidos. `ForeignAcks::add` guarda no máximo 256
-//! pares e, ao passar disso, tira o mais antigo (descarte FIFO). Com 300 manifests estrangeiros,
-//! reconhecer os 300 deixa 256 e **desreconhece 44**, que bloqueiam de novo; reconhecer esses 44
+//! descarta se o par `(época, id)` está nos reconhecidos. `ForeignAcks::add` guarda no máximo 4096
+//! pares e, ao passar disso, tira o mais antigo (descarte FIFO). Com 4140 manifests estrangeiros,
+//! reconhecer os 4140 deixa 4096 e **desreconhece 44**, que bloqueiam de novo; reconhecer esses 44
 //! tira outros 44 (os mais antigos). Nada no `Engine` apaga objeto do armazenamento, então a saída
 //! não existe pela API do núcleo. (O `pull` não grava manifest estrangeiro na réplica; este teste
 //! é o caso do `Engine` **sem** réplica local, o limite que o ADR 0018 já registra em "Não
@@ -19,16 +19,16 @@
 //! `engine/verify.rs`): `heads`, `verify` (`verify.rs`), `conflicts_between`, `merge` e
 //! `merge_with_losers` (ambos por `merge_inner`), `snapshot` e `snapshot_allowing_empty`, `apply` e
 //! `begin_epoch`. `foreign_epochs`, `acknowledge_foreign`, `restore` e `pull` não chamam `load()` e
-//! seguem funcionando (o teste de 300 confere os quatro; `verify`, `merge_with_losers`,
+//! seguem funcionando (o teste de 4140 confere os quatro; `verify`, `merge_with_losers`,
 //! `snapshot_allowing_empty` e `conflicts_between` não são chamados aqui: eram por leitura e foram
-//! medidas no arca#222, que veta com 257 e destrava com 256).
+//! medidas no arca#222 para 256/257 e refeitas para 4096/4097 neste PR (run 52680513279)).
 //!
 //! O `begin_epoch` tem dois `load()`: o `next.load()` (chaves novas), que roda sempre, e o
 //! `self.load()` (chaves velhas), que só roda na **primeira tentativa** (`own.is_empty()`, sem
-//! manifest da época nova). Na **retomada** só o `next.load()` roda, e o veto de >256 forjados de
+//! manifest da época nova). Na **retomada** só o `next.load()` roda, e o veto de >4096 forjados de
 //! época 2 (que vem do `self.load()`) não se aplica. **Nenhum teste aqui fixa a retomada**; ela foi
-//! medida no arca#222 (passa com 257 e com 1 forjado de época 2) e, com um pendente de época 3,
-//! está em `tests/begin_epoch_inherits_acks.rs`.
+//! medida no arca#222 para 257 e com 1 forjado de época 2 (passa), e refeita para 4097 neste PR;
+//! a retomada com um pendente de época 3 está em `tests/begin_epoch_inherits_acks.rs`.
 //!
 //! Cenário: o dispositivo `a` (época 1, chave velha) publica um manifest legítimo com um arquivo
 //! de Vault. Um atacante grava no **mesmo** armazenamento N manifests de uma época maior, cifrados
@@ -39,15 +39,15 @@
 //! chegou ao caminho do teto) e só depois o **resultado**.
 //!
 //! Resposta esperada, que o CI confirma:
-//! - Com mais de 256 forjados, `heads`, `merge`, `snapshot` e `apply` dão `NeedsNewKey { have: 1,
+//! - Com mais de 4096 forjados, `heads`, `merge`, `snapshot` e `apply` dão `NeedsNewKey { have: 1,
 //!   found: 2 }` depois de qualquer número de reconhecimentos, com e sem `with_state` (e depois de
 //!   reiniciar o `Engine`). O `begin_epoch` também, na primeira tentativa: ele chama `load()` com as
 //!   chaves **velhas** (`engine.rs`, depois do `next.load()` com as novas), e um forjado de época 2
 //!   é "época mais nova" para elas. A rotação, que é a remediação do T8, fica vetada.
-//! - Com exatamente 256, um reconhecimento basta, e o `begin_epoch` publica a época 2; os forjados
+//! - Com exatamente 4096, um reconhecimento basta, e o `begin_epoch` publica a época 2; os forjados
 //!   de época 2 passam a ser `rejected` do `Engine` novo (mesma época, não abrem), então o
 //!   `snapshot` seguinte dá `Diverged`.
-//! - Com 257, sobra exatamente um não reconhecido até alguém **apagar do backend** (fora da API do
+//! - Com 4097, sobra exatamente um não reconhecido até alguém **apagar do backend** (fora da API do
 //!   `Engine`) um dos objetos.
 //! - Achado à parte (não é o teto), **corrigido na rodada 9**: sem `with_state`, o `Engine` novo do
 //!   `begin_epoch` nascia sem os reconhecimentos do velho, e um **único** forjado de época 3 vetava
@@ -56,7 +56,7 @@
 //!   `tests/begin_epoch_inherits_acks.rs`).
 //!
 //! Isto é caracterização do comportamento atual, não uma correção, no que toca ao teto: os testes
-//! `..._stay_blocked_...`, `..._257_...` e `..._veto_begin_epoch` ficam vermelhos no dia em que o
+//! `..._stay_blocked_...`, `..._4097_...` e `..._veto_begin_epoch` ficam vermelhos no dia em que o
 //! teto deixar de travar (por exemplo, `unacknowledged` passar a contar só o que cabe, ou o
 //! reconhecimento ganhar outra forma), e é esse o sinal para atualizar o ADR 0018. O teste
 //! `..._is_inherited_and_lets_begin_epoch_through` (época 3, sem estado) não é do teto: ele fixa a
@@ -76,9 +76,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
-/// O valor de `MAX_ACKS` (`foreign.rs`, privado ao crate). Os testes de fronteira (256 destrava,
-/// 257 trava) são o que prova que é este o valor: se mudar, eles falham.
-const ACK_CAP: usize = 256;
+/// O valor de `MAX_ACKS` (`foreign.rs`, privado ao crate). Os testes de fronteira (4096 destrava,
+/// 4097 trava) são o que prova que é este o valor: se mudar, eles falham.
+const ACK_CAP: usize = 4096;
 
 /// A época que o atacante grava na maioria dos testes: maior que a do dispositivo (1) e igual à
 /// que a rotação vai criar.
@@ -255,10 +255,10 @@ fn assert_state_untouched(lab: &Lab) {
     }
 }
 
-/// 300 > 256: reconhecer não destrava, em nenhuma rodada, em lotes ou de uma vez, e (com estado) nem
+/// 4140 > 4096: reconhecer não destrava, em nenhuma rodada, em lotes ou de uma vez, e (com estado) nem
 /// depois de reiniciar o `Engine`. O que não chama `load()` segue funcionando.
 async fn above_the_cap_the_engine_stays_blocked(with_state: bool) {
-    const FLOOD: usize = 300;
+    const FLOOD: usize = 4140;
     const _: () = assert!(FLOOD > ACK_CAP);
     let (lab, engine) = setup(with_state).await;
     let forged = flood(&lab.store, FLOOD, FOREIGN_EPOCH).await;
@@ -266,8 +266,8 @@ async fn above_the_cap_the_engine_stays_blocked(with_state: bool) {
     assert_the_engine_reaches_the_cap_path(&lab, &engine, &forged, FOREIGN_EPOCH).await;
     assert_blocked(&lab, &engine).await;
 
-    // rodada 1: reconhecer tudo, em lotes de 50 (o lote não muda o teto)
-    for chunk in engine.foreign_epochs().await.unwrap().chunks(50) {
+    // rodada 1: reconhecer tudo, em lotes (o lote não muda o teto)
+    for chunk in engine.foreign_epochs().await.unwrap().chunks(1024) {
         engine.acknowledge_foreign(chunk).await.unwrap();
     }
     let mut previous = engine.foreign_epochs().await.unwrap();
@@ -287,7 +287,7 @@ async fn above_the_cap_the_engine_stays_blocked(with_state: bool) {
     }
 
     if with_state {
-        // reiniciar o app: engine novo, mesmo armazenamento e mesmo arquivo de estado. Os 256
+        // reiniciar o app: engine novo, mesmo armazenamento e mesmo arquivo de estado. Os 4096
         // reconhecidos estão em disco (`<estado>.foreign`) e os outros 44 continuam bloqueando
         let restarted = lab.engine();
         assert_eq!(
@@ -331,16 +331,16 @@ async fn above_the_cap_the_engine_stays_blocked(with_state: bool) {
 }
 
 #[tokio::test]
-async fn without_state_more_than_256_foreign_manifests_stay_blocked_whatever_is_acknowledged() {
+async fn without_state_more_than_4096_foreign_manifests_stay_blocked_whatever_is_acknowledged() {
     above_the_cap_the_engine_stays_blocked(false).await;
 }
 
 #[tokio::test]
-async fn with_state_more_than_256_foreign_manifests_stay_blocked_even_after_a_restart() {
+async fn with_state_more_than_4096_foreign_manifests_stay_blocked_even_after_a_restart() {
     above_the_cap_the_engine_stays_blocked(true).await;
 }
 
-/// Controle da fronteira: com exatamente 256, um reconhecimento basta e tudo volta a funcionar
+/// Controle da fronteira: com exatamente 4096, um reconhecimento basta e tudo volta a funcionar
 /// (com estado, também depois de reiniciar o `Engine`). Sem isto, o teste de cima poderia estar
 /// vermelho por outro motivo que não o teto.
 async fn at_the_cap_one_acknowledgement_unblocks(with_state: bool) {
@@ -381,16 +381,16 @@ async fn at_the_cap_one_acknowledgement_unblocks(with_state: bool) {
 }
 
 #[tokio::test]
-async fn without_state_exactly_256_foreign_manifests_are_unblocked_by_one_acknowledgement() {
+async fn without_state_exactly_4096_foreign_manifests_are_unblocked_by_one_acknowledgement() {
     at_the_cap_one_acknowledgement_unblocks(false).await;
 }
 
 #[tokio::test]
-async fn with_state_exactly_256_foreign_manifests_are_unblocked_by_one_acknowledgement() {
+async fn with_state_exactly_4096_foreign_manifests_are_unblocked_by_one_acknowledgement() {
     at_the_cap_one_acknowledgement_unblocks(true).await;
 }
 
-/// 257: sobra **exatamente um**, sempre, e só apagar um objeto do backend (o dono do backend, fora
+/// 4097: sobra **exatamente um**, sempre, e só apagar um objeto do backend (o dono do backend, fora
 /// da API do `Engine`) destrava. Isola a causa: o bloqueio vem da contagem de objetos estrangeiros
 /// no armazenamento, não do reconhecimento nem do estado.
 async fn one_past_the_cap_leaves_exactly_one_until_the_backend_drops_it(with_state: bool) {
@@ -413,7 +413,7 @@ async fn one_past_the_cap_leaves_exactly_one_until_the_backend_drops_it(with_sta
         assert_blocked(&lab, &restarted).await;
     }
 
-    // o backend apaga o que sobrou: os 256 que restam já estão todos reconhecidos
+    // o backend apaga o que sobrou: os 4096 que restam já estão todos reconhecidos
     lab.store.delete(&left[0].id).await.unwrap();
     assert!(engine.foreign_epochs().await.unwrap().is_empty());
     let heads = engine.heads().await.unwrap();
@@ -433,23 +433,23 @@ async fn one_past_the_cap_leaves_exactly_one_until_the_backend_drops_it(with_sta
 }
 
 #[tokio::test]
-async fn without_state_257_foreign_manifests_leave_one_blocking_until_the_backend_drops_it() {
+async fn without_state_4097_foreign_manifests_leave_one_blocking_until_the_backend_drops_it() {
     one_past_the_cap_leaves_exactly_one_until_the_backend_drops_it(false).await;
 }
 
 #[tokio::test]
-async fn with_state_257_foreign_manifests_leave_one_blocking_until_the_backend_drops_it() {
+async fn with_state_4097_foreign_manifests_leave_one_blocking_until_the_backend_drops_it() {
     one_past_the_cap_leaves_exactly_one_until_the_backend_drops_it(true).await;
 }
 
-/// A rotação com 300 forjados **da época que ela vai criar** (a próxima época é previsível, ADR
+/// A rotação com 4140 forjados **da época que ela vai criar** (a próxima época é previsível, ADR
 /// 0018 item 3). O `next.load()` do `begin_epoch` (chaves novas) passa, porque para elas o forjado é
 /// "da minha época, ilegível" (`rejected`). O `self.load()` (chaves velhas) é o que veta: para
-/// elas o forjado é "época mais nova não reconhecida", e com mais de 256 sempre sobra algum. Esse
+/// elas o forjado é "época mais nova não reconhecida", e com mais de 4096 sempre sobra algum. Esse
 /// 2º `load()` só roda na primeira tentativa (sem manifest da época nova), que é o caso aqui; a
 /// retomada não é testada.
 async fn above_the_cap_begin_epoch_is_vetoed(with_state: bool) {
-    const FLOOD: usize = 300;
+    const FLOOD: usize = 4140;
     const _: () = assert!(FLOOD > ACK_CAP);
     let (lab, engine) = setup(with_state).await;
     let forged = flood(&lab.store, FLOOD, FOREIGN_EPOCH).await;
@@ -476,16 +476,16 @@ async fn above_the_cap_begin_epoch_is_vetoed(with_state: bool) {
 }
 
 #[tokio::test]
-async fn without_state_more_than_256_forged_manifests_of_the_next_epoch_veto_begin_epoch() {
+async fn without_state_more_than_4096_forged_manifests_of_the_next_epoch_veto_begin_epoch() {
     above_the_cap_begin_epoch_is_vetoed(false).await;
 }
 
 #[tokio::test]
-async fn with_state_more_than_256_forged_manifests_of_the_next_epoch_veto_begin_epoch() {
+async fn with_state_more_than_4096_forged_manifests_of_the_next_epoch_veto_begin_epoch() {
     above_the_cap_begin_epoch_is_vetoed(true).await;
 }
 
-/// Controle: com exatamente 256 forjados de época 2, o `begin_epoch` é vetado até o reconhecimento
+/// Controle: com exatamente 4096 forjados de época 2, o `begin_epoch` é vetado até o reconhecimento
 /// e passa depois dele. A rotação publica a época 2 e os forjados ficam como `rejected` do `Engine`
 /// novo (mesma época, não abrem): o `snapshot` seguinte dá `Diverged`.
 async fn at_the_cap_begin_epoch_goes_through_after_one_acknowledgement(with_state: bool) {
@@ -529,7 +529,7 @@ async fn at_the_cap_begin_epoch_goes_through_after_one_acknowledgement(with_stat
         );
     }
 
-    // para o `Engine` novo os 256 forjados são da época dele e não abrem: `rejected`, nunca ponta
+    // para o `Engine` novo os 4096 forjados são da época dele e não abrem: `rejected`, nunca ponta
     let heads = next.heads().await.unwrap();
     assert_eq!(heads.tips.len(), 1);
     assert_eq!(heads.tips[0].id, id);
@@ -544,13 +544,13 @@ async fn at_the_cap_begin_epoch_goes_through_after_one_acknowledgement(with_stat
 }
 
 #[tokio::test]
-async fn without_state_with_256_forged_manifests_of_the_next_epoch_begin_epoch_goes_through_once_acknowledged(
+async fn without_state_with_4096_forged_manifests_of_the_next_epoch_begin_epoch_goes_through_once_acknowledged(
 ) {
     at_the_cap_begin_epoch_goes_through_after_one_acknowledgement(false).await;
 }
 
 #[tokio::test]
-async fn with_state_with_256_forged_manifests_of_the_next_epoch_begin_epoch_goes_through_once_acknowledged(
+async fn with_state_with_4096_forged_manifests_of_the_next_epoch_begin_epoch_goes_through_once_acknowledged(
 ) {
     at_the_cap_begin_epoch_goes_through_after_one_acknowledgement(true).await;
 }

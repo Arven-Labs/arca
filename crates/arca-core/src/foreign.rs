@@ -15,15 +15,19 @@ use crate::engine::EngineError;
 use crate::manifest::Hash32;
 use crate::object::{ObjectId, ObjectKind};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 const FOREIGN_VERSION: u8 = 1;
 /// Quantos reconhecimentos o arquivo guarda; passou disso, sai o mais antigo (nunca é erro).
-pub(crate) const MAX_ACKS: usize = 256;
-/// Com o teto de 256, o arquivo tem uns 25 KiB; acima disto não é nosso.
-const MAX_FOREIGN_BYTES: u64 = 64 * 1024;
+pub(crate) const MAX_ACKS: usize = 4096;
+/// Quantas pendências o `pull` anota no arquivo; o excedente volta na próxima rodada.
+const MAX_PENDING: usize = 256;
+/// Com `MAX_ACKS` reconhecidos e `MAX_PENDING` pendências o pior caso tem ~395 KiB; acima
+/// disto não é nosso.
+const MAX_FOREIGN_BYTES: u64 = 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +51,8 @@ struct ForeignFile {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ForeignAcks {
     entries: Vec<(u32, Hash32)>,
+    /// Índice dos reconhecidos para `contains` não varrer a lista (O(n·cap) com 4096).
+    acknowledged: HashSet<(u32, Hash32)>,
     pending: Vec<(u32, Hash32)>,
 }
 
@@ -59,7 +65,10 @@ pub(crate) fn path(state: &Path) -> PathBuf {
 
 impl ForeignAcks {
     /// Lista vazia se o arquivo não existe. Ilegível, de versão desconhecida, com campo a mais,
-    /// grande demais, com mais do que o teto, link ou pasta no lugar: `CorruptState`.
+    /// grande demais, com mais do que o teto, com par `(época, id)` repetido numa lista, link ou
+    /// pasta no lugar: `CorruptState`. O mesmo par nas duas listas é aceito e inerte (nenhum
+    /// caminho de gravação o produz: `acknowledge` tira de `pending`; `add_pending` recusa se já
+    /// reconhecido; `unacknowledged` filtra por `contains`).
     pub(crate) fn load(state: &Path) -> Result<ForeignAcks, EngineError> {
         let file = path(state);
         // `symlink_metadata`: um link no lugar do arquivo não é seguido, vale como corrupção
@@ -76,14 +85,25 @@ impl ForeignAcks {
             serde_json::from_slice(&bytes).map_err(|_| EngineError::CorruptState)?;
         if parsed.version != FOREIGN_VERSION
             || parsed.acknowledged.len() > MAX_ACKS
-            || parsed.pending.len() > MAX_ACKS
+            || parsed.pending.len() > MAX_PENDING
         {
             return Err(EngineError::CorruptState);
         }
-        let pairs = |list: &[Ack]| list.iter().map(|a| (a.epoch, a.id)).collect();
+        let pairs =
+            |list: &[Ack]| -> Vec<(u32, Hash32)> { list.iter().map(|a| (a.epoch, a.id)).collect() };
+        let entries = pairs(&parsed.acknowledged);
+        let acknowledged: HashSet<(u32, Hash32)> = entries.iter().copied().collect();
+        if acknowledged.len() != entries.len() {
+            return Err(EngineError::CorruptState);
+        }
+        let pending = pairs(&parsed.pending);
+        if pending.iter().collect::<HashSet<_>>().len() != pending.len() {
+            return Err(EngineError::CorruptState);
+        }
         Ok(ForeignAcks {
-            entries: pairs(&parsed.acknowledged),
-            pending: pairs(&parsed.pending),
+            entries,
+            acknowledged,
+            pending,
         })
     }
 
@@ -112,20 +132,22 @@ impl ForeignAcks {
 
     /// O par `(época, id)` foi reconhecido? Só o par: nem a época nem o id sozinhos bastam.
     pub(crate) fn contains(&self, epoch: u32, id: &ObjectId) -> bool {
-        self.entries
-            .iter()
-            .any(|(e, hash)| *e == epoch && hash.0 == id.hash)
+        self.acknowledged.contains(&(epoch, Hash32(id.hash)))
     }
 
     /// Reconhece o par (sem repetir). Passou do teto, sai o mais antigo.
     pub(crate) fn add(&mut self, epoch: u32, id: &ObjectId) {
-        if self.contains(epoch, id) {
+        let pair = (epoch, Hash32(id.hash));
+        if self.acknowledged.contains(&pair) {
             return;
         }
-        self.entries.push((epoch, Hash32(id.hash)));
+        self.entries.push(pair);
+        self.acknowledged.insert(pair);
         if self.entries.len() > MAX_ACKS {
             let extra = self.entries.len() - MAX_ACKS;
-            self.entries.drain(..extra);
+            for removed in self.entries.drain(..extra) {
+                self.acknowledged.remove(&removed);
+            }
         }
     }
 
@@ -137,14 +159,14 @@ impl ForeignAcks {
     }
 
     /// Anota um par visto pelo `pull` e ainda não reconhecido. `false` se **não coube** (teto de
-    /// `MAX_ACKS`): o chamador não deve dá-lo como visto, para a próxima rodada trazê-lo de
+    /// `MAX_PENDING`): o chamador não deve dá-lo como visto, para a próxima rodada trazê-lo de
     /// volta (nunca vira erro, e nunca desliga o bloqueio dos que já estão anotados). `true` se
     /// anotou ou se o par já estava anotado ou reconhecido.
     pub(crate) fn add_pending(&mut self, epoch: u32, id: &ObjectId) -> bool {
         if self.contains(epoch, id) || self.pending_contains(epoch, id) {
             return true;
         }
-        if self.pending.len() >= MAX_ACKS {
+        if self.pending.len() >= MAX_PENDING {
             return false;
         }
         self.pending.push((epoch, Hash32(id.hash)));
@@ -273,37 +295,114 @@ mod tests {
         assert_eq!(acks.entries.len(), 1);
     }
 
+    /// O novo teto de reconhecidos é 4096.
+    const CAP_4096: usize = 4096;
+
+    fn hash_id(n: u32) -> ObjectId {
+        let mut hash = [0u8; 32];
+        hash[..4].copy_from_slice(&n.to_be_bytes());
+        ObjectId {
+            kind: ObjectKind::Manifest,
+            hash,
+        }
+    }
+
     /// Passou do teto: sai o mais antigo, nunca vira erro.
     #[test]
     fn past_the_cap_the_oldest_leave_and_the_newest_stay() {
         let mut acks = ForeignAcks::default();
-        for n in 0..300u32 {
-            let mut hash = [0u8; 32];
-            hash[..4].copy_from_slice(&n.to_be_bytes());
-            acks.add(
-                2,
-                &ObjectId {
-                    kind: ObjectKind::Manifest,
-                    hash,
-                },
-            );
+        for n in 0..(CAP_4096 as u32 + 44) {
+            acks.add(2, &hash_id(n));
         }
-        assert_eq!(acks.entries.len(), MAX_ACKS);
-        let at = |n: u32| {
-            let mut hash = [0u8; 32];
-            hash[..4].copy_from_slice(&n.to_be_bytes());
-            ObjectId {
-                kind: ObjectKind::Manifest,
-                hash,
-            }
-        };
-        assert!(!acks.contains(2, &at(0)));
-        assert!(!acks.contains(2, &at(43)));
-        assert!(acks.contains(2, &at(44)));
-        assert!(acks.contains(2, &at(299)));
+        assert_eq!(acks.entries.len(), CAP_4096);
+        assert!(!acks.contains(2, &hash_id(0)));
+        assert!(!acks.contains(2, &hash_id(43)));
+        assert!(acks.contains(2, &hash_id(44)));
+        assert!(acks.contains(2, &hash_id(CAP_4096 as u32 + 43)));
     }
 
-    /// Ilegível, de versão desconhecida, com campo a mais, grande demais, link ou pasta no lugar:
+    /// O arquivo com 4096 reconhecidos e 256 pendências, época u32::MAX (pior caso de bytes),
+    /// cabe no teto e volta igual.
+    #[test]
+    fn the_largest_acknowledged_and_pending_lists_fit_and_round_trip() {
+        const PENDING_256: usize = 256;
+        let tmp = TempDir::new();
+        let state = state_in(&tmp);
+        let mut acks = ForeignAcks::default();
+        for n in 0..CAP_4096 as u32 {
+            acks.add(u32::MAX, &hash_id(n));
+        }
+        for n in 0..PENDING_256 as u32 {
+            assert!(acks.add_pending(u32::MAX, &hash_id(0x8000_0000 + n)));
+        }
+        assert_eq!(acks.entries.len(), CAP_4096);
+        acks.save(&state).unwrap();
+        let len = fs::metadata(path(&state)).unwrap().len();
+        assert!(len <= MAX_FOREIGN_BYTES, "{len} > {MAX_FOREIGN_BYTES}");
+        assert!(len > 400_000, "pior caso pequeno demais: {len}");
+        let loaded = ForeignAcks::load(&state).unwrap();
+        assert_eq!(loaded, acks);
+    }
+
+    /// Par repetido nas listas é `CorruptState`: o índice `HashSet` não pode divergir de `entries`.
+    #[test]
+    fn a_file_with_a_duplicate_pair_is_corrupt() {
+        let hex = "ab".repeat(32);
+        let ack = format!(r#"{{"epoch":2,"id":"{hex}"}}"#);
+        let cases = vec![
+            format!(r#"{{"version":1,"acknowledged":[{ack},{ack}]}}"#),
+            format!(r#"{{"version":1,"acknowledged":[],"pending":[{ack},{ack}]}}"#),
+        ];
+        for bytes in cases {
+            let tmp = TempDir::new();
+            let state = state_in(&tmp);
+            fs::write(path(&state), bytes).unwrap();
+            assert_eq!(ForeignAcks::load(&state), Err(EngineError::CorruptState));
+        }
+    }
+
+    /// Lista com uma entrada acima do próprio teto é `CorruptState` (4097 reconhecidos, 257 pendentes).
+    #[test]
+    fn lists_above_their_caps_are_corrupt() {
+        let ack = |n: u32| format!(r#"{{"epoch":2,"id":"{n:064x}"}}"#);
+        let over_acks = format!(
+            r#"{{"version":1,"acknowledged":[{}]}}"#,
+            (0..4097u32).map(ack).collect::<Vec<_>>().join(",")
+        );
+        let over_pending = format!(
+            r#"{{"version":1,"acknowledged":[],"pending":[{}]}}"#,
+            (0..257u32).map(ack).collect::<Vec<_>>().join(",")
+        );
+        for bytes in [over_acks, over_pending] {
+            let tmp = TempDir::new();
+            let state = state_in(&tmp);
+            fs::write(path(&state), bytes).unwrap();
+            assert_eq!(ForeignAcks::load(&state), Err(EngineError::CorruptState));
+        }
+    }
+
+    /// O limite de bytes aceita JSON válido de 1 MiB e recusa 1 MiB + 1 byte.
+    #[test]
+    fn the_file_size_limit_accepts_the_valid_limit_and_refuses_one_byte_more() {
+        let hex = "ab".repeat(32);
+        let good = format!(r#"{{"version":1,"acknowledged":[{{"epoch":2,"id":"{hex}"}}]}}"#);
+        let mut at = good.clone().into_bytes();
+        at.resize(1024 * 1024, b' ');
+        let mut over = at.clone();
+        over.push(b' ');
+
+        let tmp = TempDir::new();
+        let state = state_in(&tmp);
+        fs::write(path(&state), at).unwrap();
+        assert_eq!(ForeignAcks::load(&state).unwrap().entries.len(), 1);
+
+        let tmp = TempDir::new();
+        let state = state_in(&tmp);
+        fs::write(path(&state), over).unwrap();
+        assert_eq!(ForeignAcks::load(&state), Err(EngineError::CorruptState));
+    }
+
+    /// Ilegível, de versão desconhecida, com campo a mais, link ou pasta no lugar:
     /// nunca vale como "ninguém reconhecido" (isso desligaria o bloqueio ao contrário).
     #[test]
     fn a_bad_file_is_corrupt_and_never_counts_as_empty() {
@@ -316,7 +415,6 @@ mod tests {
                 "campo a mais",
                 br#"{"version":1,"acknowledged":[],"extra":1}"#.to_vec(),
             ),
-            ("grande demais", vec![b' '; 64 * 1024 + 1]),
         ];
         for (name, bytes) in cases {
             let tmp = TempDir::new();
@@ -383,7 +481,7 @@ mod tests {
     #[test]
     fn pending_past_the_cap_is_refused_without_error_and_keeps_the_ones_already_noted() {
         let mut acks = ForeignAcks::default();
-        for n in 0..MAX_ACKS {
+        for n in 0..MAX_PENDING {
             let mut hash = [0u8; 32];
             hash[..8].copy_from_slice(&(n as u64).to_le_bytes());
             let id = ObjectId {
@@ -393,7 +491,7 @@ mod tests {
             assert!(acks.add_pending(2, &id));
         }
         assert!(!acks.add_pending(2, &id(0xFF)));
-        assert_eq!(acks.pending_above(1).len(), MAX_ACKS);
+        assert_eq!(acks.pending_above(1).len(), MAX_PENDING);
         // já anotado ou reconhecido continua "cabendo"
         assert!(acks.add_pending(
             2,
