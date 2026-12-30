@@ -1039,11 +1039,7 @@ impl<S: BlobStore> Engine<S> {
             Ok(acks) => acks.known_above(mine).into_iter().collect(),
             Err(_) => HashSet::new(),
         };
-        let known = |id: &ObjectId| {
-            old.is_older(id, mine)
-                || self.foreign_seen.lock().unwrap().contains(id)
-                || known_foreign.contains(id)
-        };
+        let known = |id: &ObjectId| old.is_older(id, mine) || known_foreign.contains(id);
         let classify = |bytes: &[u8]| match Header::decode(bytes) {
             Ok((header, _)) if header.key_epoch == mine => {
                 if Manifest::open(&self.keys, bytes).is_ok() {
