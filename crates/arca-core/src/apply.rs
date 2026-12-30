@@ -556,7 +556,7 @@ pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
                 // raiz (que `open_parent` recusa) e as de cima, criadas por `stage`, saem por
                 // `remove_created_dir` (`path` é montado a partir de `root` por
                 // `stage`/`place_into`).
-                if path != root && path.starts_with(&root) {
+                if path == root || path.starts_with(&root) {
                     if let (Ok(Some(folder)), Ok(name)) =
                         (open_parent(&root, &path), name_of(&path))
                     {
