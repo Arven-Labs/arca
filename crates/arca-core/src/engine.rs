@@ -664,7 +664,7 @@ impl<S: BlobStore + Sync> Engine<S> {
         let mut others: Vec<(ObjectId, u32)> = Vec::new();
         let mut mine_seen = false;
         let ids = self.store.list(ObjectKind::Manifest).await?;
-        let batch = self.store.manifest_batch_limit().clamp(1, MAX_BATCH_IDS);
+        let batch = MAX_BATCH_IDS;
         for chunk in ids.chunks(batch) {
             let results = self.store.get_manifests(chunk).await;
             if results.len() != chunk.len() {
