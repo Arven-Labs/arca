@@ -15,15 +15,19 @@ use crate::engine::EngineError;
 use crate::manifest::Hash32;
 use crate::object::{ObjectId, ObjectKind};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 const FOREIGN_VERSION: u8 = 1;
 /// Quantos reconhecimentos o arquivo guarda; passou disso, sai o mais antigo (nunca é erro).
-pub(crate) const MAX_ACKS: usize = 256;
-/// Com o teto de 256, o arquivo tem uns 25 KiB; acima disto não é nosso.
-const MAX_FOREIGN_BYTES: u64 = 64 * 1024;
+pub(crate) const MAX_ACKS: usize = 4096;
+/// Quantas pendências o `pull` anota no arquivo; o excedente volta na próxima rodada.
+const MAX_PENDING: usize = 256;
+/// Com `MAX_ACKS` reconhecidos e `MAX_PENDING` pendências o pior caso tem ~395 KiB; acima
+/// disto não é nosso.
+const MAX_FOREIGN_BYTES: u64 = 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +51,8 @@ struct ForeignFile {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ForeignAcks {
     entries: Vec<(u32, Hash32)>,
+    /// Índice dos reconhecidos para `contains` não varrer a lista (O(n·cap) com 4096).
+    acknowledged: HashSet<(u32, Hash32)>,
     pending: Vec<(u32, Hash32)>,
 }
 
@@ -76,13 +82,17 @@ impl ForeignAcks {
             serde_json::from_slice(&bytes).map_err(|_| EngineError::CorruptState)?;
         if parsed.version != FOREIGN_VERSION
             || parsed.acknowledged.len() > MAX_ACKS
-            || parsed.pending.len() > MAX_ACKS
+            || parsed.pending.len() > MAX_PENDING
         {
             return Err(EngineError::CorruptState);
         }
-        let pairs = |list: &[Ack]| list.iter().map(|a| (a.epoch, a.id)).collect();
+        let pairs =
+            |list: &[Ack]| -> Vec<(u32, Hash32)> { list.iter().map(|a| (a.epoch, a.id)).collect() };
+        let entries = pairs(&parsed.acknowledged);
+        let acknowledged: HashSet<(u32, Hash32)> = entries.iter().copied().collect();
         Ok(ForeignAcks {
-            entries: pairs(&parsed.acknowledged),
+            entries,
+            acknowledged,
             pending: pairs(&parsed.pending),
         })
     }
@@ -112,20 +122,22 @@ impl ForeignAcks {
 
     /// O par `(época, id)` foi reconhecido? Só o par: nem a época nem o id sozinhos bastam.
     pub(crate) fn contains(&self, epoch: u32, id: &ObjectId) -> bool {
-        self.entries
-            .iter()
-            .any(|(e, hash)| *e == epoch && hash.0 == id.hash)
+        self.acknowledged.contains(&(epoch, Hash32(id.hash)))
     }
 
     /// Reconhece o par (sem repetir). Passou do teto, sai o mais antigo.
     pub(crate) fn add(&mut self, epoch: u32, id: &ObjectId) {
-        if self.contains(epoch, id) {
+        let pair = (epoch, Hash32(id.hash));
+        if self.acknowledged.contains(&pair) {
             return;
         }
-        self.entries.push((epoch, Hash32(id.hash)));
+        self.entries.push(pair);
+        self.acknowledged.insert(pair);
         if self.entries.len() > MAX_ACKS {
             let extra = self.entries.len() - MAX_ACKS;
-            self.entries.drain(..extra);
+            for removed in self.entries.drain(..extra) {
+                self.acknowledged.remove(&removed);
+            }
         }
     }
 
@@ -137,14 +149,14 @@ impl ForeignAcks {
     }
 
     /// Anota um par visto pelo `pull` e ainda não reconhecido. `false` se **não coube** (teto de
-    /// `MAX_ACKS`): o chamador não deve dá-lo como visto, para a próxima rodada trazê-lo de
+    /// `MAX_PENDING`): o chamador não deve dá-lo como visto, para a próxima rodada trazê-lo de
     /// volta (nunca vira erro, e nunca desliga o bloqueio dos que já estão anotados). `true` se
     /// anotou ou se o par já estava anotado ou reconhecido.
     pub(crate) fn add_pending(&mut self, epoch: u32, id: &ObjectId) -> bool {
         if self.contains(epoch, id) || self.pending_contains(epoch, id) {
             return true;
         }
-        if self.pending.len() >= MAX_ACKS {
+        if self.pending.len() >= MAX_PENDING {
             return false;
         }
         self.pending.push((epoch, Hash32(id.hash)));
@@ -420,7 +432,7 @@ mod tests {
     #[test]
     fn pending_past_the_cap_is_refused_without_error_and_keeps_the_ones_already_noted() {
         let mut acks = ForeignAcks::default();
-        for n in 0..MAX_ACKS {
+        for n in 0..MAX_PENDING {
             let mut hash = [0u8; 32];
             hash[..8].copy_from_slice(&(n as u64).to_le_bytes());
             let id = ObjectId {
@@ -430,7 +442,7 @@ mod tests {
             assert!(acks.add_pending(2, &id));
         }
         assert!(!acks.add_pending(2, &id(0xFF)));
-        assert_eq!(acks.pending_above(1).len(), MAX_ACKS);
+        assert_eq!(acks.pending_above(1).len(), MAX_PENDING);
         // já anotado ou reconhecido continua "cabendo"
         assert!(acks.add_pending(
             2,
