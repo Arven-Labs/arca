@@ -86,7 +86,9 @@ impl DiskStore {
         blocking(move || {
             let mut removed = 0;
             for dir in dirs {
-                for entry in fs::read_dir(&dir)? {
+                for entry in fs::read_dir(&dir)
+                    .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?
+                {
                     let entry = entry?;
                     // `file_type` não segue symlink: só arquivo regular conta.
                     if !entry.file_type()?.is_file() {
