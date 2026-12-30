@@ -80,8 +80,8 @@ impl DiskStore {
         min_age: Duration,
     ) -> Result<usize, StoreError> {
         let dirs = [
-            self.root.join(ObjectKind::Blob.as_str()),
             self.root.join(ObjectKind::Manifest.as_str()),
+            self.root.join(ObjectKind::Blob.as_str()),
         ];
         blocking(move || {
             let mut removed = 0;
