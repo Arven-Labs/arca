@@ -112,6 +112,9 @@ impl DiskStore {
         blocking(move || {
             let mut removed = 0;
             for dir in dirs {
+                if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+                    continue;
+                }
                 for entry in fs::read_dir(&dir)? {
                     let entry = entry?;
                     // `file_type` não segue symlink: só arquivo regular conta.
