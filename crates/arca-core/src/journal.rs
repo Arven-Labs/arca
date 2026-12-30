@@ -1725,6 +1725,17 @@ mod tests {
         assert!(!orphan.exists());
     }
 
+    /// Desliga o gancho de `Folder::list` no fim do teste (o `Drop` o limpa).
+    #[cfg(unix)]
+    struct ListEntryHookGuard;
+
+    #[cfg(unix)]
+    impl Drop for ListEntryHookGuard {
+        fn drop(&mut self) {
+            crate::dirfd::probe::set_list_entry_hook(None);
+        }
+    }
+
     /// P-44 (5): entrada que some entre o `readdir` e o `statat` de `Folder::list` faz `list`
     /// devolver `NotFound`, a pasta é pulada (`continue`) e a varredura segue. O gancho
     /// `dirfd::probe` (thread-local) apaga o arquivo `ENTRY` depois de o nome ser lido; o `.tmp-`
@@ -1762,8 +1773,8 @@ mod tests {
                 seen.fetch_add(1, Ordering::SeqCst);
             }
         })));
+        let _hook = ListEntryHookGuard;
         let result = recover_all(std::slice::from_ref(&root));
-        crate::dirfd::probe::set_list_entry_hook(None);
 
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(result, Ok(RootRecovery::default()));
