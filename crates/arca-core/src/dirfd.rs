@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use std::io::{self, Read};
 use std::time::SystemTime;
 
-pub(crate) use imp::{create_root_dir, remove_root_dir, Folder, FolderLock};
+pub(crate) use imp::{create_root_dir, remove_dir_beneath, remove_root_dir, Folder, FolderLock};
 
 /// Conta os `Folder::sync` desta thread, só nos testes: queda de energia não é testável, mas
 /// "o `commit` sincronizou cada pasta" é.
@@ -343,6 +343,21 @@ mod imp {
         std::fs::remove_dir(path)
     }
 
+    /// Remove a pasta vazia `relative` sob `base` sem seguir link em nenhum componente de
+    /// `relative`: `base` (escolhida por quem chama) pode ter link no caminho, e cada
+    /// componente depois dela é aberto com `O_NOFOLLOW`; o último nome sai por
+    /// `unlinkat(AT_REMOVEDIR)`, que também não segue link.
+    pub(crate) fn remove_dir_beneath(base: &Path, relative: &Path) -> io::Result<()> {
+        let (Some(name), Some(parent)) = (relative.file_name(), relative.parent()) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let folder = Folder::open_beneath(base, parent).map_err(|e| match e {
+            OpenError::NotAFolder => io::Error::from(io::ErrorKind::NotADirectory),
+            OpenError::Io(e) => e,
+        })?;
+        unlinkat(&folder.fd, name, AtFlags::REMOVEDIR).map_err(Into::into)
+    }
+
     /// Uma subpasta de `fd`, sem seguir link.
     fn open_subfolder(fd: &OwnedFd, name: &OsStr) -> Result<OwnedFd, OpenError> {
         super::probe::count_open();
@@ -665,6 +680,11 @@ mod imp {
     /// Fora do Unix remove pelo caminho, como antes.
     pub(crate) fn remove_root_dir(path: &Path) -> io::Result<()> {
         fs::remove_dir(path)
+    }
+
+    /// Fora do Unix remove pelo caminho, como antes: o `Folder` não guarda descritor.
+    pub(crate) fn remove_dir_beneath(base: &Path, relative: &Path) -> io::Result<()> {
+        fs::remove_dir(base.join(relative))
     }
 
     impl FolderLock {

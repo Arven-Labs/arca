@@ -10,7 +10,9 @@ use crate::apply::{
     undo_all, Item, Kind, Planned, Undo,
 };
 use crate::crypto::{open, seal, EpochKeys, VaultKey};
-use crate::dirfd::{create_root_dir, remove_root_dir, Folder, FolderLock, OpenError};
+use crate::dirfd::{
+    create_root_dir, remove_dir_beneath, remove_root_dir, Folder, FolderLock, OpenError,
+};
 use crate::disk::{create_private_dir, write_atomic};
 use crate::envelope::Header;
 use crate::error::Error;
@@ -2806,13 +2808,39 @@ struct Journals {
     created: Vec<PathBuf>,
 }
 
-/// Remove as pastas que o `apply` criou (`created`: a raiz primeiro, depois os ancestrais);
-/// erros são ignorados (pasta que a pessoa encheu, sumiu ou trocaram por link continua).
+/// Remove, sem seguir link em nenhum componente criado, as pastas que o `apply` criou
+/// (`created`: a raiz primeiro, depois os ancestrais). A base é o primeiro ancestral que não
+/// estava em `created` — ele pode ter link no caminho, escolhido por quem configurou a raiz —
+/// e a descida até a pasta usa `Folder::open_beneath`, com `O_NOFOLLOW` nos componentes
+/// criados (P-45: um ancestral trocado por link faz a pasta ficar, não apaga fora). Erros são
+/// ignorados: pasta que a pessoa encheu, sumiu ou trocaram por link continua onde está.
 fn remove_created_dirs(created: &[PathBuf]) {
     #[cfg(test)]
     run_created_dirs_hooks(created);
     for path in created {
-        let _ = fs::remove_dir(path);
+        let mut top = path.as_path();
+        while let Some(parent) = top.parent() {
+            if created.iter().any(|c| c.as_path() == parent) {
+                top = parent;
+            } else {
+                break;
+            }
+        }
+        let Some(base) = top.parent() else { continue };
+        let relative = if base.as_os_str().is_empty() {
+            path.as_path()
+        } else {
+            match path.strip_prefix(base) {
+                Ok(relative) => relative,
+                Err(_) => continue,
+            }
+        };
+        let base = if base.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            base
+        };
+        let _ = remove_dir_beneath(base, relative);
     }
 }
 
