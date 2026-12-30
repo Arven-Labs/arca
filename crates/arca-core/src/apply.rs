@@ -977,8 +977,53 @@ mod tests {
             .is_symlink());
     }
 
-    /// Duas raízes com um ancestral criado em comum: o `undo_all` remove as raízes antes do
-    /// ancestral (ordem de criação ao reverso) e cada raiz usa a mesma base pelo `created`.
+    /// A base configurada que passa por link é seguida (escolha do usuário), mas os componentes
+    /// criados sob ela saem sem seguir link: a raiz e os ancestrais criados embaixo de uma base
+    /// com link somem normalmente (pega a mutação que sobe além do primeiro ancestral fora de
+    /// `created` e passa a recusar o próprio link da base).
+    #[cfg(unix)]
+    #[test]
+    fn undo_removes_created_root_and_ancestors_under_a_symlinked_base() {
+        let dir = TempDir::new();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let base = link.join("a");
+        let root = base.join("b/raiz");
+        fs::create_dir_all(&root).unwrap();
+        // premissa: a base é um link e as pastas criadas existem através dele
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(real.join("a/b/raiz").is_dir());
+        let log = vec![
+            Undo::RemoveDir {
+                root: root.clone(),
+                path: base.clone(),
+            },
+            Undo::RemoveDir {
+                root: root.clone(),
+                path: base.join("b"),
+            },
+            Undo::RemoveDir {
+                root: root.clone(),
+                path: root.clone(),
+            },
+        ];
+
+        undo_all(log);
+
+        assert!(!real.join("a").exists(), "sobras do desfazer");
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    /// Duas raízes com um ancestral criado em comum: o `undo_all` percorre o log ao reverso e
+    /// remove as duas raízes antes do ancestral comum.
     #[test]
     fn undo_removes_a_shared_ancestor_after_both_created_roots() {
         let dir = TempDir::new();
