@@ -2045,7 +2045,7 @@ impl<S: BlobStore + Sync> Engine<S> {
         let (log, result) = with_log(log, move |log| {
             commit(log, &all)?;
             let marks = mark_committed(&marked, &all, &group);
-            if marks.is_err() {
+            if marks.is_ok() {
                 // o marcador `committed` não pode ficar no disco enquanto o desfazer corre (P-46 6)
                 demote_committed(&marked);
             }
