@@ -1993,6 +1993,11 @@ mod tests {
         store.put(&a, &a_bytes).await.unwrap();
         store.put(&b, &b_bytes).await.unwrap();
         let good_hex = hex_text(&a_bytes);
+        let upper_hex = format!("{}AB", &good_hex[..good_hex.len() - 2]);
+        assert_ne!(
+            upper_hex, good_hex,
+            "premise: the uppercase form differs (has A/B)"
+        );
         let bodies = [
             b"not json".to_vec(),
             b"{}".to_vec(),
@@ -2012,7 +2017,7 @@ mod tests {
             format!(
                 r#"{{"results":[{{"id":"{}","hex":"{}"}}]}}"#,
                 hex_id(&a),
-                good_hex.to_uppercase()
+                upper_hex
             )
             .into_bytes(),
             format!(r#"{{"results":[{{"id":"{}","hex":"abc"}}]}}"#, hex_id(&a)).into_bytes(),

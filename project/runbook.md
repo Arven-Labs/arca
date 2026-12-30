@@ -23,7 +23,7 @@ Rotas (contrato completo em `SPEC-TECNICA.md` §4.2): `PUT`/`GET`/`HEAD`
 `POST /arca/v1/manifests/batch` (lote de manifests, ADR 0020: corpo JSON `{"ids": ["<64 hex>", ...]}`
 com até 32 ids e 8 KiB, resposta JSON em hex de até 4 MiB; **é leitura**: aceita `backup:ro`, conta
 um pedido e não reserva cota; `411` sem `Content-Length`, `413` acima de 8 KiB, `400` id/forma,
-`404` com consulta); `DELETE` responde `405`. Teto de objeto: blob até 256 MiB + 1 KiB, manifest até
+`404` com consulta no alvo); `DELETE` responde `405`. Teto de objeto: blob até 256 MiB + 1 KiB, manifest até
 64 MiB + 1 KiB; até 900.000 objetos por conta.
 
 **Uma instância só.** O ledger, os semáforos e o limitador são locais ao processo; das duas
