@@ -27,7 +27,7 @@ pub(crate) const MAX_ACKS: usize = 4096;
 const MAX_PENDING: usize = 256;
 /// Com `MAX_ACKS` reconhecidos e `MAX_PENDING` pendências o pior caso tem ~395 KiB; acima
 /// disto não é nosso.
-const MAX_FOREIGN_BYTES: u64 = 1024 * 1024;
+const MAX_FOREIGN_BYTES: u64 = 64 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
