@@ -366,7 +366,10 @@ mod tests {
         let tmp = TempDir::new();
         let missing = tmp.path().join("nao-existe");
         assert_eq!(list(&[(Class::Secret, missing.clone())]).unwrap(), vec![]);
-        assert_eq!(list_too_deep(&[(Class::Secret, missing)]).unwrap(), vec![]);
+        assert_eq!(
+            list_too_deep(&[(Class::Secret, missing)]).unwrap(),
+            Vec::<PathBuf>::new()
+        );
     }
 
     #[test]
