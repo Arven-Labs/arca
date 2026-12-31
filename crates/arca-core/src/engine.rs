@@ -679,9 +679,7 @@ impl<S: BlobStore + Sync> Engine<S> {
                 // seguintes vêm em `OutOfMemory`; relê um a um com `get` (um manifest cabe no
                 // teto) em vez de abortar a varredura de uma loja com manifests grandes.
                 let result = match result {
-                    Err(StoreError::Unavailable(io::ErrorKind::OutOfMemory)) => {
-                        self.store.get(id).await
-                    }
+                    Err(StoreError::Unavailable(_)) => self.store.get(id).await,
                     other => other,
                 };
                 match self.classify_manifest_bytes(id, result) {
