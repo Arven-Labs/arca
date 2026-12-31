@@ -897,7 +897,7 @@ impl<S: BlobStore + Sync> Engine<S> {
             key_epoch: self.keys.epoch(),
             last_accepted: Hash32(id.hash),
         };
-        run_state_write(lock, path, move |path| state.save(path)).await
+        run_state_write(&None, path, move |path| state.save(path)).await
     }
 
     /// Como `remember`, para depois de uma operação que **já valeu** (`snapshot` que criou
