@@ -19,6 +19,39 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static HASH_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn run_hash_read_hook() {
+    HASH_READ_HOOK.with(|cell| {
+        if let Some(hook) = cell.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+#[cfg(all(test, unix))]
+pub(crate) struct HashReadHookGuard;
+
+#[cfg(all(test, unix))]
+impl Drop for HashReadHookGuard {
+    fn drop(&mut self) {
+        HASH_READ_HOOK.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+/// Roda `hook` entre a conferência de tipo/tamanho e a leitura do arquivo: os testes do P-41
+/// simulam a troca do nome por um link nessa janela.
+#[cfg(all(test, unix))]
+pub(crate) fn install_hash_read_hook(hook: impl FnMut() + 'static) -> HashReadHookGuard {
+    HASH_READ_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+    HashReadHookGuard
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Kind {
@@ -102,7 +135,11 @@ fn hash_file(path: &Path) -> io::Result<Hash32> {
 /// regular (nunca seguimos link); senão o `sha256` do conteúdo.
 pub(crate) fn current_sha(path: &Path) -> Result<Option<Hash32>, EngineError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => hash_file(path).map(Some).map_err(io_error),
+        Ok(meta) if meta.file_type().is_file() => {
+            #[cfg(all(test, unix))]
+            run_hash_read_hook();
+            hash_file(path).map(Some).map_err(io_error)
+        }
         Ok(_) => Err(EngineError::LocalChanges),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io_error(e)),

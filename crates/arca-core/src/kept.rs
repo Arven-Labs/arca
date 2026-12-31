@@ -327,6 +327,28 @@ mod tests {
         assert_eq!(listed[0].sha_prefix, prefix(b"token-velho"));
     }
 
+    /// P-41 (mesma classe, menores): o nome vira link entre o `symlink_metadata` e a leitura por
+    /// caminho; a leitura antiga seguia o link e dava o original por não editado.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_file_swapped_for_a_link_between_the_listing_and_the_read_is_refused() {
+        let tmp = TempDir::new();
+        let outside = TempDir::new();
+        let secret = tmp.path().join("secret");
+        let file = put(&secret, b"token-velho");
+        let target = outside.path().join("fora");
+        fs::write(&target, b"token-velho").unwrap();
+        let (hook_file, hook_target) = (file, target);
+        let _hook = crate::apply::install_hash_read_hook(move || {
+            fs::remove_file(&hook_file).unwrap();
+            std::os::unix::fs::symlink(&hook_target, &hook_file).unwrap();
+        });
+        assert_eq!(
+            list(&[(Class::Secret, secret)]),
+            Err(EngineError::LocalChanges)
+        );
+    }
+
     #[test]
     fn list_ignores_names_that_are_not_ours_and_things_that_are_not_files() {
         let tmp = TempDir::new();

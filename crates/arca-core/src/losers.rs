@@ -577,6 +577,25 @@ mod tests {
         assert_eq!(list(tmp.path()).unwrap(), vec![]);
     }
 
+    /// P-41 (mesma classe, menores): o nome vira link entre o `symlink_metadata` e a leitura por
+    /// caminho; a leitura antiga seguia o link e dava a cópia por não editada.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_swapped_for_a_link_between_the_listing_and_the_read_is_refused() {
+        let tmp = TempDir::new();
+        let outside = TempDir::new();
+        let dir = tmp.path();
+        let file = put(dir, "config", "a.toml", "pa", b"original");
+        let target = outside.path().join("fora");
+        fs::write(&target, b"original").unwrap();
+        let (hook_file, hook_target) = (file, target);
+        let _hook = crate::apply::install_hash_read_hook(move || {
+            fs::remove_file(&hook_file).unwrap();
+            std::os::unix::fs::symlink(&hook_target, &hook_file).unwrap();
+        });
+        assert_eq!(list(dir), Err(EngineError::LocalChanges));
+    }
+
     #[test]
     fn a_copy_the_person_edited_is_listed_as_edited() {
         let tmp = TempDir::new();

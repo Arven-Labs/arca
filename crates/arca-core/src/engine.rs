@@ -2235,6 +2235,8 @@ impl<S: BlobStore + Sync> Engine<S> {
                     pending.push(item);
                 }
             }
+            #[cfg(all(test, unix))]
+            run_conflicts_write_hooks(&conflicts_dir);
             // passo 2: grava
             for (dest, plain) in pending {
                 // `false`: o destino apareceu depois do passo 1 e conta como já salvo
@@ -3187,6 +3189,56 @@ fn run_state_write_hooks(path: &Path, stage: StateWriteStage) {
         .collect();
     for hook in hooks {
         hook(path, stage);
+    }
+}
+
+/// Só nos testes: ponto observável de `save_conflict_losers` depois de decidir o lote e antes
+/// de gravar; recebe a pasta de conflitos (o teste filtra pela sua). O `Drop` do guard tira o
+/// gancho.
+#[cfg(all(test, unix))]
+type ConflictsWriteHook = Box<dyn FnMut(&Path) + Send>;
+
+#[cfg(all(test, unix))]
+static CONFLICTS_WRITE_HOOKS: Mutex<Vec<(usize, ConflictsWriteHook)>> = Mutex::new(Vec::new());
+
+#[cfg(all(test, unix))]
+static NEXT_CONFLICTS_WRITE_HOOK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(all(test, unix))]
+struct ConflictsWriteHookGuard(usize);
+
+#[cfg(all(test, unix))]
+impl Drop for ConflictsWriteHookGuard {
+    fn drop(&mut self) {
+        CONFLICTS_WRITE_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != self.0);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[must_use]
+fn install_conflicts_write_hook<F>(hook: F) -> ConflictsWriteHookGuard
+where
+    F: FnMut(&Path) + Send + 'static,
+{
+    let id = NEXT_CONFLICTS_WRITE_HOOK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    CONFLICTS_WRITE_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((id, Box::new(hook)));
+    ConflictsWriteHookGuard(id)
+}
+
+#[cfg(all(test, unix))]
+fn run_conflicts_write_hooks(dir: &Path) {
+    let mut hooks = CONFLICTS_WRITE_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (_, hook) in hooks.iter_mut() {
+        hook(dir);
     }
 }
 
@@ -11682,6 +11734,37 @@ mod tests {
                     .starts_with(".tmp-")
             })
             .count()
+    }
+
+    /// P-41 (mesma classe, menores): a subpasta do `path` vira link entre a decisão do lote e a
+    /// gravação; o `write_loser` por caminho seguia o link e gravava o segredo fora de `dir`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_parent_swapped_for_a_link_before_writing_the_loser_is_refused() {
+        let rig = Rig::new();
+        let roots = roots_of(Class::Secret, &rig.dir("logins-vivo"));
+        let dir = rig.tmp.path().join("conflitos");
+        create_private_dir(&dir.join("secret/oauth")).unwrap();
+        let outside = rig.dir("outro-lugar");
+        let loser = stored_loser(&rig, Class::Secret, "oauth/x.json", b"segredo").await;
+        let (hook_dir, hook_outside) = (dir.clone(), outside.clone());
+        let _hook = install_conflicts_write_hook(move |d| {
+            if d == hook_dir {
+                let oauth = hook_dir.join("secret/oauth");
+                fs::remove_dir(&oauth).unwrap();
+                std::os::unix::fs::symlink(&hook_outside, &oauth).unwrap();
+            }
+        });
+        let result = rig
+            .engine("pc")
+            .save_conflict_losers(
+                &[conflict(Class::Secret, "oauth/x.json", "pa", Some(loser))],
+                &dir,
+                &roots,
+            )
+            .await;
+        assert_eq!(result, Err(EngineError::UnsafeConflictsDir));
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     }
 
     /// Um arquivo criado no destino depois do `needs_write` (a cópia que a pessoa editou, ou
