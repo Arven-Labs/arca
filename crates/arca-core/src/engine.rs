@@ -6,13 +6,11 @@ mod verify;
 pub use verify::{RestoreCheck, VerifyMode, VerifyReport};
 
 use crate::apply::{
-    commit, finish, is_reserved_name, is_temp_name, lock_roots, missing_dirs, name_of, plan, stage,
-    undo_all, Item, Kind, Planned, Undo,
+    commit, finish, is_reserved_name, is_temp_name, lock_roots, missing_dirs, name_of, plan,
+    remove_created_dir, stage, undo_all, Item, Kind, Planned, Undo,
 };
 use crate::crypto::{open, seal, EpochKeys, VaultKey};
-use crate::dirfd::{
-    create_root_dir, remove_dir_beneath, remove_root_dir, Folder, FolderLock, OpenError,
-};
+use crate::dirfd::{create_root_dir, remove_root_dir, Folder, FolderLock, OpenError};
 use crate::disk::{create_private_dir, write_atomic};
 use crate::envelope::Header;
 use crate::error::Error;
@@ -2812,43 +2810,15 @@ struct Journals {
 /// (`created`: a raiz primeiro, depois os ancestrais), da mais funda para a mais rasa — um
 /// ancestral comum a duas raízes só sai depois das duas (limite: grafias misturadas do mesmo
 /// ancestral, absoluto contra relativo ou `./`, não são reconhecidas, como em `check_disjoint`).
-/// A base é o primeiro ancestral que não estava em `created` — ele pode ter link no caminho,
-/// escolhido por quem configurou a raiz —
-/// e a descida até a pasta usa `remove_dir_beneath`, com `O_NOFOLLOW` nos componentes criados
-/// (P-45: um ancestral trocado por link faz a pasta ficar, não apaga fora). Erros são
-/// ignorados: pasta que a pessoa encheu, sumiu ou trocaram por link continua onde está.
+/// Cada pasta sai por `remove_created_dir` (P-45: um ancestral trocado por link faz a pasta
+/// ficar, não apaga fora).
 fn remove_created_dirs(created: &[PathBuf]) {
     #[cfg(all(test, unix))]
     run_created_dirs_hooks(created);
     let mut ordered: Vec<&Path> = created.iter().map(PathBuf::as_path).collect();
     ordered.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
     for path in ordered {
-        if path.as_os_str().is_empty() {
-            continue;
-        }
-        let mut top = path;
-        while let Some(parent) = top.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if created.iter().any(|c| c.as_path() == parent) {
-                top = parent;
-            } else {
-                break;
-            }
-        }
-        let Some(base) = top.parent() else { continue };
-        let relative = if base.as_os_str().is_empty() {
-            path
-        } else {
-            match path.strip_prefix(base) {
-                Ok(relative) => relative,
-                Err(_) => continue,
-            }
-        };
-        let base = if base.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            base
-        };
-        let _ = remove_dir_beneath(base, relative);
+        remove_created_dir(path, created);
     }
 }
 
@@ -3248,9 +3218,9 @@ struct Created {
 /// arquivo nem a pasta criada dentro da raiz (ficam): a promessa "sem seguir link" vale para
 /// dentro da raiz. A raiz criada sai por `remove_root_dir`, que segue link nos componentes do
 /// caminho da raiz (só remove pasta vazia); as pastas acima da raiz que `create_root_dir` criou
-/// ficam (P-45 (B)). No `apply`, `undo_all` ainda usa `fs::remove_dir(path)` para a raiz e as
-/// pastas acima dela registradas por `stage`, que segue link no meio do caminho: o resíduo fica
-/// só em raiz/ancestrais, não mais nas pastas dentro da raiz.
+/// ficam (P-45 (B)). No `apply`, `undo_all` usa `remove_created_dir` (`remove_dir_beneath`, sem
+/// seguir link nos componentes criados) para a raiz e as pastas acima dela registradas por
+/// `stage` (Sessão 272).
 fn undo_restore(created: Created) {
     let _ = undo_all(created.steps);
     for root in &created.roots {
