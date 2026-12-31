@@ -7,7 +7,7 @@ pub use verify::{RestoreCheck, VerifyMode, VerifyReport};
 
 use crate::apply::{
     commit, finish, is_reserved_name, is_temp_name, lock_roots, missing_dirs, name_of, plan,
-    remove_created_dir, stage, undo_all, Item, Kind, Planned, Undo,
+    remove_created_dir, stage, undo_all, undo_all_with, Item, Kind, Planned, Undo,
 };
 use crate::crypto::{open, seal, EpochKeys, VaultKey};
 use crate::dirfd::{create_root_dir, Folder, FolderLock, OpenError};
@@ -2494,6 +2494,7 @@ impl<S: BlobStore + Sync> Engine<S> {
         let mut created = Created::default();
         // as travas só caem no fim desta função, depois do desfazer
         let mut locks: Vec<FolderLock> = Vec::new();
+        let mut root_folders: Vec<(PathBuf, Folder)> = Vec::new();
         let result = async {
             for (root, _) in touched {
                 let root = root.clone();
@@ -2507,13 +2508,18 @@ impl<S: BlobStore + Sync> Engine<S> {
                 outcome.map_err(io_error)?;
             }
             let roots: Vec<PathBuf> = touched.iter().map(|(root, _)| root.clone()).collect();
-            locks = run(move || lock_roots(&roots)).await?;
-            self.write_entries(manifest, enabled, &mut created).await
+            let dirs = created.dirs.clone();
+            let (folders, opened) = run(move || open_and_lock_restore_roots(&roots, &dirs)).await?;
+            root_folders = folders;
+            locks = opened;
+            self.write_entries(manifest, enabled, &mut created, &root_folders)
+                .await
         }
         .await;
         if result.is_err() {
+            let folders = std::mem::take(&mut root_folders);
             let _ = run(move || {
-                undo_restore(created);
+                undo_restore(created, &folders);
                 Ok(())
             })
             .await;
@@ -2527,6 +2533,7 @@ impl<S: BlobStore + Sync> Engine<S> {
         manifest: &Manifest,
         enabled: &[(Class, &Path)],
         created: &mut Created,
+        root_folders: &[(PathBuf, Folder)],
     ) -> Result<Restored, EngineError> {
         let mut files = 0;
         let mut skipped = 0;
@@ -2543,8 +2550,13 @@ impl<S: BlobStore + Sync> Engine<S> {
             }
             let plain = self.plain_blob(entry).await?;
             let dest = safe_join(root, &entry.path)?;
+            let Some((_, folder)) = root_folders.iter().find(|(r, _)| r.as_path() == root) else {
+                return Err(EngineError::Io(io::ErrorKind::NotFound));
+            };
+            let root_folder = folder.try_clone().map_err(io_error)?;
             let root = root.to_path_buf();
-            let (steps, written) = run(move || Ok(place(&root, &dest, &plain))).await?;
+            let (steps, written) =
+                run(move || Ok(place(&root, &root_folder, &dest, &plain))).await?;
             // as pastas entram na lista mesmo que a gravação tenha falhado
             created.steps.extend(steps);
             written?;
@@ -3210,43 +3222,119 @@ fn check_target(root: &Path) -> Result<bool, EngineError> {
 #[derive(Default)]
 struct Created {
     /// Pastas que `create_root_dir` criou (a raiz e os ancestrais que faltavam), na ordem em que
-    /// nasceram (P-45 (B)): o desfazer remove só estas, sem seguir link.
+    /// nasceram e em caminho absoluto (P-45 (B)): o desfazer remove só estas, sem seguir link.
     dirs: Vec<PathBuf>,
     /// Pastas criadas e arquivos gravados dentro das raízes, na ordem em que nasceram (a pasta
     /// antes do que vai nela). Cada passo leva a raiz da classe: o desfazer reabre a pasta-pai
-    /// descendo dela, sem seguir link, e não monta o caminho absoluto (ver `undo_restore` para o
-    /// que acontece quando a pasta-pai não abre).
+    /// a partir do descritor da raiz aberto antes de gravar, sem seguir link, e não monta o
+    /// caminho absoluto (ver `undo_restore` para o que acontece quando a pasta-pai não abre).
     steps: Vec<Undo>,
 }
 
+/// Abre a raiz de `restore` ancorada nas pastas criadas: se `root` (absoluto) está sob um
+/// ancestral criado `top`, abre `base` (pai de `top`, que já existia e pode ter link no caminho,
+/// escolha de quem configura a raiz) e desce `root` a partir dela sem seguir link nos
+/// componentes criados; sem ancestral criado, abre `root` como antes. Assim uma troca por link
+/// entre `create_root_dir` e a trava falha em vez de abrir outra pasta.
+fn open_restore_root(root: &Path, created: &[PathBuf]) -> Result<Folder, EngineError> {
+    let root_abs = std::path::absolute(root).map_err(io_error)?;
+    let highest = created
+        .iter()
+        .filter(|c| root_abs.as_path() == c.as_path() || root_abs.starts_with(c.as_path()))
+        .min_by_key(|c| c.components().count());
+    let opened = match highest {
+        Some(top) => {
+            let Some(parent) = top.parent() else {
+                return Err(EngineError::Io(io::ErrorKind::InvalidInput));
+            };
+            let base = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            let relative = root_abs
+                .strip_prefix(base)
+                .map_err(|_| EngineError::Io(io::ErrorKind::InvalidInput))?;
+            Folder::open_beneath(base, relative)
+        }
+        None => Folder::open_beneath(root, Path::new("")),
+    };
+    match opened {
+        Ok(folder) => Ok(folder),
+        Err(OpenError::NotAFolder) => Err(EngineError::LocalChanges),
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotADirectory => {
+            Err(EngineError::LocalChanges)
+        }
+        Err(OpenError::Io(e)) => Err(io_error(e)),
+    }
+}
+
+/// Abre e trava as raízes da restauração, guardando o `Folder` aberto de cada uma para gravar e
+/// desfazer por ele (P-45/C1). Ordena os caminhos como `lock_roots` para a ordem das travas.
+fn open_and_lock_restore_roots(
+    roots: &[PathBuf],
+    created: &[PathBuf],
+) -> Result<(Vec<(PathBuf, Folder)>, Vec<FolderLock>), EngineError> {
+    let mut sorted: Vec<PathBuf> = roots.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    let mut folders = Vec::with_capacity(sorted.len());
+    let mut locks = Vec::with_capacity(sorted.len());
+    for root in sorted {
+        let folder = open_restore_root(&root, created)?;
+        match folder.lock() {
+            Ok(lock) => {
+                locks.push(lock);
+                folders.push((root, folder));
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(EngineError::Busy),
+            Err(e) => return Err(io_error(e)),
+        }
+    }
+    Ok((folders, locks))
+}
+
 /// Desfaz uma restauração que falhou: o que há dentro das raízes, do último criado para o
-/// primeiro (`undo_all`: arquivo por `unlink`, pasta por `rmdir`, os dois pela pasta-pai aberta
-/// descendo da raiz sem seguir link), depois as pastas que `create_root_dir` criou (a raiz e os
-/// ancestrais que faltavam), da mais funda para a mais rasa, por `remove_created_dir` (sem
-/// seguir link nos componentes criados, como no `apply`; P-45 (B)). Só remove pasta **vazia**:
-/// se a pessoa pôs algo dentro, a pasta e o conteúdo ficam.
+/// primeiro (`undo_all_with`: arquivo por `unlink`, pasta por `rmdir`, os dois pela pasta-pai
+/// aberta a partir do `Folder` da raiz aberto antes de gravar, sem seguir link), depois as
+/// pastas que `create_root_dir` criou (a raiz e os ancestrais que faltavam), da mais funda para
+/// a mais rasa, por `remove_created_dir` (sem seguir link nos componentes criados, como no
+/// `apply`; P-45 (B)). Só remove pasta **vazia**: se a pessoa pôs algo dentro, a pasta e o
+/// conteúdo ficam.
 ///
-/// Se a pasta-pai não abre (sumiu, virou link ou arquivo), o `undo_all` de `apply.rs` não apaga o
-/// arquivo nem a pasta criada dentro da raiz (ficam): a promessa "sem seguir link" vale para
-/// dentro da raiz. Um ancestral criado e trocado por link faz a pasta criada ficar, não apaga
-/// fora; a base (o primeiro ancestral que já existia) pode ter link no caminho (escolha de quem
+/// Se a pasta-pai não abre (sumiu, virou link ou arquivo), `undo_all_with` não apaga o arquivo
+/// nem a pasta criada dentro da raiz (ficam): a promessa "sem seguir link" vale para dentro da
+/// raiz. Um ancestral criado e trocado por link faz a pasta criada ficar, não apaga fora; a
+/// base (o primeiro ancestral que já existia) pode ter link no caminho (escolha de quem
 /// configurou a raiz). Uma pasta que já existia não é registrada e nunca é removida.
-fn undo_restore(created: Created) {
-    let _ = undo_all(created.steps);
+fn undo_restore(created: Created, root_folders: &[(PathBuf, Folder)]) {
+    let open_root = |root: &Path| -> Option<Folder> {
+        root_folders
+            .iter()
+            .find(|(r, _)| r.as_path() == root)
+            .and_then(|(_, folder)| folder.try_clone().ok())
+    };
+    let _ = undo_all_with(created.steps, &open_root);
     remove_created_dirs_ordered(&created.dirs);
 }
 
-/// Cria as pastas que faltam e grava `plain` em `dest`, tudo por descritor a partir de `root`
-/// (`Folder::create_beneath` e `Folder::write_atomic`, um componente por vez): o caminho
-/// absoluto de `dest` pode passar do `PATH_MAX`, o relativo do manifest não. Devolve o que
-/// desfazer (mesmo se a gravação falhar) e o resultado da gravação.
-fn place(root: &Path, dest: &Path, plain: &[u8]) -> (Vec<Undo>, Result<(), EngineError>) {
+/// Cria as pastas que faltam e grava `plain` em `dest`, tudo por descritor a partir do `Folder`
+/// da raiz já aberto (`create_beneath_under` e `Folder::write_atomic`, um componente por vez):
+/// o caminho absoluto de `dest` pode passar do `PATH_MAX`, o relativo do manifest não. Devolve o
+/// que desfazer (mesmo se a gravação falhar) e o resultado da gravação.
+fn place(
+    root: &Path,
+    root_folder: &Folder,
+    dest: &Path,
+    plain: &[u8],
+) -> (Vec<Undo>, Result<(), EngineError>) {
     let mut steps = Vec::new();
-    let result = place_into(root, dest, plain, &mut steps);
+    let result = place_into(root_folder, root, dest, plain, &mut steps);
     (steps, result)
 }
 
 fn place_into(
+    root_folder: &Folder,
     root: &Path,
     dest: &Path,
     plain: &[u8],
@@ -3260,7 +3348,7 @@ fn place_into(
         .ok_or_else(invalid)?;
     let name = name_of(dest)?;
     let mut new_dirs = Vec::new();
-    let folder = Folder::create_beneath(root, parent, &mut new_dirs);
+    let folder = root_folder.create_beneath_under(root, parent, &mut new_dirs);
     // cada pasta entra no desfazer mesmo que uma seguinte falhe
     steps.extend(new_dirs.into_iter().map(|path| Undo::RemoveDir {
         root: root.to_path_buf(),
@@ -5182,6 +5270,10 @@ mod tests {
         script: std::sync::Arc<std::sync::Mutex<LagScript>>,
     }
 
+    type OnGetHook = ([u8; 32], Box<dyn FnOnce() + Send>);
+
+    type OnGetHook = ([u8; 32], Box<dyn FnOnce() + Send>);
+
     #[derive(Default)]
     struct LagScript {
         hidden: Vec<[u8; 32]>,
@@ -5197,7 +5289,7 @@ mod tests {
         /// erro: o teste simula uma troca na pasta criada nesse meio-tempo.
         on_failing_get: Option<Box<dyn FnOnce() + Send>>,
         /// Roda uma vez no `get` bem-sucedido do blob `id`, antes de devolver os bytes.
-        on_get: Option<([u8; 32], Box<dyn FnOnce() + Send>)>,
+        on_get: Option<OnGetHook>,
     }
 
     impl LaggedList {
