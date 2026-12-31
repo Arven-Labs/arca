@@ -8501,7 +8501,7 @@ mod tests {
         let config = h.rig.tmp.path().join("config");
         copy_dir(&h.target, &config);
         let roots = vec![h.target.clone(), config.clone()];
-        let items: Vec<Item> = roots
+        let mut items: Vec<Item> = roots
             .iter()
             .map(|root| {
                 let entry = |data: &[u8]| FileEntry {
@@ -8520,10 +8520,26 @@ mod tests {
                 }
             })
             .collect();
+        for (i, root) in roots.iter().enumerate() {
+            let dir = if i == 0 { "novo-vault" } else { "novo-config" };
+            items.push(Item {
+                kind: Kind::Create,
+                root: root.clone(),
+                dest: root.join(dir).join("b.md"),
+                from: None,
+                to: Some(FileEntry {
+                    path: format!("{dir}/b.md"),
+                    class: Class::Vault,
+                    blob: Hash32([0u8; 32]),
+                    size: 1,
+                    sha256: sha(b"b"),
+                }),
+            });
+        }
         let (planned, _) = plan(items).unwrap();
         let group = ApplyGroup::new(roots.len()).unwrap();
-        let opened = open_journals(&roots, &planned, &group, &mut Vec::new()).unwrap();
-        let dirs = &opened.dirs;
+        let opened_journals = open_journals(&roots, &planned, &group, &mut Vec::new()).unwrap();
+        let dirs = &opened_journals.dirs;
         let ids = |phase| {
             let journals: Vec<_> = roots
                 .iter()
@@ -8537,6 +8553,14 @@ mod tests {
         let opened = ids(Phase::Open);
         mark_committed(&roots, &planned, &group, dirs).unwrap();
         assert_eq!(ids(Phase::Committed), opened);
+        assert_eq!(
+            Journal::load(&roots[0]).unwrap().unwrap().dirs,
+            vec!["novo-vault"]
+        );
+        assert_eq!(
+            Journal::load(&roots[1]).unwrap().unwrap().dirs,
+            vec!["novo-config"]
+        );
         assert_eq!(opened.len(), 32);
         // um `apply` novo tem outro id
         assert_ne!(ApplyGroup::new(2).unwrap(), group);
