@@ -116,9 +116,17 @@ impl DeviceState {
     /// `None` se o arquivo não existe (dispositivo que ainda não aceitou nada). Arquivo
     /// ilegível, de versão desconhecida, grande demais ou com campo a mais é `CorruptState`.
     pub fn load(path: &Path) -> Result<Option<DeviceState>, EngineError> {
-        let Some(bytes) = read_state_file(path, MAX_STATE_BYTES)? else {
-            return Ok(None);
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(EngineError::Io(e.kind())),
         };
+        if !meta.is_file() || meta.len() > MAX_STATE_BYTES {
+            return Err(EngineError::CorruptState);
+        }
+        #[cfg(all(test, unix))]
+        run_state_load_hook();
+        let bytes = std::fs::read(path).map_err(|e| EngineError::Io(e.kind()))?;
         let file: StateFile =
             serde_json::from_slice(&bytes).map_err(|_| EngineError::CorruptState)?;
         if file.version != STATE_VERSION {
