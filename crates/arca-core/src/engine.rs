@@ -8512,14 +8512,15 @@ mod tests {
 
     /// P-46 6: `mark_committed` gravou a raiz A e falhou na B; antes de desfazer, o marcador de A
     /// tem de sair do disco, senão uma queda no meio do desfazer faz a recuperação terminar
-    /// um `apply` que já voltava.
+    /// um `apply` que já voltava. E as pastas que o `apply` criaria (P-33 4) têm de sobreviver
+    /// ao `mark_committed`/`demote_committed`, senão a recuperação `open` deixa de removê-las.
     #[tokio::test]
     async fn demoting_after_a_failed_mark_puts_every_journal_back_to_open() {
         let h = hist().await;
         let config = h.rig.tmp.path().join("config");
         copy_dir(&h.target, &config);
         let roots = vec![h.target.clone(), config.clone()];
-        let items: Vec<Item> = roots
+        let mut items: Vec<Item> = roots
             .iter()
             .map(|root| {
                 let entry = |data: &[u8]| FileEntry {
@@ -8538,6 +8539,22 @@ mod tests {
                 }
             })
             .collect();
+        for root in &roots {
+            let to = FileEntry {
+                path: "novo/b.md".to_string(),
+                class: Class::Vault,
+                blob: Hash32([0u8; 32]),
+                size: 1,
+                sha256: sha(b"b"),
+            };
+            items.push(Item {
+                kind: Kind::Create,
+                root: root.clone(),
+                dest: root.join("novo/b.md"),
+                from: None,
+                to: Some(to),
+            });
+        }
         let (planned, _) = plan(items).unwrap();
         let group = ApplyGroup::new(roots.len()).unwrap();
         open_journals(&roots, &planned, &group, &mut Vec::new()).unwrap();
@@ -8548,10 +8565,12 @@ mod tests {
         assert_eq!(before[0].phase, Phase::Committed);
         assert_eq!(before[1].phase, Phase::Open);
         assert_eq!(before[0].peers, Some(2));
+        assert_eq!(before[0].dirs, vec!["novo"]);
+        assert_eq!(before[1].dirs, vec!["novo"]);
 
         demote_committed(&roots);
-        // só a fase muda: entradas, id do `apply` e número de raízes ficam como estavam, e a
-        // recuperação ainda junta os dois diários
+        // só a fase muda: entradas, id do `apply`, número de raízes e pastas ficam como estavam,
+        // e a recuperação ainda junta os dois diários
         let expected: Vec<Journal> = before
             .into_iter()
             .map(|j| Journal {
@@ -8561,6 +8580,7 @@ mod tests {
             .collect();
         let after: Vec<Journal> = roots.iter().map(load).collect();
         assert_eq!(after, expected);
+        assert!(after.iter().all(|j| j.dirs == vec!["novo"]));
     }
 
     /// P-46 6: a fiação do `apply` — `mark_committed` grava `committed` no vault e no config e
