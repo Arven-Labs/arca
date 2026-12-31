@@ -638,7 +638,9 @@ impl<S: BlobStore + Sync> Engine<S> {
     /// ilegível da época que conta vai para `rejected` e nunca vira ponta; backend fora do ar
     /// aborta (não é "ilegível"). Um manifest acima do teto de leitura do armazenamento
     /// (`MAX_MANIFEST_OBJECT_BYTES`, `Unavailable(InvalidData)`) é `rejected` com o id e não
-    /// aborta; qualquer outro `Unavailable` ainda aborta. O mesmo `Engine` reaproveita os
+    /// aborta; qualquer outro `Unavailable` ainda aborta. `Unavailable(OutOfMemory)` do lote
+    /// (`HubStore`, `MAX_GET_MANIFESTS_BYTES`) não aborta: o id que não coube e os seguintes são
+    /// relidos com `get` um a um (cada manifest cabe no teto). O mesmo `Engine` reaproveita os
     /// manifests que já abriu: a leitura (`get`) e a conferência do hash continuam a cada
     /// chamada (P-45 (1b)).
     pub async fn heads(&self) -> Result<Heads, EngineError> {
@@ -673,6 +675,15 @@ impl<S: BlobStore + Sync> Engine<S> {
                 )));
             }
             for (id, result) in chunk.iter().zip(results) {
+                // O `HubStore` limita os bytes por `get_manifests`: o id que não coube e os
+                // seguintes vêm em `OutOfMemory`; relê um a um com `get` (um manifest cabe no
+                // teto) em vez de abortar a varredura de uma loja com manifests grandes.
+                let result = match result {
+                    Err(StoreError::Unavailable(io::ErrorKind::OutOfMemory)) => {
+                        self.store.get(id).await
+                    }
+                    other => other,
+                };
                 match self.classify_manifest_bytes(id, result) {
                     Ok(Read::Opened(manifest)) => {
                         mine_seen = true;
@@ -13098,8 +13109,11 @@ mod tests {
     struct BatchSpy {
         inner: DiskStore,
         batches: Arc<Mutex<Vec<usize>>>,
+        single_gets: Arc<Mutex<usize>>,
         limit: usize,
         short: bool,
+        out_of_memory_from: Option<usize>,
+        batch_error: Option<StoreError>,
     }
 
     impl BatchSpy {
@@ -13107,8 +13121,11 @@ mod tests {
             BatchSpy {
                 inner,
                 batches: Arc::default(),
+                single_gets: Arc::default(),
                 limit,
                 short: false,
+                out_of_memory_from: None,
+                batch_error: None,
             }
         }
     }
@@ -13119,6 +13136,7 @@ mod tests {
         }
 
         async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
+            *self.single_gets.lock().unwrap() += 1;
             self.inner.get(id).await
         }
 
@@ -13131,9 +13149,16 @@ mod tests {
             ids: &[ObjectId],
         ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
             self.batches.lock().unwrap().push(ids.len());
+            if let Some(error) = &self.batch_error {
+                return vec![Err(error.clone()); ids.len()];
+            }
             let mut out = Vec::with_capacity(ids.len());
-            for id in ids {
-                out.push(self.inner.get(id).await);
+            for (index, id) in ids.iter().enumerate() {
+                if self.out_of_memory_from.is_some_and(|first| index >= first) {
+                    out.push(Err(StoreError::Unavailable(io::ErrorKind::OutOfMemory)));
+                } else {
+                    out.push(self.inner.get(id).await);
+                }
             }
             if self.short && !out.is_empty() {
                 out.pop();
@@ -13226,5 +13251,53 @@ mod tests {
                 io::ErrorKind::Other
             )))
         );
+    }
+
+    #[tokio::test]
+    async fn heads_falls_back_to_single_get_when_the_batch_reports_out_of_memory() {
+        let h = hist().await;
+        let disk = DiskStore::open(h.rig.store_dir()).unwrap();
+        let mut spy = BatchSpy::new(disk, 32);
+        spy.out_of_memory_from = Some(1);
+        let single_gets = Arc::clone(&spy.single_gets);
+        let eng = Engine::new(spy, keys(1), "reader").unwrap();
+
+        let heads = eng.heads().await.unwrap();
+
+        assert_eq!(heads.tips.len(), 1);
+        assert!(heads.rejected.is_empty(), "{:?}", heads.rejected);
+        assert_eq!(*single_gets.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn heads_does_not_fall_back_on_other_batch_errors() {
+        let h = hist().await;
+        let disk = DiskStore::open(h.rig.store_dir()).unwrap();
+        let mut denied = BatchSpy::new(disk.clone(), 32);
+        denied.batch_error = Some(StoreError::Unavailable(io::ErrorKind::PermissionDenied));
+        let denied_gets = Arc::clone(&denied.single_gets);
+        let denied_result = Engine::new(denied, keys(1), "reader")
+            .unwrap()
+            .heads()
+            .await;
+        assert_eq!(
+            denied_result.err(),
+            Some(EngineError::Store(StoreError::Unavailable(
+                io::ErrorKind::PermissionDenied
+            )))
+        );
+        assert_eq!(*denied_gets.lock().unwrap(), 0);
+
+        let mut invalid = BatchSpy::new(disk, 32);
+        invalid.batch_error = Some(StoreError::Unavailable(io::ErrorKind::InvalidData));
+        let invalid_gets = Arc::clone(&invalid.single_gets);
+        let heads = Engine::new(invalid, keys(1), "reader")
+            .unwrap()
+            .heads()
+            .await
+            .unwrap();
+        assert_eq!(heads.tips.len(), 0);
+        assert_eq!(heads.rejected.len(), 2);
+        assert_eq!(*invalid_gets.lock().unwrap(), 0);
     }
 }
