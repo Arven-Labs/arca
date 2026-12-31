@@ -3353,7 +3353,8 @@ fn place_into(
         .ok_or_else(invalid)?;
     let name = name_of(dest)?;
     let mut new_dirs = Vec::new();
-    let folder = root_folder.create_beneath_under(root, parent, &mut new_dirs);
+    let _ = root_folder;
+    let folder = Folder::create_beneath(root, parent, &mut new_dirs);
     // cada pasta entra no desfazer mesmo que uma seguinte falhe
     steps.extend(new_dirs.into_iter().map(|path| Undo::RemoveDir {
         root: root.to_path_buf(),
