@@ -216,7 +216,7 @@ impl HubStore {
             auth,
             max_object_bytes: None,
             max_list_ids: MAX_LIST_IDS,
-            max_batch_bytes: MAX_GET_MANIFESTS_BYTES,
+            max_batch_bytes: usize::MAX,
             timing: DEFAULT_TIMING,
         })
     }
