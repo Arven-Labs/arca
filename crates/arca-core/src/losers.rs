@@ -149,7 +149,7 @@ fn collect(
     }
     // a pasta é lida pelo descritor aberto (`Folder::list_skipping_gone` não segue link; P-41)
     // e a entrada que sumiu entre a listagem e o `statat` é pulada, como antes
-    let listed = folder.list_skipping_gone().map_err(io_error)?;
+    let listed = folder.list().map_err(io_error)?;
     for entry in listed {
         let name = entry.name;
         let child_rel = rel.join(&name);
