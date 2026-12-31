@@ -61,6 +61,16 @@ struct Auth {
     provider: Option<Arc<TokenProviderFn>>,
 }
 
+/// Teto de bytes devolvidos por uma chamada de `get_manifests` no `HubStore` (a soma dos
+/// `Ok(Some(bytes))`): um manifest pode chegar a `MAX_MANIFEST_OBJECT_BYTES` (~64 MiB), e sem
+/// teto o fallback `GET` individual de `MAX_BATCH_IDS` (32) ids acumularia até ~2 GiB. Um
+/// manifest do tamanho máximo cabe sozinho. Quando o próximo resultado não cabe, o `HubStore`
+/// para de buscar e preenche esse id e os seguintes com `Unavailable(OutOfMemory)`; a busca do
+/// resultado que não coube ainda o traz à memória uma vez, então o pico é o teto mais até um
+/// objeto do tamanho máximo. `get_manifests` é para manifests: um blob acima do teto não é
+/// servido por ele (use `get`).
+pub const MAX_GET_MANIFESTS_BYTES: usize = MAX_MANIFEST_OBJECT_BYTES as usize;
+
 /// O hub como um `BlobStore`.
 #[derive(Clone)]
 pub struct HubStore {
@@ -71,6 +81,8 @@ pub struct HubStore {
     /// Teto de bytes por objeto; `None` = o padrão do tipo (`MAX_*_OBJECT_BYTES`).
     max_object_bytes: Option<u64>,
     max_list_ids: usize,
+    #[allow(dead_code)] // esqueleto: a correção lê o campo
+    max_batch_bytes: usize,
     timing: Timing,
 }
 
@@ -198,6 +210,7 @@ impl HubStore {
             auth,
             max_object_bytes: None,
             max_list_ids: MAX_LIST_IDS,
+            max_batch_bytes: MAX_GET_MANIFESTS_BYTES,
             timing: DEFAULT_TIMING,
         })
     }
@@ -322,6 +335,13 @@ impl HubStore {
     pub(crate) fn with_limits(mut self, max_object_bytes: u64, max_list_ids: usize) -> HubStore {
         self.max_object_bytes = Some(max_object_bytes);
         self.max_list_ids = max_list_ids;
+        self
+    }
+
+    /// Só os testes baixam o teto de bytes por `get_manifests`.
+    #[cfg(test)]
+    pub(crate) fn with_batch_budget(mut self, bytes: usize) -> HubStore {
+        self.max_batch_bytes = bytes;
         self
     }
 
@@ -2199,6 +2219,169 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].method, "POST");
         assert_eq!(seen[1].method, "GET");
+    }
+
+    #[test]
+    fn the_default_get_manifests_budget_holds_one_max_size_manifest() {
+        assert_eq!(MAX_GET_MANIFESTS_BYTES, MAX_MANIFEST_OBJECT_BYTES as usize);
+    }
+
+    #[tokio::test]
+    async fn get_manifests_stops_the_fallback_when_the_byte_budget_is_exactly_used() {
+        let (hub, store) = setup().await;
+        let (a, a_bytes) = obj(ObjectKind::Manifest, &[1u8; 400]);
+        let (b, b_bytes) = obj(ObjectKind::Manifest, &[2u8; 400]);
+        let (c, c_bytes) = obj(ObjectKind::Manifest, &[3u8; 400]);
+        store.put(&a, &a_bytes).await.unwrap();
+        store.put(&b, &b_bytes).await.unwrap();
+        store.put(&c, &c_bytes).await.unwrap();
+        assert_eq!(a_bytes.len(), b_bytes.len());
+        assert_eq!(b_bytes.len(), c_bytes.len());
+        let budget = 2 * a_bytes.len();
+        let capped = store
+            .with_limits(1024, MAX_LIST_IDS)
+            .with_batch_budget(budget);
+        hub.state
+            .lock()
+            .unwrap()
+            .force_sequence
+            .push_back((404, None));
+        let before = hub.seen().len();
+
+        let got = capped.get_manifests(&[a, b, c]).await;
+
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0], Ok(Some(a_bytes)));
+        assert_eq!(got[1], Ok(Some(b_bytes)));
+        assert_eq!(
+            got[2],
+            Err(StoreError::Unavailable(io::ErrorKind::OutOfMemory))
+        );
+        let seen = hub.seen().split_off(before);
+        assert_eq!(
+            seen.len(),
+            3,
+            "POST + one GET per object that fit: {seen:?}"
+        );
+        assert_eq!(seen[0].method, "POST");
+        assert!(seen[1..].iter().all(|r| r.method == "GET"));
+    }
+
+    #[tokio::test]
+    async fn get_manifests_drops_the_next_manifest_that_does_not_fit_and_stops_fetching() {
+        let (hub, store) = setup().await;
+        let objs: Vec<_> = (1..=4u8)
+            .map(|i| obj(ObjectKind::Manifest, &[i; 400]))
+            .collect();
+        for (id, bytes) in &objs {
+            store.put(id, bytes).await.unwrap();
+        }
+        let size = objs[0].1.len();
+        assert!(objs.iter().all(|(_, bytes)| bytes.len() == size));
+        assert!(size.is_multiple_of(2));
+        let budget = 2 * size + size / 2;
+        let capped = store
+            .with_limits(1024, MAX_LIST_IDS)
+            .with_batch_budget(budget);
+        hub.state
+            .lock()
+            .unwrap()
+            .force_sequence
+            .push_back((404, None));
+        let before = hub.seen().len();
+        let ids: Vec<ObjectId> = objs.iter().map(|(id, _)| *id).collect();
+
+        let got = capped.get_manifests(&ids).await;
+
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[0], Ok(Some(objs[0].1.clone())));
+        assert_eq!(got[1], Ok(Some(objs[1].1.clone())));
+        assert_eq!(
+            got[2],
+            Err(StoreError::Unavailable(io::ErrorKind::OutOfMemory))
+        );
+        assert_eq!(
+            got[3],
+            Err(StoreError::Unavailable(io::ErrorKind::OutOfMemory))
+        );
+        let seen = hub.seen().split_off(before);
+        assert_eq!(
+            seen.len(),
+            4,
+            "POST + GET a + GET b + GET c (dropped), never d: {seen:?}"
+        );
+        assert_eq!(seen[0].method, "POST");
+        assert!(seen[1..].iter().all(|r| r.method == "GET"));
+        assert!(seen[3].path.ends_with(&hex_id(&objs[2].0)), "{seen:?}");
+        assert!(
+            !seen.iter().any(|r| r.path.ends_with(&hex_id(&objs[3].0))),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_manifests_caps_the_bytes_returned_by_the_batch_route() {
+        let (hub, store) = setup().await;
+        let objs: Vec<_> = (1..=3u8)
+            .map(|i| obj(ObjectKind::Manifest, &[i; 400]))
+            .collect();
+        for (id, bytes) in &objs {
+            store.put(id, bytes).await.unwrap();
+        }
+        let size = objs[0].1.len();
+        let capped = store
+            .with_limits(1024, MAX_LIST_IDS)
+            .with_batch_budget(size);
+        let before = hub.seen().len();
+        let ids: Vec<ObjectId> = objs.iter().map(|(id, _)| *id).collect();
+
+        let got = capped.get_manifests(&ids).await;
+
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0], Ok(Some(objs[0].1.clone())));
+        assert_eq!(
+            got[1],
+            Err(StoreError::Unavailable(io::ErrorKind::OutOfMemory))
+        );
+        assert_eq!(
+            got[2],
+            Err(StoreError::Unavailable(io::ErrorKind::OutOfMemory))
+        );
+        let seen = hub.seen().split_off(before);
+        assert_eq!(seen.len(), 1, "one POST, no GET: {seen:?}");
+        assert_eq!(seen[0].method, "POST");
+    }
+
+    #[tokio::test]
+    async fn get_manifests_does_not_start_a_later_chunk_after_the_byte_budget() {
+        let (hub, store) = setup().await;
+        let objs: Vec<_> = (0..=MAX_BATCH_IDS)
+            .map(|i| obj(ObjectKind::Manifest, &[i as u8; 100]))
+            .collect();
+        for (id, bytes) in &objs {
+            store.put(id, bytes).await.unwrap();
+        }
+        let size = objs[0].1.len();
+        assert!(objs.iter().all(|(_, bytes)| bytes.len() == size));
+        let budget = MAX_BATCH_IDS * size;
+        let capped = store
+            .with_limits(1024, MAX_LIST_IDS)
+            .with_batch_budget(budget);
+        let before = hub.seen().len();
+        let ids: Vec<ObjectId> = objs.iter().map(|(id, _)| *id).collect();
+
+        let got = capped.get_manifests(&ids).await;
+
+        assert_eq!(got.len(), ids.len());
+        for (index, (_, bytes)) in objs[..MAX_BATCH_IDS].iter().enumerate() {
+            assert_eq!(got[index], Ok(Some(bytes.clone())));
+        }
+        assert_eq!(
+            got[MAX_BATCH_IDS],
+            Err(StoreError::Unavailable(io::ErrorKind::OutOfMemory))
+        );
+        let seen = hub.seen().split_off(before);
+        assert_eq!(seen.len(), 1, "only the first chunk's POST: {seen:?}");
     }
 
     #[tokio::test]
