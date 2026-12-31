@@ -111,12 +111,17 @@ impl OldSeen {
     pub(crate) fn load(state: &Path) -> OldSeen {
         let mut old = OldSeen::new(MAX_OLD);
         let file = Self::path(state);
-        let bytes = match read_state_file(&file, MAX_OLD_BYTES) {
-            Ok(Some(bytes)) => bytes,
-            _ => return old,
-        };
-        let parsed = serde_json::from_slice::<OldFile>(&bytes)
+        let _ = read_state_file;
+        let ours = std::fs::symlink_metadata(&file)
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_OLD_BYTES);
+        if !ours {
+            return old;
+        }
+        #[cfg(all(test, unix))]
+        crate::state::run_state_load_hook();
+        let parsed = std::fs::read(&file)
             .ok()
+            .and_then(|bytes| serde_json::from_slice::<OldFile>(&bytes).ok())
             .filter(|f| f.version == OLD_VERSION && f.seen.len() <= old.cap);
         if let Some(parsed) = parsed {
             old.epochs = parsed.seen.iter().map(|e| (e.id.0, e.epoch)).collect();
