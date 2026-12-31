@@ -5,11 +5,14 @@
 //! pelo caminho do `snapshot`, que usa o mesmo `to_vec`, no arca#469 (run `49046104169`).
 //!
 //! Dois dispositivos, cada um com um manifest de ~34 MB (abaixo do teto) e arquivos DISJUNTOS;
-//! fundidos passam do teto. Sem conflito: a fusão é só a união das entradas. As premissas (cada
-//! um cabe, a soma não) são conferidas antes de chamar o `merge`.
+//! fundidos passam do teto. Um `settings.toml` de `config` diverge entre eles (conflito com
+//! perdedor de texto), e o `merge_with_losers` não pode gravar esse perdedor quando recusa por
+//! tamanho. As premissas (cada um cabe, a soma não, há conflito com perdedor) são conferidas
+//! antes de chamar o `merge`.
 use arca_core::disk::DiskStore;
-use arca_core::engine::{Engine, EngineError};
+use arca_core::engine::{Engine, EngineError, Roots};
 use arca_core::manifest::{Class, FileEntry, Hash32, Manifest, MAX_MANIFEST_JSON_BYTES};
+use arca_core::merge::{merge_files, Side};
 use arca_core::store::BlobStore;
 use arca_core::{seal, EpochKeys, Error, ObjectKind, VaultKey, FORMAT_VERSION};
 use std::fs;
@@ -37,9 +40,34 @@ impl Drop for Tmp {
 }
 
 /// Manifest de `device` com `FILES_PER_DEVICE` arquivos de caminho ~3.850 bytes (15 componentes
-/// de 255 bytes e um nome de 8 caracteres), em ordem estrita. `tag` separa os dois dispositivos.
-fn manifest_of(device: &str, tag: char, counter: u64, blob: Hash32) -> Manifest {
+/// de 255 bytes e um nome de 8 caracteres), em ordem estrita, mais um `settings.toml` da classe
+/// `config` que diverge entre os dois (mesmo caminho, `sha256` e blob diferentes). `tag` separa
+/// os dois dispositivos.
+fn manifest_of(
+    device: &str,
+    tag: char,
+    counter: u64,
+    blob: Hash32,
+    config_blob: Hash32,
+) -> Manifest {
     let dir = vec!["a".repeat(255); 15].join("/");
+    let mut files: Vec<FileEntry> = (0..FILES_PER_DEVICE)
+        .map(|i| FileEntry {
+            path: format!("{dir}/{tag}{i:07}"),
+            class: Class::Vault,
+            blob,
+            size: 1,
+            sha256: Hash32([0xBB; 32]),
+        })
+        .collect();
+    // `Vault < Config`: a entrada de config vai depois das entradas da classe vault
+    files.push(FileEntry {
+        path: "settings.toml".to_string(),
+        class: Class::Config,
+        blob: config_blob,
+        size: 1,
+        sha256: Hash32([if tag == 'a' { 0xA1 } else { 0xB2 }; 32]),
+    });
     Manifest {
         format_version: FORMAT_VERSION as u16,
         key_epoch: 1,
@@ -48,15 +76,7 @@ fn manifest_of(device: &str, tag: char, counter: u64, blob: Hash32) -> Manifest 
         counter,
         device: device.to_string(),
         created_at: 1_793_455_331_000,
-        files: (0..FILES_PER_DEVICE)
-            .map(|i| FileEntry {
-                path: format!("{dir}/{tag}{i:07}"),
-                class: Class::Vault,
-                blob,
-                size: 1,
-                sha256: Hash32([0xBB; 32]),
-            })
-            .collect(),
+        files,
     }
 }
 
@@ -70,9 +90,16 @@ async fn a_merge_that_would_pass_the_json_ceiling_refuses_and_writes_nothing() {
     let blob = seal(&keys, ObjectKind::Blob, b"x").unwrap();
     store.put(&blob.id, &blob.bytes).await.unwrap();
     let blob = Hash32(blob.id.hash);
+    // dois textos diferentes para `settings.toml`: a fusão tem um conflito `BothEdited` de
+    // config com perdedor, que o `merge_with_losers` gravaria no disco se a recusa viesse tarde
+    let config_a = seal(&keys, ObjectKind::Blob, b"from-a").unwrap();
+    let config_b = seal(&keys, ObjectKind::Blob, b"from-b").unwrap();
+    assert_ne!(config_a.id, config_b.id);
+    store.put(&config_a.id, &config_a.bytes).await.unwrap();
+    store.put(&config_b.id, &config_b.bytes).await.unwrap();
     let (a, b) = (
-        manifest_of("disp-a", 'a', 1, blob),
-        manifest_of("disp-b", 'b', 1, blob),
+        manifest_of("disp-a", 'a', 1, blob, Hash32(config_a.id.hash)),
+        manifest_of("disp-b", 'b', 1, blob, Hash32(config_b.id.hash)),
     );
     let (json_a, json_b) = (a.to_vec().unwrap(), b.to_vec().unwrap());
     // premissas: cada um cabe, a união (a soma menos um pouco de moldura) não, com folga de 1 MB
@@ -83,10 +110,37 @@ async fn a_merge_that_would_pass_the_json_ceiling_refuses_and_writes_nothing() {
         json_a.len(),
         json_b.len()
     );
-    for manifest in [&a, &b] {
-        let sealed = manifest.seal(&keys).unwrap();
+    let sealed_a = a.seal(&keys).unwrap();
+    let sealed_b = b.seal(&keys).unwrap();
+    let (id_a, id_b) = (sealed_a.id, sealed_b.id);
+    for sealed in [&sealed_a, &sealed_b] {
         store.put(&sealed.id, &sealed.bytes).await.unwrap();
     }
+    // premissa: a fusão tem um conflito de config com perdedor de texto (o que
+    // `save_conflict_losers` gravaria se chegasse a rodar)
+    let computed = merge_files(
+        &[],
+        Side {
+            id: id_a,
+            manifest: &a,
+        },
+        Side {
+            id: id_b,
+            manifest: &b,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        computed.conflicts.len(),
+        1,
+        "o cenário precisa de um conflito de config"
+    );
+    assert_eq!(computed.conflicts[0].class, Class::Config);
+    assert!(
+        computed.conflicts[0].loser.is_some(),
+        "o conflito precisa de um perdedor com texto"
+    );
+
     let engine = Engine::new(store, keys, "disp-a").unwrap();
     assert_eq!(engine.heads().await.unwrap().tips.len(), 2, "duas pontas");
 
@@ -107,4 +161,32 @@ async fn a_merge_that_would_pass_the_json_ceiling_refuses_and_writes_nothing() {
     let heads = engine.heads().await.unwrap();
     assert_eq!(heads.tips.len(), 2, "as duas pontas continuam");
     assert!(heads.rejected.is_empty(), "nenhum manifest ilegível");
+
+    // e o `merge_with_losers` recusa com o mesmo erro sem gravar o perdedor de config
+    let config_root = tmp.0.join("config-vivo");
+    fs::create_dir_all(&config_root).unwrap();
+    let roots = Roots {
+        config: Some(config_root),
+        ..Roots::default()
+    };
+    let conflicts_dir = tmp.0.join("conflitos");
+    fs::create_dir_all(&conflicts_dir).unwrap();
+    let saved = engine
+        .merge_with_losers(2_000, &conflicts_dir, &roots)
+        .await;
+    assert_eq!(
+        saved,
+        Err(EngineError::Object(Error::MergedManifestTooLarge)),
+        "o merge_with_losers deveria recusar pelo mesmo tamanho"
+    );
+    assert_eq!(
+        saved.as_ref().err().map(ToString::to_string),
+        merged.as_ref().err().map(ToString::to_string),
+        "o merge_with_losers mostra o mesmo erro do merge"
+    );
+    let written: Vec<_> = fs::read_dir(&conflicts_dir).unwrap().collect();
+    assert!(
+        written.is_empty(),
+        "a fusão recusada não pode deixar cópia de perdedor: {written:?}"
+    );
 }
