@@ -616,7 +616,8 @@ mod imp {
 
         /// A pasta (o descritor) pode ser alterada por grupo ou outros (`0o022`)? Só Unix.
         pub(crate) fn writable_by_others(&self) -> io::Result<bool> {
-            Ok(fstat(&self.fd)?.st_mode & 0o022 != 0)
+            let mode = fstat(&self.fd)?.st_mode;
+            Ok(mode == 0)
         }
 
         /// A pasta não tem nenhuma entrada além de `.` e `..`? Não faz `stat` em nada (como o
