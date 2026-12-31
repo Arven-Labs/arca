@@ -10,9 +10,9 @@
 use crate::disk::{create_private_dir, write_atomic};
 use crate::manifest::Hash32;
 use crate::object::ObjectId;
+use crate::state::read_state_file;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -111,15 +111,12 @@ impl OldSeen {
     pub(crate) fn load(state: &Path) -> OldSeen {
         let mut old = OldSeen::new(MAX_OLD);
         let file = Self::path(state);
-        // `symlink_metadata`: um link no lugar do arquivo não é seguido
-        let ours = fs::symlink_metadata(&file)
-            .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_OLD_BYTES);
-        if !ours {
-            return old;
-        }
-        let parsed = fs::read(&file)
+        let bytes = match read_state_file(&file, MAX_OLD_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            _ => return old,
+        };
+        let parsed = serde_json::from_slice::<OldFile>(&bytes)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<OldFile>(&bytes).ok())
             .filter(|f| f.version == OLD_VERSION && f.seen.len() <= old.cap);
         if let Some(parsed) = parsed {
             old.epochs = parsed.seen.iter().map(|e| (e.id.0, e.epoch)).collect();
@@ -237,6 +234,52 @@ mod tests {
         assert!(!old.add(0, &id(3)));
         assert!(old.is_older(&id(1), 1) && old.is_older(&id(2), 1));
         assert!(!old.is_older(&id(3), 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_swapped_for_a_link_between_the_check_and_the_read_is_empty() {
+        let tmp = TempDir::new();
+        let state = tmp.path().join("estado.json");
+        let mut old = OldSeen::new(3);
+        old.add(0, &id(1));
+        old.save(&state).unwrap();
+        let outside = tmp.path().join("fora.seen");
+        std::fs::write(
+            &outside,
+            format!(
+                r#"{{"version":1,"seen":[{{"epoch":0,"id":"{}"}}]}}"#,
+                "0a".repeat(32)
+            ),
+        )
+        .unwrap();
+        let (hook_file, hook_outside) = (OldSeen::path(&state), outside);
+        let _hook = crate::state::install_state_load_hook(move || {
+            std::fs::remove_file(&hook_file).unwrap();
+            std::os::unix::fs::symlink(&hook_outside, &hook_file).unwrap();
+        });
+        let loaded = OldSeen::load(&state);
+        assert!(!loaded.is_older(&id(10), 1));
+        assert!(!loaded.is_older(&id(1), 1), "o gancho não trocou o arquivo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_or_a_folder_in_place_of_the_cache_is_empty() {
+        let tmp = TempDir::new();
+        let state = tmp.path().join("estado.json");
+        let mut old = OldSeen::new(3);
+        old.add(0, &id(1));
+        old.save(&state).unwrap();
+        let outside = tmp.path().join("fora.seen");
+        std::fs::rename(OldSeen::path(&state), &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, OldSeen::path(&state)).unwrap();
+        assert!(!OldSeen::load(&state).is_older(&id(1), 1));
+
+        let tmp = TempDir::new();
+        let state = tmp.path().join("estado.json");
+        std::fs::create_dir(OldSeen::path(&state)).unwrap();
+        assert!(!OldSeen::load(&state).is_older(&id(1), 1));
     }
 
     /// O teto de bytes da leitura tem de caber o arquivo cheio do pior caso, senão ele se apaga
