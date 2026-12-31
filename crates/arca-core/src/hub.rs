@@ -501,7 +501,7 @@ impl HubStore {
                 let mut out = Vec::with_capacity(ids.len());
                 for (index, (id, found)) in ids.iter().zip(batch).enumerate() {
                     let result = match found {
-                        Some(bytes) if (*held).saturating_add(bytes.len()) <= budget => {
+                        Some(bytes) if (*held).saturating_add(bytes.len()) < budget => {
                             *held += bytes.len();
                             Ok(Some(bytes))
                         }
