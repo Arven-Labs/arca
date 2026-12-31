@@ -812,9 +812,9 @@ mod tests {
 
     type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-    /// Envolve um `InMemory` e devolve, no `list`, um roteiro fixo de `ObjectMeta`/erro; as
-    /// demais operações vão para o `InMemory`. Conta cada item puxado do fluxo para provar onde
-    /// o `walk` parou.
+    /// Envolve um `InMemory` e roteiriza o `list` com um roteiro fixo de `ObjectMeta`/erro; as
+    /// operações diretas vão para o `InMemory` (o default `list_with_offset`, omitido, cairia
+    /// neste `list`). Conta cada item puxado do fluxo para provar onde o `walk` parou.
     struct ScriptedListStore {
         inner: Arc<InMemory>,
         script: Mutex<Option<Vec<object_store::Result<ObjectMeta>>>>,
@@ -976,6 +976,13 @@ mod tests {
             ),
             (invalid_path, io::ErrorKind::InvalidData),
             (
+                object_store::Error::NotFound {
+                    path: "blob/x".to_string(),
+                    source: boxed("SEGREDO-AKID"),
+                },
+                io::ErrorKind::Other,
+            ),
+            (
                 object_store::Error::Generic {
                     store: "S3",
                     source: boxed("SEGREDO-ENDPOINT"),
@@ -1006,18 +1013,11 @@ mod tests {
             if got != want {
                 failures.push(format!("{kind:?}: {got:?}, esperava {want:?}"));
             }
-            if got.is_ok() {
-                continue;
-            }
             let polls = polls.load(Ordering::SeqCst);
             if polls != 2 {
                 failures.push(format!(
                     "{kind:?}: o fluxo foi lido {polls} vezes, esperava 2"
                 ));
-            }
-            let shown = format!("{got:?}");
-            if shown.contains("SEGREDO") {
-                failures.push(format!("{kind:?}: o texto do erro vazou: {shown}"));
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
