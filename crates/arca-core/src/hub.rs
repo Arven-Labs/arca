@@ -69,12 +69,13 @@ struct Auth {
 /// leitura individual usa o saldo restante como teto (`get_limited`/`read_capped`), então o
 /// total devolvido não passa do teto e um `Content-Length` acima do saldo não é lido. O pico de
 /// memória alocada é um pouco maior que o total devolvido (a folga do `Vec`, o corpo do lote de
-/// até 4 MiB em hex, as cópias do `serde_json` e os até ~2 MiB decodificados); não medido em
-/// RSS. Um objeto acima do cap do tipo é `InvalidData` (erro por objeto) quando o
-/// `Content-Length` declara isso; sem `Content-Length` (chunked) e com saldo menor que o cap,
-/// corpo acima do saldo vira `OutOfMemory` (não lê além do saldo). `get_manifests` é para
-/// manifests: um blob só cabe se caberia no saldo; acima disso recebe `OutOfMemory` sem leitura
-/// além do saldo (use `get` para blobs).
+/// até 4 MiB em hex, as cópias do `serde_json`, os até ~2 MiB decodificados e o trânsito do
+/// `reqwest`); não medido em RSS. Um objeto acima do cap do tipo é `InvalidData` (erro por
+/// objeto) quando o `Content-Length` declara isso; sem `Content-Length` (chunked) e com saldo
+/// menor que o cap, corpo acima do saldo vira `OutOfMemory` (não lê além do saldo).
+/// `get_manifests` é para manifests: um blob só cabe se caberia no saldo; acima do saldo e dentro
+/// do cap do tipo recebe `OutOfMemory` sem leitura além do saldo; acima do cap do tipo,
+/// `InvalidData` (use `get` para blobs).
 pub const MAX_GET_MANIFESTS_BYTES: usize = MAX_MANIFEST_OBJECT_BYTES as usize;
 
 /// O hub como um `BlobStore`.
@@ -2642,6 +2643,38 @@ mod tests {
         let seen = hub.seen().split_off(before);
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert_eq!(seen[0].method, "GET");
+    }
+
+    #[tokio::test]
+    async fn get_and_get_manifests_accept_an_object_exactly_at_the_type_cap() {
+        let (hub, store) = setup().await;
+        let (_, header) = obj(ObjectKind::Manifest, b"");
+        let (exact, exact_bytes) = obj(ObjectKind::Manifest, &vec![5u8; 1024 - header.len()]);
+        assert_eq!(exact_bytes.len(), 1024);
+        let (over, over_bytes) = obj(ObjectKind::Manifest, &vec![6u8; 1025 - header.len()]);
+        assert_eq!(over_bytes.len(), 1025);
+        store.put(&exact, &exact_bytes).await.unwrap();
+        store.put(&over, &over_bytes).await.unwrap();
+        let capped = store.with_limits(1024, MAX_LIST_IDS);
+
+        assert_eq!(capped.get(&exact).await, Ok(Some(exact_bytes.clone())));
+        assert_eq!(
+            capped.get(&over).await,
+            Err(StoreError::Unavailable(io::ErrorKind::InvalidData))
+        );
+        hub.state
+            .lock()
+            .unwrap()
+            .force_sequence
+            .push_back((404, None));
+        let got = capped.get_manifests(&[exact, over]).await;
+        assert_eq!(
+            got,
+            vec![
+                Ok(Some(exact_bytes)),
+                Err(StoreError::Unavailable(io::ErrorKind::InvalidData)),
+            ]
+        );
     }
 
     #[tokio::test]
