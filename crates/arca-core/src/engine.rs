@@ -811,6 +811,7 @@ impl<S: BlobStore + Sync> Engine<S> {
             *self.foreign_memory.lock().unwrap() = acks;
             return Ok(());
         };
+        debug_assert!(lock.is_some());
         run_state_write(lock, path, move |path| acks.save(path)).await
     }
 
@@ -891,6 +892,7 @@ impl<S: BlobStore + Sync> Engine<S> {
         let Some(path) = self.state.clone() else {
             return Ok(());
         };
+        debug_assert!(lock.is_some());
         let state = DeviceState {
             key_epoch: self.keys.epoch(),
             last_accepted: Hash32(id.hash),
@@ -1157,6 +1159,7 @@ impl<S: BlobStore + Sync> Engine<S> {
             new |= old.add(f.epoch, &f.id);
         }
         if new {
+            debug_assert!(lock.is_some());
             let _ = run_state_write(lock, state, move |path| {
                 old.save(path).map_err(|e| EngineError::Io(e.kind()))
             })
@@ -2384,8 +2387,9 @@ impl<S: BlobStore + Sync> Engine<S> {
     /// apagamento acabar, mesmo que a chamada seja cancelada. **Fora do Unix não há trava** (nunca
     /// dá `Busy`, não cria o `.lock`) e a pasta é acessada por caminho: só a idade protege. A
     /// trava também não cobre quem grava sem ela (`DeviceState::save` é público; uma chamada de
-    /// `pull`, `snapshot`, `merge`, `apply` ou `acknowledge_foreign` cancelada segura a trava até a
-    /// gravação em andamento terminar, P-56 (6)): esses temporários vivos só a idade protege.
+    /// `pull`, `snapshot`, `merge`, `apply`, `begin_epoch` ou `acknowledge_foreign` cancelada
+    /// segura a trava até a gravação em andamento terminar, P-56 (6)): esses temporários vivos só
+    /// a idade protege.
     ///
     /// `Io(InvalidInput)`, sem tocar em nada, se o caminho do estado não nomeia um arquivo (`""`,
     /// `/`, `..`) ou se o nome do arquivo é ele mesmo um `.tmp-<16 hex>`: a varredura o apagaria,
@@ -2637,6 +2641,8 @@ where
         #[cfg(test)]
         run_state_write_hooks(&path, StateWriteStage::BeforeSave);
         let result = f(&path);
+        #[cfg(test)]
+        run_state_write_hooks(&path, StateWriteStage::AfterSave);
         // a guarda só sai depois da gravação: cancelar a chamada não solta a trava no meio
         drop(guard);
         #[cfg(test)]
@@ -3100,13 +3106,15 @@ fn run_mark_hooks(root: &Path) -> Result<(), EngineError> {
 }
 
 /// Só nos testes: ponto observável de `run_state_write` na thread bloqueante, antes da gravação
-/// (`BeforeSave`, com a guarda da trava ainda presa) e depois que ela solta a guarda
-/// (`AfterDrop`). Recebe o caminho do estado; o teste filtra o seu. Não segura o mutex de
-/// registro durante a chamada, porque um gancho pode bloquear a thread.
+/// (`BeforeSave`, com a guarda da trava ainda presa), depois de a gravação terminar e antes de a
+/// guarda sair (`AfterSave`) e depois que ela sai (`AfterDrop`). Recebe o caminho do estado; o
+/// teste filtra o seu. Não segura o mutex de registro durante a chamada, porque um gancho pode
+/// bloquear a thread.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum StateWriteStage {
     BeforeSave,
+    AfterSave,
     AfterDrop,
 }
 
@@ -5191,6 +5199,7 @@ mod tests {
         done: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
         released: Mutex<bool>,
         release_cv: std::sync::Condvar,
+        after_save: Mutex<Vec<bool>>,
     }
 
     #[cfg(unix)]
@@ -5211,6 +5220,7 @@ mod tests {
                 done: Mutex::new(Some(done_tx)),
                 released: Mutex::new(false),
                 release_cv: std::sync::Condvar::new(),
+                after_save: Mutex::new(Vec::new()),
             });
             let hook_pause = pause.clone();
             let guard = install_state_write_hook(move |path, stage| {
@@ -5227,6 +5237,11 @@ mod tests {
                             released = hook_pause.release_cv.wait(released).unwrap();
                         }
                     }
+                    StateWriteStage::AfterSave => {
+                        let busy =
+                            crate::state::lock(&hook_pause.target).err() == Some(EngineError::Busy);
+                        hook_pause.after_save.lock().unwrap().push(busy);
+                    }
                     StateWriteStage::AfterDrop => {
                         if let Some(tx) = hook_pause.done.lock().unwrap().take() {
                             let _ = tx.send(());
@@ -5240,6 +5255,12 @@ mod tests {
         fn release(&self) {
             *self.released.lock().unwrap() = true;
             self.release_cv.notify_all();
+        }
+
+        /// A trava estava presa depois de a gravação terminar e antes de a guarda sair.
+        fn after_save_busy(&self) -> bool {
+            let seen = self.after_save.lock().unwrap();
+            !seen.is_empty() && seen.iter().all(|busy| *busy)
         }
     }
 
@@ -5276,6 +5297,7 @@ mod tests {
         assert_eq!(crate::state::lock(&path).err(), Some(EngineError::Busy));
         pause.release();
         done.await.unwrap();
+        assert!(pause.after_save_busy());
         // a guarda saiu depois da gravação: a trava está livre e o `.seen` foi gravado
         assert!(crate::state::lock(&path).is_ok());
         assert!(crate::seen::OldSeen::load(&path).is_older(&old_id, 1));
@@ -5302,6 +5324,7 @@ mod tests {
         assert_eq!(crate::state::lock(&path).err(), Some(EngineError::Busy));
         pause.release();
         done.await.unwrap();
+        assert!(pause.after_save_busy());
         assert!(crate::state::lock(&path).is_ok());
         // a pendência foi gravada apesar do cancelamento
         let eng = guarded(&rig, "pc", &path);
@@ -5335,9 +5358,47 @@ mod tests {
         assert_eq!(crate::state::lock(&path).err(), Some(EngineError::Busy));
         pause.release();
         done.await.unwrap();
+        assert!(pause.after_save_busy());
         assert!(crate::state::lock(&path).is_ok());
         let acks = crate::foreign::ForeignAcks::load(&path).unwrap();
         assert!(acks.contains(2, &item.id));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_merge_keeps_the_state_lock_until_the_state_save_finishes() {
+        let d = diverge(
+            &[("a.md", b"1"), ("b.md", b"1")],
+            vec![
+                ("pa", 10, vec![("a.md", b"A")]),
+                ("pb", 20, vec![("b.md", b"B")]),
+            ],
+        )
+        .await;
+        let path = state_path(&d.rig);
+        let (pause, _hook, entered, done) = PauseOnStateWrite::new(&path);
+        let _release = ReleaseOnDrop(pause.clone());
+        let eng = guarded(&d.rig, "pc", &path);
+        let handle = tokio::spawn(async move {
+            let _ = eng.merge(30).await;
+        });
+        entered.await.unwrap();
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert_eq!(crate::state::lock(&path).err(), Some(EngineError::Busy));
+        pause.release();
+        done.await.unwrap();
+        assert!(pause.after_save_busy());
+        assert!(crate::state::lock(&path).is_ok());
+        let saved_state = saved(&path).expect("estado gravado");
+        assert!(d
+            .rig
+            .store
+            .list(ObjectKind::Manifest)
+            .await
+            .unwrap()
+            .iter()
+            .any(|id| id.hash == saved_state.last_accepted.0));
     }
 
     #[cfg(unix)]
@@ -5360,6 +5421,7 @@ mod tests {
         assert_eq!(crate::state::lock(&path).err(), Some(EngineError::Busy));
         pause.release();
         done.await.unwrap();
+        assert!(pause.after_save_busy());
         assert!(crate::state::lock(&path).is_ok());
         let ids = rig.store.list(ObjectKind::Manifest).await.unwrap();
         assert_eq!(ids.len(), 1);
