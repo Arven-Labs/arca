@@ -812,7 +812,7 @@ impl<S: BlobStore + Sync> Engine<S> {
             return Ok(());
         };
         debug_assert!(lock.is_some());
-        run_state_write(lock, path, move |path| acks.save(path)).await
+        run_state_write(&None, path, move |path| acks.save(path)).await
     }
 
     /// Com o estado ligado, garante que o último manifest aceito esteja no grafo (P-31 item 2).
