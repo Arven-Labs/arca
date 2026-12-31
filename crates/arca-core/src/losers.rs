@@ -156,7 +156,7 @@ fn collect(
             ListedKind::Folder => {
                 // pasta com nome que não é UTF-8 não vira `path` de manifest: não é cópia da arca
                 let child_utf8 = match (rel_utf8, name.to_str()) {
-                    (Some(parent), Some(name)) if parent.is_empty() => Some(name.to_string()),
+                    (Some(""), Some(name)) => Some(name.to_string()),
                     (Some(parent), Some(name)) => Some(format!("{parent}/{name}")),
                     _ => None,
                 };
