@@ -205,7 +205,7 @@ fn hash_reader(mut reader: impl Read) -> io::Result<Hash32> {
 fn hash_reader_limited(mut reader: impl Read, max: u64) -> io::Result<Hash32> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
-    let mut pending = max.saturating_add(1);
+    let mut pending = buffer.len() as u64;
     let mut total: u64 = 0;
     while pending > 0 {
         let want = usize::try_from(pending.min(buffer.len() as u64)).unwrap_or(buffer.len());
