@@ -1598,7 +1598,7 @@ impl<S: BlobStore + Sync> Engine<S> {
         // não paga a serialização nem a falsa recusa de uma ponta de outro dispositivo.
         if old_tip.is_some() || survivors.iter().any(|s| s.existing.is_none()) {
             self.snapshot_manifest(
-                prev.as_ref(),
+                None,
                 now_ms,
                 carried
                     .iter()
