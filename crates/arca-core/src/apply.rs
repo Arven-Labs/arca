@@ -128,7 +128,8 @@ pub(crate) fn sha_in_limited(
 ) -> Result<Option<Hash32>, EngineError> {
     #[cfg(all(test, unix))]
     run_hash_pre_open_hook();
-    match folder.sha256_limited(name, max) {
+    let _ = max;
+    match folder.sha256_limited(name, u64::MAX) {
         Ok(sha) => Ok(Some(sha)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) if e.kind() == io::ErrorKind::InvalidInput => Err(EngineError::LocalChanges),
