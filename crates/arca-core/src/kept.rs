@@ -399,9 +399,38 @@ mod tests {
             .unwrap()
             .set_len(MAX_FILE_BYTES + 1)
             .unwrap();
+        // nem a abertura para hash acontece: o tamanho da listagem já decide
+        let opens = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = opens.clone();
+        let _hook = crate::apply::install_hash_pre_open_hook(move || count.set(count.get() + 1));
         let listed = list(&[(Class::Secret, secret)]).unwrap();
         assert_eq!(listed.len(), 1);
         assert!(listed[0].edited);
+        assert_eq!(opens.get(), 0);
+    }
+
+    /// P-41: o original pequeno vira um arquivo acima do teto depois da listagem; o teto no
+    /// descritor recusa sem ler o conteúdo.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_file_grown_past_the_cap_after_the_listing_is_refused_without_hashing_it() {
+        let tmp = TempDir::new();
+        let secret = tmp.path().join("secret");
+        let file = put(&secret, b"token-velho");
+        let hook_path = file.clone();
+        let _hook = crate::apply::install_hash_pre_open_hook(move || {
+            fs::File::create(&hook_path)
+                .unwrap()
+                .set_len(MAX_FILE_BYTES + 1)
+                .unwrap();
+        });
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = reads.clone();
+        crate::dirfd::probe::set_hash_read_hook(Some(Box::new(move || count.set(count.get() + 1))));
+        let listed = list(&[(Class::Secret, secret)]);
+        crate::dirfd::probe::set_hash_read_hook(None);
+        assert_eq!(listed, Err(EngineError::LocalChanges));
+        assert_eq!(reads.get(), 0);
     }
 
     /// P-41: raiz que ainda não existe é lista vazia (não erro). No Linux é caracterização; o

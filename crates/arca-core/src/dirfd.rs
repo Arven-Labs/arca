@@ -1182,7 +1182,8 @@ mod imp {
             self.list_impl(false)
         }
 
-        /// Como `list`, mas pula a entrada que sumiu (`NotFound`), como o ramo Unix.
+        /// Como `list`, mas pula a entrada que sumiu (`NotFound`), como o ramo Unix. A própria
+        /// pasta que some antes do `read_dir` é erro (aqui o `Folder` é só um caminho).
         pub(crate) fn list_skipping_gone(&self) -> io::Result<Vec<Listed>> {
             self.list_impl(true)
         }
@@ -1191,8 +1192,8 @@ mod imp {
             let mut listed = Vec::new();
             for entry in fs::read_dir(&self.path)? {
                 // erro daqui é da leitura da pasta, não de uma entrada que sumiu: sobe sempre
-                // (no Windows um compartilhamento que cai vira `NotFound` e encerra o iterador,
-                // e pular daria uma lista parcial com `Ok`)
+                // (no Windows um compartilhamento que cai pode vir como `NotFound` e encerrar o
+                // iterador, e pular daria uma lista parcial com `Ok`)
                 let entry = entry?;
                 let file_type = match entry.file_type() {
                     Ok(file_type) => file_type,

@@ -2173,10 +2173,11 @@ impl<S: BlobStore + Sync> Engine<S> {
     ///
     /// No Unix, a descida pelas subpastas de `dir` e as gravações são ancoradas no `Folder` de
     /// `dir` (P-41). Limites: a conferência (`check_conflicts_dir`), a criação
-    /// (`create_root_dir`) e a abertura do próprio `dir` são por caminho; quem puder renomear
-    /// `dir` ou um ancestral dele (o mesmo usuário, ou outro se a pasta-pai for gravável por ele,
-    /// o que não é conferido) pode trocá-lo por um link entre elas. Fora do Unix o `Folder` é um
-    /// caminho, e a troca de uma subpasta também não é barrada.
+    /// (`create_root_dir`) e a abertura do próprio `dir` são por caminho; quem puder criar ou
+    /// renomear `dir` ou um ancestral dele (o mesmo usuário, ou outro se a pasta-pai for
+    /// gravável por ele, o que não é conferido) pode pôr ali um link ou outra pasta entre elas.
+    /// O dono de `dir` não é conferido, só o modo. Fora do Unix o `Folder` é um caminho, e a
+    /// troca de uma subpasta também não é barrada.
     pub async fn save_conflict_losers(
         &self,
         conflicts: &[Conflict],
