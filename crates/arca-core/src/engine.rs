@@ -1317,6 +1317,13 @@ impl<S: BlobStore + Sync> Engine<S> {
                 return Err(EngineError::MissingObject);
             }
         }
+        // M-1: o perdedor de `config`/`secret` não está em nenhum manifest; grava-se antes de
+        // publicar o manifest de fusão, para que uma falha aqui deixe o armazenamento como estava
+        if let Some((dir, roots)) = losers_to {
+            saved = self
+                .save_conflict_losers(&merged.conflicts, dir, roots)
+                .await?;
+        }
         let manifest = Manifest {
             format_version: FORMAT_VERSION as u16,
             key_epoch: self.keys.epoch(),
@@ -1339,13 +1346,6 @@ impl<S: BlobStore + Sync> Engine<S> {
             Error::ManifestTooLarge => Error::MergedManifestTooLarge,
             other => other,
         })?;
-        // M-1: o perdedor de `config`/`secret` não está em nenhum manifest; grava-se antes de
-        // publicar o manifest de fusão, para que uma falha aqui deixe o armazenamento como estava
-        if let Some((dir, roots)) = losers_to {
-            saved = self
-                .save_conflict_losers(&merged.conflicts, dir, roots)
-                .await?;
-        }
         self.store.put(&sealed.id, &sealed.bytes).await?;
         // o estado só avança: `guard` aceitou porque ALGUMA ponta continua o aceito, mas o par
         // fundido são as duas primeiras por (counter, hash) e pode não incluí-la. Gravar uma
