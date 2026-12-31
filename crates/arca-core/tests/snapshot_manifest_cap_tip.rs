@@ -7,7 +7,7 @@
 //! O teste calibra o JSON do manifest final em `MAX_MANIFEST_JSON_BYTES` exato e depois em
 //! `+ 1` byte (um byte a mais no nome de um arquivo), com uma ponta de outro dispositivo (1
 //! arquivo de `Config`, classe desligada neste) e ~16,6 mil arquivos de `Vault` de caminho
-//! ~3,85 KiB:
+//! ~3,75 KiB:
 //! - no teto exato, o `snapshot` passa pela projeção e tenta o primeiro `put` (a loja
 //!   `FailingPut` falha): a projeção não conta bytes a mais;
 //! - 1 byte acima, recusa com `ManifestTooLarge` e ZERO `put`: a projeção não conta bytes a
@@ -16,8 +16,13 @@
 //!   tentaria gravar o primeiro blob.
 //!
 //! As duas premissas (a contribuição exata do `base_version` e do `carried`, e a conta do JSON)
-//! são conferidas aqui. É caracterização do código atual (o código de produção não muda): as
-//! duas mutações são a prova vermelha.
+//! são conferidas aqui. O manifest final não chega a ser selado neste teste (os dois cenários
+//! param antes do `seal`, no primeiro `put` e na projeção): a igualdade com ele é estrutural
+//! (mesmo `snapshot_manifest` e mesmas entradas) e a lista final com `carried` fica coberta em
+//! `snapshot_file_cap.rs`; o que este teste fixa é o teto da projeção em `MAX` e `MAX + 1`.
+//! É caracterização do código atual (o código de produção não muda): as duas mutações são a
+//! prova vermelha. O caminho absoluto assume `temp_dir` curto no Linux (o teto do `PATH_MAX`,
+//! 4096 B com o NUL, é conferido antes de criar a árvore).
 #![cfg(target_os = "linux")]
 
 use arca_core::disk::DiskStore;
@@ -36,8 +41,9 @@ use std::sync::Arc;
 const NOW: u64 = 1_000;
 const DEVICE: &str = "disp-a";
 /// 15 componentes de 255 bytes + separadores = 3.840 bytes de prefixo relativo; o nome do
-/// arquivo (7 bytes com o ajuste) deixa o caminho do manifest abaixo de `MAX_PATH_BYTES` e o
-/// absoluto (raiz curta de `temp_dir`) também abaixo do `PATH_MAX` do Linux.
+/// arquivo (6 ou 7 bytes, só os primeiros `rest` recebem o byte extra) deixa o caminho do
+/// manifest abaixo de `MAX_PATH_BYTES` e o absoluto (raiz curta de `temp_dir`) também abaixo do
+/// `PATH_MAX` do Linux.
 const PREFIX_COMPONENTS: usize = 15;
 const PREFIX_COMPONENT_BYTES: usize = 255;
 const FILENAME_HEX: usize = 6;
@@ -71,8 +77,9 @@ fn objects(store_root: &Path, kind: &str) -> usize {
 }
 
 /// Um `DiskStore` que conta os `put` e falha o primeiro (`Unavailable`), como em
-/// `snapshot_file_cap.rs`: com a projeção certa zero `put` é chamado; com a projeção menor a
-/// recusa vira erro da loja no 1º `put`, sem gravar ~16,6 mil blobs.
+/// `snapshot_file_cap.rs`: no caso 1 byte acima do teto, com a projeção certa zero `put` é
+/// chamado; com a projeção menor a recusa vira erro da loja no 1º `put`, sem gravar ~16,6 mil
+/// blobs. No teto exato o `put` é chamado de propósito (a projeção deixa passar).
 #[derive(Clone)]
 struct FailingPut {
     inner: DiskStore,
@@ -146,7 +153,6 @@ async fn the_precheck_projection_matches_the_final_manifest_with_a_tip_and_a_car
     let prefix_dir = (0..PREFIX_COMPONENTS).fold(vault.clone(), |p, _| {
         p.join("a".repeat(PREFIX_COMPONENT_BYTES))
     });
-    fs::create_dir_all(&prefix_dir).unwrap();
     let prefix_rel = format!("{}/", "a".repeat(PREFIX_COMPONENT_BYTES)).repeat(PREFIX_COMPONENTS);
     let prefix_rel_len = prefix_rel.len();
     assert_eq!(
@@ -223,12 +229,11 @@ async fn the_precheck_projection_matches_the_final_manifest_with_a_tip_and_a_car
         total_json, target,
         "premissa: o JSON do manifest final tem exatamente o teto"
     );
-    // premissas das mutações: sem o carried ou sem o base_version, o manifest passaria a caber
-    let over = target + 1;
-    assert!(over - (carried_len + 1) <= MAX_MANIFEST_JSON_BYTES);
-    assert!(over - prev_delta <= MAX_MANIFEST_JSON_BYTES);
+    // margem das mutações no cenário de +1 byte: sem o carried a projeção cai para
+    // `target - carried_len` (200 B abaixo) e com `prev = None` para `target + 1 - 62`, ambas
+    // abaixo do teto; por isso passariam da recusa do 3b e cairiam no primeiro `put`.
 
-    // caminhos do manifest e absolutos (fs) dentro dos tetos
+    // caminhos do manifest e absolutos (fs) dentro dos tetos, antes de criar a árvore
     let first_rel = format!("{prefix_rel}{}", names[0]);
     let last_rel = format!("{prefix_rel}{}", names[n - 1]);
     assert_eq!(validate_path(&first_rel), Ok(()));
@@ -236,10 +241,11 @@ async fn the_precheck_projection_matches_the_final_manifest_with_a_tip_and_a_car
     assert!(first_rel.len() <= MAX_PATH_BYTES);
     let first_abs = prefix_dir.join(&names[0]);
     assert!(
-        first_abs.to_str().unwrap().len() <= MAX_PATH_BYTES,
-        "premissa: o caminho absoluto cabe no PATH_MAX"
+        first_abs.to_str().unwrap().len() < MAX_PATH_BYTES,
+        "premissa: o caminho absoluto cabe no PATH_MAX do Linux (4096 B com o NUL; temp_dir curto)"
     );
 
+    fs::create_dir_all(&prefix_dir).unwrap();
     for name in &names {
         fs::write(prefix_dir.join(name), b"1").unwrap();
     }
