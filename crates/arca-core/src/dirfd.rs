@@ -202,7 +202,7 @@ fn plain_name(name: &str) -> io::Result<&str> {
     Ok(name)
 }
 
-#[cfg(unix)]
+#[cfg(any())]
 mod imp {
     use super::{
         hash_reader, hash_reader_limited, plain_name, Entry, FileRead, Listed, ListedKind,
@@ -926,7 +926,7 @@ mod imp {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(all())]
 mod imp {
     use super::{
         hash_reader, hash_reader_limited, plain_name, Entry, FileRead, Listed, ListedKind,
