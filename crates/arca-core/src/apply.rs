@@ -14,9 +14,8 @@ use crate::disk::create_private_dir;
 use crate::engine::EngineError;
 use crate::manifest::{FileEntry, Hash32};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
 #[cfg(all(test, unix))]
@@ -116,33 +115,21 @@ pub(crate) fn old_name(n: usize) -> String {
     format!(".arca-old-{n}")
 }
 
-/// `sha256` do arquivo, lido em blocos.
-fn hash_file(path: &Path) -> io::Result<Hash32> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(Hash32(hasher.finalize().into()))
-}
-
-/// `None` se o caminho não existe; `LocalChanges` se é symlink ou algo que não é arquivo
-/// regular (nunca seguimos link); senão o `sha256` do conteúdo.
-pub(crate) fn current_sha(path: &Path) -> Result<Option<Hash32>, EngineError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => {
-            #[cfg(all(test, unix))]
-            run_hash_read_hook();
-            hash_file(path).map(Some).map_err(io_error)
-        }
-        Ok(_) => Err(EngineError::LocalChanges),
+/// Como `sha_in`, para quem precisa do teto de bytes conferido no descritor aberto (P-41):
+/// `None` se `name` não existe em `folder`; `LocalChanges` se é link, pasta, FIFO ou arquivo
+/// maior que `max` (ou que cresce depois da conferência); senão o `sha256` do conteúdo.
+pub(crate) fn sha_in_limited(
+    folder: &Folder,
+    name: &str,
+    max: u64,
+) -> Result<Option<Hash32>, EngineError> {
+    #[cfg(all(test, unix))]
+    run_hash_read_hook();
+    match folder.sha256_limited(name, max) {
+        Ok(sha) => Ok(Some(sha)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(io_error(e)),
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Err(EngineError::LocalChanges),
+        Err(e) => Err(EngineError::Io(e.kind())),
     }
 }
 
@@ -204,8 +191,8 @@ pub(crate) fn name_of(dest: &Path) -> Result<&str, EngineError> {
         .ok_or(EngineError::Io(io::ErrorKind::InvalidInput))
 }
 
-/// Como `current_sha`, mas para `name` dentro de `folder`: `None` se não existe; `LocalChanges`
-/// se é link ou algo que não é arquivo regular.
+/// Como `sha_in_limited`, sem teto de bytes (o `apply` compara com o hash do manifest): `None`
+/// se `name` não existe em `folder`; `LocalChanges` se é link ou algo que não é arquivo regular.
 pub(crate) fn sha_in(folder: &Folder, name: &str) -> Result<Option<Hash32>, EngineError> {
     match folder.sha256(name) {
         Ok(sha) => Ok(Some(sha)),
@@ -691,9 +678,43 @@ mod tests {
     use super::*;
     use crate::manifest::Class;
     use crate::testutil::TempDir;
+    use sha2::{Digest, Sha256};
 
     fn sha(data: &[u8]) -> Hash32 {
         Hash32(Sha256::digest(data).into())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sha_in_limited_refuses_over_cap_link_and_growth() {
+        let tmp = TempDir::new();
+        let outside = TempDir::new();
+        fs::write(tmp.path().join("ok"), b"abc").unwrap();
+        fs::write(tmp.path().join("grande"), b"abcd").unwrap();
+        fs::write(outside.path().join("alvo"), b"abc").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("alvo"), tmp.path().join("link")).unwrap();
+        let folder = Folder::open_beneath(tmp.path(), Path::new("")).unwrap();
+        assert_eq!(sha_in_limited(&folder, "ok", 3).unwrap(), Some(sha(b"abc")));
+        for name in ["grande", "link"] {
+            assert_eq!(
+                sha_in_limited(&folder, name, 3),
+                Err(EngineError::LocalChanges),
+                "{name}"
+            );
+        }
+        fs::write(tmp.path().join("cresce"), b"abc").unwrap();
+        let hook_path = tmp.path().join("cresce");
+        let _hook = install_hash_read_hook(move || {
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(&hook_path)
+                .unwrap();
+            std::io::Write::write_all(&mut file, b"d").unwrap();
+        });
+        assert_eq!(
+            sha_in_limited(&folder, "cresce", 3),
+            Err(EngineError::LocalChanges)
+        );
     }
 
     fn planned(kind: Kind, root: &Path, name: &str, from: Option<&[u8]>) -> Planned {

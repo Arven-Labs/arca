@@ -31,6 +31,9 @@ pub(crate) mod probe {
         const { RefCell::new(None) });
     #[cfg(unix)]
     type ListEntryHook = Box<dyn FnMut(&OsStr)>;
+    #[cfg(unix)]
+    thread_local!(static HASH_READ_HOOK: RefCell<Option<Box<dyn FnMut()>>> =
+        const { RefCell::new(None) });
     pub(crate) fn count_sync() {
         SYNCS.with(|c| c.set(c.get() + 1));
     }
@@ -58,6 +61,21 @@ pub(crate) mod probe {
             let mut slot = cell.borrow_mut();
             if let Some(hook) = slot.as_mut() {
                 hook(name);
+            }
+        });
+    }
+    /// Gancho de teste chamado por `Folder::sha256_limited` (Unix) depois de conferir tipo e
+    /// tamanho no descritor aberto e antes de ler: o teste faz o arquivo crescer nessa janela.
+    #[cfg(unix)]
+    pub(crate) fn set_hash_read_hook(hook: Option<Box<dyn FnMut()>>) {
+        HASH_READ_HOOK.with(|cell| *cell.borrow_mut() = hook);
+    }
+    #[cfg(unix)]
+    pub(crate) fn run_hash_read_hook() {
+        HASH_READ_HOOK.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some(hook) = slot.as_mut() {
+                hook();
             }
         });
     }
@@ -132,6 +150,26 @@ fn hash_reader(mut reader: impl Read) -> io::Result<Hash32> {
     Ok(Hash32(hasher.finalize().into()))
 }
 
+/// Como `hash_reader`, mas para em `max + 1` bytes e recusa (`InvalidInput`) se o que chega
+/// passar de `max` (teto conferido no descritor aberto, P-41).
+fn hash_reader_limited(mut reader: impl Read, max: u64) -> io::Result<Hash32> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > max {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(Hash32(hasher.finalize().into()))
+}
+
 /// Só um nome de arquivo desta pasta: nada de `/`, `.` ou `..` (as operações são relativas a ela).
 fn plain_name(name: &str) -> io::Result<&str> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
@@ -142,7 +180,10 @@ fn plain_name(name: &str) -> io::Result<&str> {
 
 #[cfg(unix)]
 mod imp {
-    use super::{hash_reader, plain_name, Entry, FileRead, Listed, ListedKind, OpenError};
+    use super::{
+        hash_reader, hash_reader_limited, plain_name, Entry, FileRead, Listed, ListedKind,
+        OpenError,
+    };
     use crate::manifest::Hash32;
     use rustix::fs::{
         flock, fstat, fsync, linkat, mkdirat, openat, renameat, statat, unlinkat, AtFlags, Dir,
@@ -499,6 +540,29 @@ mod imp {
             })
         }
 
+        /// Como `open_child`, mas cria com `0o700` (`mkdirat` + `fsync` da pasta) se não existe;
+        /// link ou arquivo continua `NotAFolder`. Se outro processo criou no meio-tempo, reabre
+        /// sem seguir link.
+        pub(crate) fn create_child(&self, name: &OsStr) -> Result<Folder, OpenError> {
+            match open_subfolder(&self.fd, name) {
+                Ok(folder) => Ok(folder),
+                Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                    match mkdirat(&self.fd, name, Mode::RWXU) {
+                        Ok(()) => sync_fd(&self.fd).map_err(OpenError::Io)?,
+                        Err(e) if e == Errno::EXIST => {}
+                        Err(e) => return Err(OpenError::Io(e.into())),
+                    }
+                    open_subfolder(&self.fd, name)
+                }
+                other => other,
+            }
+        }
+
+        /// A pasta (o descritor) pode ser alterada por grupo ou outros (`0o022`)? Só Unix.
+        pub(crate) fn writable_by_others(&self) -> io::Result<bool> {
+            Ok(fstat(&self.fd)?.st_mode & 0o022 != 0)
+        }
+
         /// A pasta não tem nenhuma entrada além de `.` e `..`? Não faz `stat` em nada (como o
         /// `read_dir().next()` ser `None`); erro na leitura da listagem sobe.
         pub(crate) fn is_empty(&self) -> io::Result<bool> {
@@ -755,6 +819,29 @@ mod imp {
             hash_reader(File::from(fd))
         }
 
+        /// Como `sha256`, com teto `max` conferido no descritor aberto (P-41): arquivo regular de
+        /// tamanho até `max` e leitura que para em `max + 1` bytes (um arquivo que cresce depois
+        /// do `fstat` também é recusado com `InvalidInput`). Link, FIFO, pasta ou maior que
+        /// `max`: `InvalidInput`, sem ler além do teto.
+        pub(crate) fn sha256_limited(&self, name: &str, max: u64) -> io::Result<Hash32> {
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let fd = openat(&self.fd, plain_name(name)?, flags, Mode::empty()).map_err(|e| {
+                if e == Errno::LOOP {
+                    io::ErrorKind::InvalidInput.into()
+                } else {
+                    io::Error::from(e)
+                }
+            })?;
+            let st = fstat(&fd)?;
+            let size = u64::try_from(st.st_size).unwrap_or(u64::MAX);
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile || size > max {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            #[cfg(test)]
+            super::probe::run_hash_read_hook();
+            hash_reader_limited(File::from(fd), max)
+        }
+
         /// Lê um arquivo regular desta pasta com teto de `max` bytes. Abre com `O_NOFOLLOW` e
         /// `O_NONBLOCK` e confere tipo e tamanho no descritor aberto, não no nome (P-33 item 6);
         /// a leitura para em `max + 1`, então um arquivo que cresce depois da conferência também
@@ -799,7 +886,10 @@ mod imp {
 
 #[cfg(not(unix))]
 mod imp {
-    use super::{hash_reader, plain_name, Entry, FileRead, Listed, ListedKind, OpenError};
+    use super::{
+        hash_reader, hash_reader_limited, plain_name, Entry, FileRead, Listed, ListedKind,
+        OpenError,
+    };
     use crate::disk::{create_private_dir, write_atomic};
     use crate::manifest::Hash32;
     use std::fs;
@@ -889,6 +979,25 @@ mod imp {
                 Ok(_) => Err(OpenError::NotAFolder),
                 Err(e) => Err(OpenError::Io(e)),
             }
+        }
+
+        /// Como `open_child`, mas cria a pasta (`0o700`) se não existe.
+        pub(crate) fn create_child(&self, name: &std::ffi::OsStr) -> Result<Folder, OpenError> {
+            let path = self.path.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_dir() => Ok(Folder { path }),
+                Ok(_) => Err(OpenError::NotAFolder),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    create_private_dir(&path).map_err(OpenError::Io)?;
+                    Ok(Folder { path })
+                }
+                Err(e) => Err(OpenError::Io(e)),
+            }
+        }
+
+        /// Fora do Unix não confere modo: como o `writable_by_others` de `Metadata` de antes.
+        pub(crate) fn writable_by_others(&self) -> io::Result<bool> {
+            Ok(false)
         }
 
         pub(crate) fn create_beneath(
@@ -1012,6 +1121,17 @@ mod imp {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             hash_reader(fs::File::open(path)?)
+        }
+
+        /// Fora do Unix confere pelo nome e lê com teto (sem a garantia contra a troca por link,
+        /// como o `read_limited` daqui).
+        pub(crate) fn sha256_limited(&self, name: &str, max: u64) -> io::Result<Hash32> {
+            let path = self.path.join(plain_name(name)?);
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.file_type().is_file() || meta.len() > max {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            hash_reader_limited(fs::File::open(path)?, max)
         }
 
         /// Fora do Unix: confere pelo nome e lê (sem a garantia contra a troca por link).
@@ -1548,6 +1668,65 @@ mod tests {
         let folder = Folder::open_beneath(tmp.path(), Path::new("")).unwrap();
         let err = folder.sha256("fifo").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn sha256_limited_checks_type_and_cap_on_the_opened_file() {
+        let tmp = TempDir::new();
+        let outside = TempDir::new();
+        fs::write(tmp.path().join("ok"), b"abc").unwrap();
+        fs::write(tmp.path().join("grande"), b"abcd").unwrap();
+        fs::write(outside.path().join("alvo"), b"abc").unwrap();
+        symlink(outside.path().join("alvo"), tmp.path().join("link")).unwrap();
+        let folder = Folder::open_beneath(tmp.path(), Path::new("")).unwrap();
+        assert_eq!(folder.sha256_limited("ok", 3).unwrap(), sha(b"abc"));
+        for name in ["grande", "link"] {
+            let err = folder.sha256_limited(name, 3).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{name}");
+        }
+    }
+
+    #[test]
+    fn sha256_limited_refuses_a_file_that_grows_past_the_cap_after_the_stat() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join("a");
+        fs::write(&path, b"abc").unwrap();
+        let folder = Folder::open_beneath(tmp.path(), Path::new("")).unwrap();
+        let hook_path = path.clone();
+        probe::set_hash_read_hook(Some(Box::new(move || {
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(&hook_path)
+                .unwrap();
+            std::io::Write::write_all(&mut file, b"d").unwrap();
+        })));
+        let result = folder.sha256_limited("a", 3);
+        probe::set_hash_read_hook(None);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&path).unwrap(), b"abcd");
+    }
+
+    #[test]
+    fn create_child_creates_missing_and_refuses_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new();
+        let outside = TempDir::new();
+        symlink(outside.path(), tmp.path().join("link")).unwrap();
+        let folder = Folder::open_beneath(tmp.path(), Path::new("")).unwrap();
+        let child = folder.create_child(std::ffi::OsStr::new("novo")).unwrap();
+        assert!(child.is_empty().unwrap());
+        let mode = fs::metadata(tmp.path().join("novo"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(folder.create_child(std::ffi::OsStr::new("novo")).is_ok());
+        assert!(matches!(
+            folder.create_child(std::ffi::OsStr::new("link")),
+            Err(OpenError::NotAFolder)
+        ));
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
     #[test]

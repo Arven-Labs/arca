@@ -7,14 +7,13 @@
 //! arquivo regular, sob uma raiz ligada, com nome no padrão e conteúdo que ainda tem o hash do
 //! nome. Um arquivo que a pessoa editou nunca é apagado.
 
-use crate::apply::current_sha;
-use crate::dirfd::{Folder, OpenError};
+use crate::apply::sha_in_limited;
+use crate::dirfd::{Folder, ListedKind, OpenError};
 use crate::engine::EngineError;
 use crate::losers::{cut_folders, remove_in, ClearReport, Skip, MAX_DEPTH};
 use crate::manifest::Class;
 use crate::scan::MAX_FILE_BYTES;
 use std::collections::HashSet;
-use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -43,7 +42,9 @@ fn parse_name(name: &str) -> Option<[u8; 8]> {
 
 fn collect(
     class: Class,
-    current: &Path,
+    root: &Path,
+    folder: &Folder,
+    rel: &Path,
     depth: usize,
     out: &mut Vec<KeptOriginal>,
 ) -> Result<(), EngineError> {
@@ -52,47 +53,45 @@ fn collect(
     if depth > MAX_DEPTH {
         return Ok(());
     }
-    let entries = match fs::read_dir(current) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(io_error(e)),
-    };
-    for entry in entries {
-        let entry = entry.map_err(io_error)?;
-        let path = entry.path();
-        // `DirEntry::file_type` não segue link: link e o que não é arquivo nem pasta são ignorados
-        let kind = entry.file_type().map_err(io_error)?;
-        if kind.is_dir() {
-            collect(class, &path, depth + 1, out)?;
-            continue;
-        }
-        if !kind.is_file() {
-            continue;
-        }
-        let Some(prefix) = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(parse_name)
-        else {
-            continue;
-        };
-        // acima do teto da arca não é um original dela: não se lê (seria só custo)
-        let edited = match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.len() > MAX_FILE_BYTES => true,
-            // some entre o `read_dir` e a leitura: não está mais lá
-            Ok(_) => match current_sha(&path)? {
-                Some(sha) => sha.0[..8] != prefix,
-                None => continue,
+    // a pasta é lida pelo descritor aberto (`Folder::list` não segue link em cada entrada; P-41)
+    let listed = folder.list().map_err(io_error)?;
+    for entry in listed {
+        let name = entry.name;
+        let child_rel = rel.join(&name);
+        match entry.kind {
+            ListedKind::Folder => match folder.open_child(&name) {
+                Ok(child) => collect(class, root, &child, &child_rel, depth + 1, out)?,
+                Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(OpenError::NotAFolder) => {}
+                Err(OpenError::Io(e)) => return Err(io_error(e)),
             },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(io_error(e)),
-        };
-        out.push(KeptOriginal {
-            class,
-            file: path,
-            sha_prefix: prefix,
-            edited,
-        });
+            ListedKind::File { len } => {
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                let Some(prefix) = parse_name(name) else {
+                    continue;
+                };
+                // acima do teto da arca não é um original dela: não se lê (seria só custo)
+                let edited = if len > MAX_FILE_BYTES {
+                    true
+                } else {
+                    // some entre a listagem e a leitura: não está mais lá; link, pasta, FIFO,
+                    // maior que o teto ou arquivo que cresce: `LocalChanges`, sem seguir link
+                    match sha_in_limited(folder, name, MAX_FILE_BYTES)? {
+                        Some(sha) => sha.0[..8] != prefix,
+                        None => continue,
+                    }
+                };
+                out.push(KeptOriginal {
+                    class,
+                    file: root.join(&child_rel),
+                    sha_prefix: prefix,
+                    edited,
+                });
+            }
+            ListedKind::Link | ListedKind::Other => {}
+        }
     }
     Ok(())
 }
@@ -149,7 +148,16 @@ pub(crate) fn list(roots: &[(Class, PathBuf)]) -> Result<Vec<KeptOriginal>, Engi
     let mut deepest_first: Vec<&(Class, PathBuf)> = roots.iter().collect();
     deepest_first.sort_by_key(|(_, root)| std::cmp::Reverse(root.components().count()));
     for (class, root) in deepest_first {
-        collect(*class, root, 0, &mut out)?;
+        // a raiz escolhida pelo consumidor pode passar por link (`open_beneath` segue a base);
+        // a árvore abaixo dela é lida pelo descritor, sem seguir link em cada entrada
+        match Folder::open_beneath(root, Path::new("")) {
+            Ok(folder) => collect(*class, root, &folder, Path::new(""), 0, &mut out)?,
+            Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(OpenError::NotAFolder) => {
+                return Err(EngineError::Io(io::ErrorKind::NotADirectory))
+            }
+            Err(OpenError::Io(e)) => return Err(io_error(e)),
+        }
     }
     let mut seen = HashSet::new();
     out.retain(|item| seen.insert(item.file.clone()));
