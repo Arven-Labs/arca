@@ -2058,10 +2058,10 @@ impl<S: BlobStore + Sync> Engine<S> {
         let locks = run(move || lock_roots(&lock_dirs)).await?;
         // raiz que ainda não existe é criada aqui (o diário mora nela, e a trava dela também) e
         // sai de novo se falhar
-        let (created, _locks) = run(move || {
+        let (created, journal_dirs, _locks) = run(move || {
             let mut locks = locks;
-            let created = open_journals(&r, &p, &g, &mut locks)?;
-            Ok((created, locks))
+            let (created, dirs) = open_journals(&r, &p, &g, &mut locks)?;
+            Ok((created, dirs, locks))
         })
         .await?;
         let journals = Journals {
@@ -2089,7 +2089,7 @@ impl<S: BlobStore + Sync> Engine<S> {
         let (all, marked) = (planned.clone(), journals.roots.clone());
         let (log, result) = with_log(log, move |log| {
             commit(log, &all)?;
-            let marks = mark_committed(&marked, &all, &group);
+            let marks = mark_committed(&marked, &all, &group, &journal_dirs);
             if marks.is_err() {
                 // o marcador `committed` não pode ficar no disco enquanto o desfazer corre (P-46 6)
                 demote_committed(&marked);
@@ -2926,8 +2926,9 @@ fn open_journals(
     planned: &[Planned],
     group: &ApplyGroup,
     locks: &mut Vec<FolderLock>,
-) -> Result<Vec<PathBuf>, EngineError> {
+) -> Result<(Vec<PathBuf>, Vec<(PathBuf, Vec<String>)>), EngineError> {
     let mut created = Vec::new();
+    let mut created_dirs = Vec::new();
     let mut made: Vec<&PathBuf> = Vec::new();
     for root in roots {
         let result = (|| {
@@ -2946,10 +2947,12 @@ fn open_journals(
             }
             // sem sobrescrever: um diário que já existe é de outro `apply` ou de uma queda
             // as pastas que faltam agora, para a recuperação tirar as que uma queda deixou (P-33 4)
+            let missing = missing_dirs(root, planned);
             Journal::open(root, planned)
-                .with_dirs(missing_dirs(root, planned))
+                .with_dirs(missing.clone())
                 .in_apply(group)
                 .create(root)?;
+            created_dirs.push((root.clone(), missing));
             made.push(root);
             Ok(())
         })();
@@ -2960,7 +2963,7 @@ fn open_journals(
             return Err(e);
         }
     }
-    Ok(created)
+    Ok((created, created_dirs))
 }
 
 /// Só nos testes: ponto observável no início de `remove_created_dirs`, antes de apagar as
@@ -3169,19 +3172,24 @@ fn run_state_write_hooks(path: &Path, stage: StateWriteStage) {
 }
 
 /// Depois do `commit`: todos os arquivos já foram trocados, então a recuperação passa a
-/// terminar em vez de desfazer. Relê o diário em disco em vez de refazê-lo de `planned`, para
-/// preservar as pastas criadas (`dirs`, P-33 4) que a recuperação `open` terá de remover se o
-/// desfazer cair no meio (P-46 6); ausente, reconstrói como antes.
+/// terminar em vez de desfazer. Recebe as pastas que `open_journals` calculou e as regrava em
+/// `dirs` (P-33 4), para que a recuperação `open` as remova se o desfazer cair no meio (P-46 6),
+/// sem reler o arquivo no disco (não muda a disponibilidade em FS sem `0600`/dono).
 fn mark_committed(
     roots: &[PathBuf],
     planned: &[Planned],
     group: &ApplyGroup,
+    dirs: &[(PathBuf, Vec<String>)],
 ) -> Result<(), EngineError> {
     for root in roots {
-        let mut journal = match Journal::load(root)? {
-            Some(journal) => journal,
-            None => Journal::open(root, planned).in_apply(group),
-        };
+        let missing = dirs
+            .iter()
+            .find(|(r, _)| r == root)
+            .map(|(_, d)| d.clone())
+            .unwrap_or_default();
+        let mut journal = Journal::open(root, planned)
+            .with_dirs(missing)
+            .in_apply(group);
         journal.phase = Phase::Committed;
         #[cfg(test)]
         run_mark_hooks(root)?;
@@ -8495,7 +8503,7 @@ mod tests {
             .collect();
         let (planned, _) = plan(items).unwrap();
         let group = ApplyGroup::new(roots.len()).unwrap();
-        open_journals(&roots, &planned, &group, &mut Vec::new()).unwrap();
+        let (_, dirs) = open_journals(&roots, &planned, &group, &mut Vec::new()).unwrap();
         let ids = |phase| {
             let journals: Vec<_> = roots
                 .iter()
@@ -8507,7 +8515,7 @@ mod tests {
             journals[0].apply_id.clone().unwrap()
         };
         let opened = ids(Phase::Open);
-        mark_committed(&roots, &planned, &group).unwrap();
+        mark_committed(&roots, &planned, &group, &dirs).unwrap();
         assert_eq!(ids(Phase::Committed), opened);
         assert_eq!(opened.len(), 32);
         // um `apply` novo tem outro id
@@ -8561,10 +8569,10 @@ mod tests {
         }
         let (planned, _) = plan(items).unwrap();
         let group = ApplyGroup::new(roots.len()).unwrap();
-        open_journals(&roots, &planned, &group, &mut Vec::new()).unwrap();
+        let (_, dirs) = open_journals(&roots, &planned, &group, &mut Vec::new()).unwrap();
         let load = |root: &PathBuf| Journal::load(root).unwrap().unwrap();
         // só a primeira raiz foi marcada (a segunda falhou)
-        mark_committed(&roots[..1], &planned, &group).unwrap();
+        mark_committed(&roots[..1], &planned, &group, &dirs).unwrap();
         let before: Vec<Journal> = roots.iter().map(load).collect();
         assert_eq!(before[0].phase, Phase::Committed);
         assert_eq!(before[1].phase, Phase::Open);
@@ -8585,6 +8593,16 @@ mod tests {
         let after: Vec<Journal> = roots.iter().map(load).collect();
         assert_eq!(after, expected);
         assert!(after.iter().all(|j| j.dirs == vec!["novo"]));
+
+        // ponta a ponta do resíduo: uma queda no meio do desfazer (sem o undo em memória) e a
+        // recuperação `open` remove as pastas vazias que o `apply` criou nas duas raízes
+        for root in &roots {
+            fs::create_dir(root.join("novo")).unwrap();
+        }
+        recover_all(&roots).unwrap();
+        for root in &roots {
+            assert!(!root.join("novo").exists(), "sobrou novo em {root:?}");
+        }
     }
 
     /// P-46 6: a fiação do `apply` — `mark_committed` grava `committed` no vault e no config e
