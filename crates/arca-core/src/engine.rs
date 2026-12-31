@@ -9923,7 +9923,10 @@ mod tests {
         let target = base.join("novo").join("x".repeat(300));
         let outcome = rig.engine("pc").restore(&id, &vault_only(&target)).await;
         assert!(
-            matches!(&outcome, Err(EngineError::Io(e)) if e.kind() == io::ErrorKind::InvalidFilename),
+            matches!(
+                &outcome,
+                Err(EngineError::Io(e)) if *e == io::ErrorKind::InvalidFilename
+            ),
             "{outcome:?}"
         );
         assert!(
