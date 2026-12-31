@@ -2060,8 +2060,8 @@ impl<S: BlobStore + Sync> Engine<S> {
         // sai de novo se falhar
         let (created, journal_dirs, _locks) = run(move || {
             let mut locks = locks;
-            let (created, dirs) = open_journals(&r, &p, &g, &mut locks)?;
-            Ok((created, dirs, locks))
+            let opened = open_journals(&r, &p, &g, &mut locks)?;
+            Ok((opened.created, opened.dirs, locks))
         })
         .await?;
         let journals = Journals {
@@ -2921,12 +2921,25 @@ fn remove_created_dirs_ordered(created: &[PathBuf]) {
 
 /// Grava o diário `open` de cada raiz (criando a raiz, privada, se ela ainda não existe) e
 /// devolve as raízes criadas. Se algum falhar, nenhum diário fica e as raízes criadas saem.
+/// As pastas que `open_journals` vai criar abaixo de uma raiz, para o diário (P-33 4) e para o
+/// `mark_committed` preservá-las (P-46 6).
+struct JournalDirs {
+    root: PathBuf,
+    missing: Vec<String>,
+}
+
+/// O que `open_journals` criou: as raízes criadas e as pastas de cada raiz.
+struct OpenedJournals {
+    created: Vec<PathBuf>,
+    dirs: Vec<JournalDirs>,
+}
+
 fn open_journals(
     roots: &[PathBuf],
     planned: &[Planned],
     group: &ApplyGroup,
     locks: &mut Vec<FolderLock>,
-) -> Result<(Vec<PathBuf>, Vec<(PathBuf, Vec<String>)>), EngineError> {
+) -> Result<OpenedJournals, EngineError> {
     let mut created = Vec::new();
     let mut created_dirs = Vec::new();
     let mut made: Vec<&PathBuf> = Vec::new();
@@ -2952,7 +2965,10 @@ fn open_journals(
                 .with_dirs(missing.clone())
                 .in_apply(group)
                 .create(root)?;
-            created_dirs.push((root.clone(), missing));
+            created_dirs.push(JournalDirs {
+                root: root.clone(),
+                missing,
+            });
             made.push(root);
             Ok(())
         })();
@@ -2963,7 +2979,10 @@ fn open_journals(
             return Err(e);
         }
     }
-    Ok((created, created_dirs))
+    Ok(OpenedJournals {
+        created,
+        dirs: created_dirs,
+    })
 }
 
 /// Só nos testes: ponto observável no início de `remove_created_dirs`, antes de apagar as
@@ -3179,13 +3198,13 @@ fn mark_committed(
     roots: &[PathBuf],
     planned: &[Planned],
     group: &ApplyGroup,
-    dirs: &[(PathBuf, Vec<String>)],
+    dirs: &[JournalDirs],
 ) -> Result<(), EngineError> {
     for root in roots {
         let missing = dirs
             .iter()
-            .find(|(r, _)| r == root)
-            .map(|(_, d)| d.clone())
+            .find(|d| d.root == *root)
+            .map(|d| d.missing.clone())
             .unwrap_or_default();
         let mut journal = Journal::open(root, planned)
             .with_dirs(missing)
@@ -8503,7 +8522,8 @@ mod tests {
             .collect();
         let (planned, _) = plan(items).unwrap();
         let group = ApplyGroup::new(roots.len()).unwrap();
-        let (_, dirs) = open_journals(&roots, &planned, &group, &mut Vec::new()).unwrap();
+        let opened = open_journals(&roots, &planned, &group, &mut Vec::new()).unwrap();
+        let dirs = &opened.dirs;
         let ids = |phase| {
             let journals: Vec<_> = roots
                 .iter()
@@ -8515,7 +8535,7 @@ mod tests {
             journals[0].apply_id.clone().unwrap()
         };
         let opened = ids(Phase::Open);
-        mark_committed(&roots, &planned, &group, &dirs).unwrap();
+        mark_committed(&roots, &planned, &group, dirs).unwrap();
         assert_eq!(ids(Phase::Committed), opened);
         assert_eq!(opened.len(), 32);
         // um `apply` novo tem outro id
@@ -8569,10 +8589,10 @@ mod tests {
         }
         let (planned, _) = plan(items).unwrap();
         let group = ApplyGroup::new(roots.len()).unwrap();
-        let (_, dirs) = open_journals(&roots, &planned, &group, &mut Vec::new()).unwrap();
+        let opened = open_journals(&roots, &planned, &group, &mut Vec::new()).unwrap();
         let load = |root: &PathBuf| Journal::load(root).unwrap().unwrap();
         // só a primeira raiz foi marcada (a segunda falhou)
-        mark_committed(&roots[..1], &planned, &group, &dirs).unwrap();
+        mark_committed(&roots[..1], &planned, &group, &opened.dirs).unwrap();
         let before: Vec<Journal> = roots.iter().map(load).collect();
         assert_eq!(before[0].phase, Phase::Committed);
         assert_eq!(before[1].phase, Phase::Open);
