@@ -545,7 +545,7 @@ impl HubStore {
         }
         let declared = response.content_length();
         if declared.is_some_and(|length| length > type_cap) {
-            return Err(unavailable(io::ErrorKind::InvalidData));
+            return Err(unavailable(io::ErrorKind::OutOfMemory));
         }
         if declared.is_some_and(|length| length > limit) {
             return Err(unavailable(io::ErrorKind::OutOfMemory));
