@@ -286,8 +286,15 @@ mod imp {
     /// faltavam, do mais raso ao mais fundo), inclusive as criadas antes de uma falha no meio.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn create_root_dir(path: &Path, created: &mut Vec<PathBuf>) -> io::Result<()> {
+        if path.as_os_str().is_empty() {
+            return std::fs::create_dir_all(path);
+        }
         let mut fd: Option<OwnedFd> = None;
-        let mut walk = PathBuf::new();
+        let mut walk = if path.is_absolute() {
+            PathBuf::new()
+        } else {
+            std::env::current_dir()?
+        };
         for part in path.components() {
             walk.push(part.as_os_str());
             match part {
@@ -307,7 +314,7 @@ mod imp {
                                 Err(Errno::EXIST) => {}
                                 Err(e) => return Err(e.into()),
                             }
-                            at(&fd, name, WALK)?
+                            at(&fd, name, WALK.union(OFlags::NOFOLLOW))?
                         }
                         Err(e) => return Err(e.into()),
                     };
@@ -336,23 +343,32 @@ mod imp {
         Ok(())
     }
 
-    /// Fora do Linux/Android: o `create_dir_all` por caminho, como antes, registrando em
-    /// `created` as pastas que faltavam (da mais rasa à mais funda).
+    /// Fora do Linux/Android: cria componente a componente com `0o700`, como o ramo
+    /// Linux/Android, registrando em `created` só as pastas que esta chamada criou (da mais
+    /// rasa à mais funda; um `AlreadyExists` de pasta existente não é registrado).
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     pub(crate) fn create_root_dir(path: &Path, created: &mut Vec<PathBuf>) -> io::Result<()> {
-        let mut walk = PathBuf::new();
+        if path.as_os_str().is_empty() {
+            return std::fs::create_dir_all(path);
+        }
+        let mut walk = if path.is_absolute() {
+            PathBuf::new()
+        } else {
+            std::env::current_dir()?
+        };
         for part in path.components() {
             walk.push(part.as_os_str());
             if !matches!(part, Component::Normal(_)) {
                 continue;
             }
-            match std::fs::metadata(&walk) {
-                Ok(meta) if meta.is_dir() => {}
-                Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    crate::disk::create_private_dir(&walk)?;
-                    created.push(walk.clone());
-                }
+            let mut builder = std::fs::DirBuilder::new();
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&walk) {
+                Ok(()) => created.push(walk.clone()),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && walk.is_dir() => {}
                 Err(e) => return Err(e),
             }
         }
@@ -461,8 +477,23 @@ mod imp {
             relative: &Path,
             created: &mut Vec<PathBuf>,
         ) -> Result<Folder, OpenError> {
-            let mut fd = open_base(base)?;
-            let mut walk = base.to_path_buf();
+            let root = Folder {
+                fd: open_base(base)?,
+            };
+            root.create_beneath_under(base, relative, created)
+        }
+
+        /// Como `create_beneath`, mas descendo do descritor desta pasta: `root` é o caminho
+        /// usado para montar os caminhos registrados em `created` (o chamador escolhe a
+        /// grafia), e um link em qualquer componente de `relative` é recusado sem ser seguido.
+        pub(crate) fn create_beneath_under(
+            &self,
+            root: &Path,
+            relative: &Path,
+            created: &mut Vec<PathBuf>,
+        ) -> Result<Folder, OpenError> {
+            let mut fd = self.try_clone().map_err(OpenError::Io)?;
+            let mut walk = root.to_path_buf();
             for part in relative.components() {
                 let Component::Normal(name) = part else {
                     return Err(OpenError::NotAFolder);
@@ -486,6 +517,27 @@ mod imp {
                 };
             }
             Ok(Folder { fd })
+        }
+
+        /// Abre outra pasta a partir desta, descendo `relative` sem seguir link (normalmente
+        /// `relative` vazio devolve um clone desta).
+        pub(crate) fn open_relative(&self, relative: &Path) -> Result<Folder, OpenError> {
+            let mut fd = self.try_clone().map_err(OpenError::Io)?;
+            for part in relative.components() {
+                let Component::Normal(name) = part else {
+                    return Err(OpenError::NotAFolder);
+                };
+                fd = open_subfolder(&fd, name)?;
+            }
+            Ok(Folder { fd })
+        }
+
+        /// Outro descritor para a mesma pasta aberta (o `flock` é por descrição de arquivo
+        /// aberto: o clone mantém a trava enquanto qualquer um dos dois existir).
+        pub(crate) fn try_clone(&self) -> io::Result<Folder> {
+            Ok(Folder {
+                fd: self.fd.try_clone()?,
+            })
         }
 
         /// Grava `bytes` em `name` sem nunca deixar um arquivo pela metade: temporário
@@ -522,12 +574,14 @@ mod imp {
         /// Trava a pasta para este processo e devolve a guarda (P-33 item 7): a trava é solta
         /// quando a guarda sai de escopo ou quando o processo morre. `WouldBlock` se outra abertura
         /// da mesma pasta (deste ou de outro processo) já a tem. Não espera.
-        pub(crate) fn lock(self) -> io::Result<FolderLock> {
+        pub(crate) fn lock(&self) -> io::Result<FolderLock> {
             // `flock` é por descrição de arquivo aberto: esta abertura conflita com qualquer outra
             // da mesma pasta, até no mesmo processo; o kernel a solta no `close` ou se o processo
             // morre. `EWOULDBLOCK` vira `ErrorKind::WouldBlock`.
             flock(&self.fd, FlockOperation::NonBlockingLockExclusive)?;
-            Ok(FolderLock { _fd: self.fd })
+            Ok(FolderLock {
+                _fd: self.fd.try_clone()?,
+            })
         }
 
         /// `fsync` da própria pasta: torna duráveis as entradas criadas, renomeadas ou apagadas
@@ -721,19 +775,22 @@ mod imp {
     /// Fora do Unix o caminho continua aberto de uma vez (sem o limite de componentes do
     /// Linux tratado aqui). Registra em `created` as pastas que faltavam, como o ramo Unix.
     pub(crate) fn create_root_dir(path: &Path, created: &mut Vec<PathBuf>) -> io::Result<()> {
-        let mut walk = PathBuf::new();
+        if path.as_os_str().is_empty() {
+            return fs::create_dir_all(path);
+        }
+        let mut walk = if path.is_absolute() {
+            PathBuf::new()
+        } else {
+            std::env::current_dir()?
+        };
         for part in path.components() {
             walk.push(part.as_os_str());
             if !matches!(part, std::path::Component::Normal(_)) {
                 continue;
             }
-            match fs::metadata(&walk) {
-                Ok(meta) if meta.is_dir() => {}
-                Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    create_private_dir(&walk)?;
-                    created.push(walk.clone());
-                }
+            match fs::create_dir(&walk) {
+                Ok(()) => created.push(walk.clone()),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && walk.is_dir() => {}
                 Err(e) => return Err(e),
             }
         }
@@ -757,7 +814,7 @@ mod imp {
     }
 
     impl Folder {
-        pub(crate) fn lock(self) -> io::Result<FolderLock> {
+        pub(crate) fn lock(&self) -> io::Result<FolderLock> {
             Ok(FolderLock)
         }
 
@@ -807,6 +864,25 @@ mod imp {
                 }
             }
             Ok(Folder { path: walk })
+        }
+
+        pub(crate) fn create_beneath_under(
+            &self,
+            root: &Path,
+            relative: &Path,
+            created: &mut Vec<PathBuf>,
+        ) -> Result<Folder, OpenError> {
+            Folder::create_beneath(root, relative, created)
+        }
+
+        pub(crate) fn open_relative(&self, relative: &Path) -> Result<Folder, OpenError> {
+            Folder::open_beneath(&self.path, relative)
+        }
+
+        pub(crate) fn try_clone(&self) -> io::Result<Folder> {
+            Ok(Folder {
+                path: self.path.clone(),
+            })
         }
 
         pub(crate) fn write_atomic(&self, name: &str, bytes: &[u8]) -> io::Result<()> {

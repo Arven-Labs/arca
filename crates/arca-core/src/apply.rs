@@ -500,15 +500,13 @@ pub(crate) fn remove_created_dir(path: &Path, created: &[PathBuf]) {
         return;
     }
     let mut top = path;
-    while let Some(parent) = top
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty() && *p != Path::new("/"))
+    let mut ancestor = path.parent();
+    while let Some(parent) = ancestor.filter(|p| !p.as_os_str().is_empty() && *p != Path::new("/"))
     {
         if created.iter().any(|c| c.as_path() == parent) {
             top = parent;
-        } else {
-            break;
         }
+        ancestor = parent.parent();
     }
     if top == path && path.file_name().is_some() {
         let _ = remove_root_dir(path);
@@ -535,6 +533,17 @@ pub(crate) fn remove_created_dir(path: &Path, created: &[PathBuf]) {
 /// foi recriado no meio-tempo, ou a pasta não deixa) **nunca sobrescreve nada**: fica onde
 /// está (`.arca-old-<n>`) e o caminho dele é devolvido.
 pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
+    undo_all_with(log, &|root| Folder::open_beneath(root, Path::new("")).ok())
+}
+
+/// Como `undo_all`, mas cada raiz é reaberta pelo `Folder` que `open_root` devolver: o
+/// `restore` passa o descritor aberto e travado antes de gravar (P-45/C1), então trocar um
+/// ancestral criado por link não redireciona o desfazer. `None` em erro: os passos daquela
+/// raiz ficam onde estão, como quando `open_parent` falhava.
+pub(crate) fn undo_all_with(
+    log: Vec<Undo>,
+    open_root: &dyn Fn(&Path) -> Option<Folder>,
+) -> Vec<PathBuf> {
     let mut kept = Vec::new();
     // as pastas criadas que o log conhece: a descida da raiz e dos ancestrais do `stage` para
     // no primeiro ancestral fora deste conjunto (P-45); as de dentro da raiz não entram (têm o
@@ -551,8 +560,12 @@ pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
     for step in log.into_iter().rev() {
         match step {
             Undo::RemoveFile { root, path } => {
-                if let (Ok(Some(folder)), Ok(name)) = (open_parent(&root, &path), name_of(&path)) {
-                    let _ = folder.unlink(name);
+                if let Some(root_folder) = open_root(&root) {
+                    if let (Ok(Some(folder)), Ok(name)) =
+                        (open_parent_in(&root_folder, &root, &path), name_of(&path))
+                    {
+                        let _ = folder.unlink(name);
+                    }
                 }
             }
             Undo::RemoveDir { root, path } => {
@@ -562,10 +575,12 @@ pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
                 // `remove_created_dir` (`path` é montado a partir de `root` por
                 // `stage`/`place_into`).
                 if path != root && path.starts_with(&root) {
-                    if let (Ok(Some(folder)), Ok(name)) =
-                        (open_parent(&root, &path), name_of(&path))
-                    {
-                        let _ = folder.rmdir(name);
+                    if let Some(root_folder) = open_root(&root) {
+                        if let (Ok(Some(folder)), Ok(name)) =
+                            (open_parent_in(&root_folder, &root, &path), name_of(&path))
+                        {
+                            let _ = folder.rmdir(name);
+                        }
                     }
                 } else {
                     remove_created_dir(&path, &created);
@@ -574,21 +589,30 @@ pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
             Undo::RenameBack { root, aside, orig } => {
                 // `link` falha se `orig` existe; `rename` o sobrescreveria. Se a pasta não abre
                 // sem link, o original fica de lado e é devolvido em `kept`.
-                let restored = match (open_parent(&root, &orig), name_of(&aside), name_of(&orig)) {
-                    (Ok(Some(folder)), Ok(aside_name), Ok(orig_name)) => {
-                        match folder.link(aside_name, orig_name) {
-                            Ok(()) => {
-                                let _ = folder.unlink(aside_name);
-                                true
+                let restored = match open_root(&root) {
+                    Some(root_folder) => {
+                        match (
+                            open_parent_in(&root_folder, &root, &orig),
+                            name_of(&aside),
+                            name_of(&orig),
+                        ) {
+                            (Ok(Some(folder)), Ok(aside_name), Ok(orig_name)) => {
+                                match folder.link(aside_name, orig_name) {
+                                    Ok(()) => {
+                                        let _ = folder.unlink(aside_name);
+                                        true
+                                    }
+                                    Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                                        absent_in(&folder, orig_name).is_ok()
+                                            && folder.rename(aside_name, orig_name).is_ok()
+                                    }
+                                    Err(_) => false,
+                                }
                             }
-                            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                                absent_in(&folder, orig_name).is_ok()
-                                    && folder.rename(aside_name, orig_name).is_ok()
-                            }
-                            Err(_) => false,
+                            _ => false,
                         }
                     }
-                    _ => false,
+                    None => false,
                 };
                 if !restored {
                     kept.push(aside);
@@ -597,6 +621,30 @@ pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
         }
     }
     kept
+}
+
+/// Como `open_parent`, mas relativo ao `Folder` já aberto da raiz (sem reabrir o caminho da
+/// raiz, que poderia ter um ancestral criado trocado por link).
+fn open_parent_in(
+    root_folder: &Folder,
+    root: &Path,
+    dest: &Path,
+) -> Result<Option<Folder>, EngineError> {
+    let relative = dest
+        .strip_prefix(root)
+        .map_err(|_| EngineError::Io(io::ErrorKind::InvalidInput))?;
+    let parent = relative
+        .parent()
+        .ok_or(EngineError::Io(io::ErrorKind::InvalidInput))?;
+    match root_folder.open_relative(parent) {
+        Ok(folder) => Ok(Some(folder)),
+        Err(OpenError::NotAFolder) => Err(EngineError::LocalChanges),
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotADirectory => {
+            Err(EngineError::LocalChanges)
+        }
+        Err(OpenError::Io(e)) => Err(io_error(e)),
+    }
 }
 
 #[cfg(test)]

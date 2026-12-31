@@ -5272,8 +5272,6 @@ mod tests {
 
     type OnGetHook = ([u8; 32], Box<dyn FnOnce() + Send>);
 
-    type OnGetHook = ([u8; 32], Box<dyn FnOnce() + Send>);
-
     #[derive(Default)]
     struct LagScript {
         hidden: Vec<[u8; 32]>,
