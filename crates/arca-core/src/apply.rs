@@ -563,8 +563,9 @@ pub(crate) fn undo_all_with(
         match step {
             Undo::RemoveFile { root, path } => {
                 if let Some(root_folder) = open_root(&root) {
+                    let _ = root_folder;
                     if let (Ok(Some(folder)), Ok(name)) =
-                        (open_parent_in(&root_folder, &root, &path), name_of(&path))
+                        (open_parent(&root, &path), name_of(&path))
                     {
                         let _ = folder.unlink(name);
                     }
