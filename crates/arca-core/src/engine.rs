@@ -2869,19 +2869,7 @@ fn write_loser_in(parent: &Folder, name: &str, plain: &[u8]) -> Result<bool, Eng
     let tmp = format!(".tmp-{suffix}");
     parent.write_atomic(&tmp, plain).map_err(io_error)?;
 
-    let placed = match parent.link(&tmp, name) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        // sistema de arquivos sem hard link: confere e renomeia, como o `place` do `apply`
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => match parent.stat(name) {
-            Ok(_) => Ok(false),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                parent.rename(&tmp, name).map(|()| true).map_err(io_error)
-            }
-            Err(e) => Err(io_error(e)),
-        },
-        Err(e) => Err(io_error(e)),
-    };
+    let placed = parent.rename(&tmp, name).map(|()| true).map_err(io_error);
     let _ = parent.unlink(&tmp);
     let placed = placed?;
     parent.sync().map_err(io_error)?;
