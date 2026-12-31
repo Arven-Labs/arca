@@ -23,6 +23,39 @@ const STATE_VERSION: u8 = 1;
 /// O arquivo tem uns 120 bytes; acima disto não é nosso.
 const MAX_STATE_BYTES: u64 = 4096;
 
+#[cfg(test)]
+thread_local! {
+    static STATE_LOAD_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn run_state_load_hook() {
+    STATE_LOAD_HOOK.with(|cell| {
+        if let Some(hook) = cell.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) struct StateLoadHookGuard;
+
+#[cfg(test)]
+impl Drop for StateLoadHookGuard {
+    fn drop(&mut self) {
+        STATE_LOAD_HOOK.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+/// Roda `hook` entre a conferência de tipo/tamanho e a leitura do arquivo de estado: os testes
+/// do P-41 simulam a troca do nome por um link nessa janela.
+#[cfg(test)]
+pub(crate) fn install_state_load_hook(hook: impl FnMut() + 'static) -> StateLoadHookGuard {
+    STATE_LOAD_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+    StateLoadHookGuard
+}
+
 /// O último manifest aceito e a época das chaves com que foi aceito.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceState {
@@ -52,6 +85,8 @@ impl DeviceState {
         if !meta.is_file() || meta.len() > MAX_STATE_BYTES {
             return Err(EngineError::CorruptState);
         }
+        #[cfg(test)]
+        run_state_load_hook();
         let bytes = fs::read(path).map_err(|e| EngineError::Io(e.kind()))?;
         let file: StateFile =
             serde_json::from_slice(&bytes).map_err(|_| EngineError::CorruptState)?;
@@ -284,6 +319,22 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.path().join("estado.json");
         fs::create_dir(&path).unwrap();
+        assert_eq!(DeviceState::load(&path), Err(EngineError::CorruptState));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_for_a_link_between_the_check_and_the_read_is_corrupt() {
+        let dir = TempDir::new();
+        let path = dir.path().join("estado.json");
+        state(5).save(&path).unwrap();
+        let outside = dir.path().join("fora.json");
+        state(9).save(&outside).unwrap();
+        let (hook_path, hook_outside) = (path.clone(), outside);
+        let _hook = install_state_load_hook(move || {
+            fs::remove_file(&hook_path).unwrap();
+            std::os::unix::fs::symlink(&hook_outside, &hook_path).unwrap();
+        });
         assert_eq!(DeviceState::load(&path), Err(EngineError::CorruptState));
     }
 }

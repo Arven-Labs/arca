@@ -117,6 +117,8 @@ impl OldSeen {
         if !ours {
             return old;
         }
+        #[cfg(test)]
+        crate::state::run_state_load_hook();
         let parsed = fs::read(&file)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<OldFile>(&bytes).ok())
@@ -241,6 +243,32 @@ mod tests {
 
     /// O teto de bytes da leitura tem de caber o arquivo cheio do pior caso, senão ele se apaga
     /// sozinho ao encher.
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_swapped_for_a_link_between_the_check_and_the_read_is_empty() {
+        let tmp = TempDir::new();
+        let state = tmp.path().join("estado.json");
+        let mut old = OldSeen::new(3);
+        old.add(0, &id(1));
+        old.save(&state).unwrap();
+        let outside = tmp.path().join("fora.seen");
+        std::fs::write(
+            &outside,
+            format!(
+                r#"{{"version":1,"seen":[{{"epoch":0,"id":"{}"}}]}}"#,
+                "0a".repeat(32)
+            ),
+        )
+        .unwrap();
+        let (hook_file, hook_outside) = (OldSeen::path(&state), outside);
+        let _hook = crate::state::install_state_load_hook(move || {
+            std::fs::remove_file(&hook_file).unwrap();
+            std::os::unix::fs::symlink(&hook_outside, &hook_file).unwrap();
+        });
+        let loaded = OldSeen::load(&state);
+        assert!(!loaded.is_older(&id(10), 1));
+    }
+
     #[test]
     fn a_full_old_cache_at_its_largest_is_read_back_whole() {
         let tmp = TempDir::new();

@@ -80,6 +80,8 @@ impl ForeignAcks {
         if !meta.is_file() || meta.len() > MAX_FOREIGN_BYTES {
             return Err(EngineError::CorruptState);
         }
+        #[cfg(test)]
+        crate::state::run_state_load_hook();
         let bytes = fs::read(&file).map_err(|e| EngineError::Io(e.kind()))?;
         let parsed: ForeignFile =
             serde_json::from_slice(&bytes).map_err(|_| EngineError::CorruptState)?;
@@ -447,6 +449,32 @@ mod tests {
         let tmp = TempDir::new();
         let state = state_in(&tmp);
         fs::create_dir(path(&state)).unwrap();
+        assert_eq!(ForeignAcks::load(&state), Err(EngineError::CorruptState));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_for_a_link_between_the_check_and_the_read_is_corrupt() {
+        let tmp = TempDir::new();
+        let state = state_in(&tmp);
+        let file = path(&state);
+        let mut inside = ForeignAcks::default();
+        inside.add(2, &id(1));
+        inside.save(&state).unwrap();
+        let elsewhere = tmp.path().join("fora.foreign");
+        fs::write(
+            &elsewhere,
+            format!(
+                r#"{{"version":1,"acknowledged":[{{"epoch":7,"id":"{}"}}]}}"#,
+                "02".repeat(32)
+            ),
+        )
+        .unwrap();
+        let (hook_file, hook_elsewhere) = (file, elsewhere);
+        let _hook = crate::state::install_state_load_hook(move || {
+            fs::remove_file(&hook_file).unwrap();
+            std::os::unix::fs::symlink(&hook_elsewhere, &hook_file).unwrap();
+        });
         assert_eq!(ForeignAcks::load(&state), Err(EngineError::CorruptState));
     }
 
