@@ -917,7 +917,7 @@ mod tests {
     use crate::testutil::TempDir;
     use std::fs;
     use std::os::unix::fs::symlink;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     fn sha(bytes: &[u8]) -> Hash32 {
         Hash32(Sha256::digest(bytes).into())
