@@ -13113,6 +13113,7 @@ mod tests {
         limit: usize,
         short: bool,
         out_of_memory_from: Option<usize>,
+        batch_error: Option<StoreError>,
     }
 
     impl BatchSpy {
@@ -13124,6 +13125,7 @@ mod tests {
                 limit,
                 short: false,
                 out_of_memory_from: None,
+                batch_error: None,
             }
         }
     }
@@ -13147,6 +13149,9 @@ mod tests {
             ids: &[ObjectId],
         ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
             self.batches.lock().unwrap().push(ids.len());
+            if let Some(error) = &self.batch_error {
+                return vec![Err(error.clone()); ids.len()];
+            }
             let mut out = Vec::with_capacity(ids.len());
             for (index, id) in ids.iter().enumerate() {
                 if self.out_of_memory_from.is_some_and(|first| index >= first) {
@@ -13262,5 +13267,37 @@ mod tests {
         assert_eq!(heads.tips.len(), 1);
         assert!(heads.rejected.is_empty(), "{:?}", heads.rejected);
         assert_eq!(*single_gets.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn heads_does_not_fall_back_on_other_batch_errors() {
+        let h = hist().await;
+        let disk = DiskStore::open(h.rig.store_dir()).unwrap();
+        let mut denied = BatchSpy::new(disk.clone(), 32);
+        denied.batch_error = Some(StoreError::Unavailable(io::ErrorKind::PermissionDenied));
+        let denied_gets = Arc::clone(&denied.single_gets);
+        let denied_result = Engine::new(denied, keys(1), "reader")
+            .unwrap()
+            .heads()
+            .await;
+        assert_eq!(
+            denied_result.err(),
+            Some(EngineError::Store(StoreError::Unavailable(
+                io::ErrorKind::PermissionDenied
+            )))
+        );
+        assert_eq!(*denied_gets.lock().unwrap(), 0);
+
+        let mut invalid = BatchSpy::new(disk, 32);
+        invalid.batch_error = Some(StoreError::Unavailable(io::ErrorKind::InvalidData));
+        let invalid_gets = Arc::clone(&invalid.single_gets);
+        let heads = Engine::new(invalid, keys(1), "reader")
+            .unwrap()
+            .heads()
+            .await
+            .unwrap();
+        assert_eq!(heads.tips.len(), 0);
+        assert_eq!(heads.rejected.len(), 2);
+        assert_eq!(*invalid_gets.lock().unwrap(), 0);
     }
 }

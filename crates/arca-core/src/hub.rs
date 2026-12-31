@@ -64,13 +64,17 @@ struct Auth {
 /// Teto de bytes devolvidos por uma chamada de `get_manifests` no `HubStore` (a soma dos
 /// `Ok(Some(bytes))`): um manifest pode chegar a `MAX_MANIFEST_OBJECT_BYTES` (~64 MiB), e sem
 /// teto o fallback `GET` individual de `MAX_BATCH_IDS` (32) ids acumularia até ~2 GiB. Um
-/// manifest do tamanho máximo cabe sozinho. Quando o próximo resultado não cabe, o `HubStore`
-/// para de buscar e preenche esse id e os seguintes com `Unavailable(OutOfMemory)`; a leitura
-/// individual usa o saldo restante como teto (`get_limited`/`read_capped`), então um objeto que
-/// não cabe não é baixado além do saldo e o pico de bytes de objetos não passa do teto (mais o
-/// pedaço em trânsito do `reqwest` e, na rota de lote, o corpo de até `MAX_BATCH_RESPONSE_BYTES`).
-/// `get_manifests` é para manifests: um blob só cabe se caberia no saldo; acima disso recebe
-/// `OutOfMemory` sem leitura além do saldo (use `get` para blobs).
+/// manifest do tamanho máximo cabe sozinho. Quando o próximo resultado não cabe no saldo, o
+/// `HubStore` para de buscar e preenche esse id e os seguintes com `Unavailable(OutOfMemory)`; a
+/// leitura individual usa o saldo restante como teto (`get_limited`/`read_capped`), então o
+/// total devolvido não passa do teto e um `Content-Length` acima do saldo não é lido. O pico de
+/// memória alocada é um pouco maior que o total devolvido (a folga do `Vec`, o corpo do lote de
+/// até 4 MiB em hex, as cópias do `serde_json` e os até ~2 MiB decodificados); não medido em
+/// RSS. Um objeto acima do cap do tipo é `InvalidData` (erro por objeto) quando o
+/// `Content-Length` declara isso; sem `Content-Length` (chunked) e com saldo menor que o cap,
+/// corpo acima do saldo vira `OutOfMemory` (não lê além do saldo). `get_manifests` é para
+/// manifests: um blob só cabe se caberia no saldo; acima disso recebe `OutOfMemory` sem leitura
+/// além do saldo (use `get` para blobs).
 pub const MAX_GET_MANIFESTS_BYTES: usize = MAX_MANIFEST_OBJECT_BYTES as usize;
 
 /// O hub como um `BlobStore`.
@@ -431,11 +435,13 @@ impl HubStore {
     }
 
     /// `get` individual com o orçamento de bytes de `get_manifests`: um id depois de o orçamento
-    /// acabar, ou cujo objeto não caberia no que resta, devolve `Unavailable(OutOfMemory)` sem
-    /// buscar o próximo. A leitura usa o saldo restante como teto: um objeto maior que o saldo
-    /// não é baixado inteiro (o `Content-Length`/corpo que passa do saldo vira `OutOfMemory` sem
-    /// ler o resto). `OutOfMemory` é sistêmico (`stops_fallback`), então o chamador preenche os
-    /// ids restantes sem outras requisições.
+    /// acabar, ou cujo objeto não caberia no que resta mas cabe no cap do tipo, devolve
+    /// `Unavailable(OutOfMemory)` sem buscar o próximo. A leitura usa o saldo restante como teto:
+    /// um objeto maior que o saldo não é baixado inteiro (`Content-Length`/corpo que passa do
+    /// saldo vira `OutOfMemory` sem ler o resto). Objeto acima do cap do tipo é `InvalidData`
+    /// (erro por objeto), mesmo depois de o orçamento ter sido usado; sem `Content-Length` e com
+    /// saldo menor que o cap, o corte no saldo sai como `OutOfMemory`. `OutOfMemory` é sistêmico
+    /// (`stops_fallback`), então o chamador preenche os ids restantes sem outras requisições.
     async fn bounded_get(
         &self,
         id: &ObjectId,
@@ -448,12 +454,7 @@ impl HubStore {
         let remaining = (budget - *held) as u64;
         let type_cap = self.cap(id.kind);
         let limit = remaining.min(type_cap);
-        let over_limit = if limit < type_cap {
-            io::ErrorKind::OutOfMemory
-        } else {
-            io::ErrorKind::InvalidData
-        };
-        let got = self.get_limited(id, limit, over_limit).await?;
+        let got = self.get_limited(id, limit, type_cap).await?;
         if let Some(bytes) = &got {
             // `read_capped` devolve no máximo `limit <= budget - *held` bytes.
             *held += bytes.len();
@@ -719,19 +720,22 @@ impl BlobStore for HubStore {
     }
 
     async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
-        self.get_limited(id, self.cap(id.kind), io::ErrorKind::InvalidData)
-            .await
+        let type_cap = self.cap(id.kind);
+        self.get_limited(id, type_cap, type_cap).await
     }
 
-    /// `GET` de um objeto com teto de leitura `limit` bytes; corpo/`Content-Length` acima de
-    /// `limit` vira `Unavailable(over_limit)` (o teto do tipo em `get`; o saldo do orçamento em
-    /// `get_manifests`, sem baixar o restante). `check_status` antes da leitura mantém o `400`
-    /// do hub como `InvalidData` (erro por objeto), mesmo com `limit` menor que o do tipo.
+    /// `GET` de um objeto com teto de leitura `limit` bytes e teto do tipo `type_cap`: um
+    /// `Content-Length` acima de `type_cap` é `InvalidData` (erro por objeto, mesmo com `limit`
+    /// menor); um `Content-Length` acima de `limit` mas dentro do tipo é `OutOfMemory` (o saldo
+    /// do orçamento de `get_manifests`, sem baixar o restante). `check_status` antes da leitura
+    /// mantém o `400` do hub como `InvalidData`, mesmo com `limit` menor que o do tipo. Sem
+    /// `Content-Length` (chunked), o corte em `limit` não distingue os dois casos: corpo acima
+    /// de `limit` vira `OutOfMemory` quando `limit < type_cap` e `InvalidData` quando iguais.
     async fn get_limited(
         &self,
         id: &ObjectId,
         limit: u64,
-        over_limit: io::ErrorKind,
+        type_cap: u64,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         let url = self.object_url(id);
         let response = self
@@ -740,12 +744,19 @@ impl BlobStore for HubStore {
         if !check_status(response.status())? {
             return Ok(None);
         }
-        // o prazo da leitura vem do tamanho declarado (ou do teto, se não há `Content-Length`)
-        let expected = response.content_length().unwrap_or(limit).min(limit);
+        let declared = response.content_length();
+        if declared.is_some_and(|length| length > type_cap) {
+            return Err(unavailable(io::ErrorKind::InvalidData));
+        }
+        if declared.is_some_and(|length| length > limit) {
+            return Err(unavailable(io::ErrorKind::OutOfMemory));
+        }
+        // o prazo da leitura vem do tamanho declarado (ou do saldo, se não há `Content-Length`)
+        let expected = declared.unwrap_or(limit).min(limit);
         match self.within(expected, read_capped(response, limit)).await {
             Ok(bytes) => Ok(Some(bytes)),
-            Err(StoreError::Unavailable(io::ErrorKind::InvalidData)) => {
-                Err(unavailable(over_limit))
+            Err(StoreError::Unavailable(io::ErrorKind::InvalidData)) if limit < type_cap => {
+                Err(unavailable(io::ErrorKind::OutOfMemory))
             }
             Err(error) => Err(error),
         }
@@ -2570,6 +2581,173 @@ mod tests {
         assert_eq!(
             got,
             vec![Err(StoreError::Unavailable(io::ErrorKind::OutOfMemory))]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_manifests_cuts_a_chunked_object_at_the_remaining_budget() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for request_index in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 2048];
+                let _ = socket.read(&mut request).await;
+                if request_index == 0 {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                } else {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let body = [7u8; 900];
+                    let _ = socket.write_all(b"384\r\n").await;
+                    let _ = socket.write_all(&body).await;
+                    let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
+                }
+            }
+        });
+        let store = HubStore::new(&url, TOKEN).unwrap().with_batch_budget(100);
+        let id = obj(ObjectKind::Manifest, &[1u8; 400]).0;
+
+        let got = store.get_manifests(&[id]).await;
+
+        assert_eq!(
+            got,
+            vec![Err(StoreError::Unavailable(io::ErrorKind::OutOfMemory))]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_manifests_limits_a_blob_to_the_remaining_budget() {
+        let (hub, store) = setup().await;
+        let (blob, blob_bytes) = obj(ObjectKind::Blob, &[7u8; 400]);
+        store.put(&blob, &blob_bytes).await.unwrap();
+        let capped = store
+            .with_limits(1024, MAX_LIST_IDS)
+            .with_batch_budget(blob_bytes.len() / 2);
+        let before = hub.seen().len();
+
+        let got = capped.get_manifests(&[blob]).await;
+
+        assert_eq!(
+            got,
+            vec![Err(StoreError::Unavailable(io::ErrorKind::OutOfMemory))]
+        );
+        let seen = hub.seen().split_off(before);
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].method, "GET");
+    }
+
+    #[tokio::test]
+    async fn get_manifests_keeps_an_object_above_the_type_cap_as_invalid_data() {
+        let (hub, store) = setup().await;
+        let (a, a_bytes) = obj(ObjectKind::Manifest, &[1u8; 400]);
+        let (b, b_bytes) = obj(ObjectKind::Manifest, &[2u8; 400]);
+        let (big, big_bytes) = obj(ObjectKind::Manifest, &[9u8; 1100]);
+        store.put(&a, &a_bytes).await.unwrap();
+        store.put(&b, &b_bytes).await.unwrap();
+        store.put(&big, &big_bytes).await.unwrap();
+        assert!(big_bytes.len() > 1024, "premise: above the type cap");
+        let capped = store
+            .with_limits(1024, MAX_LIST_IDS)
+            .with_batch_budget(2 * a_bytes.len());
+        hub.state
+            .lock()
+            .unwrap()
+            .force_sequence
+            .push_back((404, None));
+        let before = hub.seen().len();
+
+        // `big` na 1ª posição (saldo cheio) e depois de `a` (saldo menor que o cap): os dois
+        // são erro por objeto, e o laço segue até `b`.
+        let got = capped.get_manifests(&[big, a, big, b]).await;
+
+        assert_eq!(
+            got,
+            vec![
+                Err(StoreError::Unavailable(io::ErrorKind::InvalidData)),
+                Ok(Some(a_bytes)),
+                Err(StoreError::Unavailable(io::ErrorKind::InvalidData)),
+                Ok(Some(b_bytes)),
+            ]
+        );
+        let seen = hub.seen().split_off(before);
+        assert_eq!(seen.len(), 5, "POST + GET big + a + big + b: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn get_manifests_keeps_a_400_from_the_individual_get_as_invalid_data() {
+        let (hub, store) = setup().await;
+        let (a, a_bytes) = obj(ObjectKind::Manifest, &[1u8; 400]);
+        let (b, b_bytes) = obj(ObjectKind::Manifest, &[2u8; 400]);
+        store.put(&a, &a_bytes).await.unwrap();
+        store.put(&b, &b_bytes).await.unwrap();
+        let capped = store.with_limits(1024, MAX_LIST_IDS).with_batch_budget(1);
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.force_sequence.push_back((404, None));
+            state.force_sequence.push_back((400, None));
+        }
+        let before = hub.seen().len();
+
+        let got = capped.get_manifests(&[a, b]).await;
+
+        assert_eq!(
+            got,
+            vec![
+                Err(StoreError::Unavailable(io::ErrorKind::InvalidData)),
+                Err(StoreError::Unavailable(io::ErrorKind::OutOfMemory)),
+            ]
+        );
+        let seen = hub.seen().split_off(before);
+        assert_eq!(seen.len(), 3, "POST + GET a (400) + GET b: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn get_manifests_keeps_a_chunked_object_above_the_type_cap_as_invalid_data() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for request_index in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 2048];
+                let _ = socket.read(&mut request).await;
+                if request_index == 0 {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                } else {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let body = [9u8; 1100];
+                    let _ = socket.write_all(b"44c\r\n").await;
+                    let _ = socket.write_all(&body).await;
+                    let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
+                }
+            }
+        });
+        let store = HubStore::new(&url, TOKEN)
+            .unwrap()
+            .with_limits(1024, MAX_LIST_IDS)
+            .with_batch_budget(4096);
+        let id = obj(ObjectKind::Manifest, &[1u8; 400]).0;
+
+        let got = store.get_manifests(&[id]).await;
+
+        assert_eq!(
+            got,
+            vec![Err(StoreError::Unavailable(io::ErrorKind::InvalidData))]
         );
     }
 
