@@ -789,7 +789,7 @@ impl<S: BlobStore + Sync> Engine<S> {
         for f in acknowledged {
             acks.acknowledge(f.epoch, &f.id);
         }
-        self.store_acks(acks).await
+        self.store_acks(acks, &_state_lock).await
     }
 
     /// Pendentes e reconhecidos (ADR 0018): do arquivo `<estado>.foreign` com `with_state`
@@ -802,12 +802,17 @@ impl<S: BlobStore + Sync> Engine<S> {
     }
 
     /// Grava o que `load_acks` leu, já alterado. Quem chama segura a trava do estado.
-    async fn store_acks(&self, acks: ForeignAcks) -> Result<(), EngineError> {
+    async fn store_acks(
+        &self,
+        acks: ForeignAcks,
+        lock: &Option<Arc<FolderLock>>,
+    ) -> Result<(), EngineError> {
         let Some(path) = self.state.clone() else {
             *self.foreign_memory.lock().unwrap() = acks;
             return Ok(());
         };
-        run(move || acks.save(&path)).await
+        debug_assert!(lock.is_some());
+        run_state_write(lock, path, move |path| acks.save(path)).await
     }
 
     /// Com o estado ligado, garante que o último manifest aceito esteja no grafo (P-31 item 2).
@@ -857,11 +862,14 @@ impl<S: BlobStore + Sync> Engine<S> {
     /// ligada: dois processos do mesmo dispositivo não podem intercalar o `load_state` e o
     /// `remember`, ou o que grava por último faria o estado recuar. Sem espera: ocupado é `Busy`.
     /// Vem **antes** da trava das raízes (nenhuma espera, então não há impasse).
-    async fn lock_state(&self) -> Result<Option<FolderLock>, EngineError> {
+    ///
+    /// A guarda é um `Arc` para a tarefa bloqueante de cada gravação carregar uma cópia (P-56
+    /// (6)): cancelar a chamada não solta a trava antes de a gravação em andamento terminar.
+    async fn lock_state(&self) -> Result<Option<Arc<FolderLock>>, EngineError> {
         let Some(path) = self.state.clone() else {
             return Ok(None);
         };
-        run(move || crate::state::lock(&path).map(Some)).await
+        run(move || crate::state::lock(&path).map(|lock| Some(Arc::new(lock)))).await
     }
 
     /// O último manifest aceito, se a proteção está ligada e o arquivo existe. Arquivo
@@ -876,22 +884,31 @@ impl<S: BlobStore + Sync> Engine<S> {
     /// Grava `id` como o último manifest aceito (se a proteção está ligada). Falhar aqui depois
     /// de uma operação que já valeu devolve `Io`; o estado antigo continua ancestral, então a
     /// próxima chamada não dá `Rollback` falso.
-    async fn remember(&self, id: &ObjectId) -> Result<(), EngineError> {
+    async fn remember(
+        &self,
+        id: &ObjectId,
+        lock: &Option<Arc<FolderLock>>,
+    ) -> Result<(), EngineError> {
         let Some(path) = self.state.clone() else {
             return Ok(());
         };
+        debug_assert!(lock.is_some());
         let state = DeviceState {
             key_epoch: self.keys.epoch(),
             last_accepted: Hash32(id.hash),
         };
-        run(move || state.save(&path)).await
+        run_state_write(lock, path, move |path| state.save(path)).await
     }
 
     /// Como `remember`, para depois de uma operação que **já valeu** (`snapshot` que criou
     /// manifest, `merge`, `apply`): se gravar falha, o erro é `StateNotSaved` e não `Io`, para o
     /// chamador saber que refazer é seguro e que nada foi desfeito (P-31 item 3).
-    async fn remember_after(&self, id: &ObjectId) -> Result<(), EngineError> {
-        self.remember(id)
+    async fn remember_after(
+        &self,
+        id: &ObjectId,
+        lock: &Option<Arc<FolderLock>>,
+    ) -> Result<(), EngineError> {
+        self.remember(id, lock)
             .await
             .map_err(|_| EngineError::StateNotSaved)
     }
@@ -1019,10 +1036,13 @@ impl<S: BlobStore + Sync> Engine<S> {
     /// menor que a da chave vão para `<estado>.seen` (até 65.536; cheio, para de anotar) e os
     /// anotados não são baixados de novo. A rodada que aborta depois de ler algum manifest (recusa
     /// ou outro erro da origem, `put` do destino) **também anota** o que já tinha lido (P-56), e
-    /// devolve o mesmo erro; os ids aí anotados não saem em relatório nenhum. Não anotam no
-    /// `.seen`: a rodada cancelada (o future solto) e o `Engine` sem `with_state`. Na rodada `Ok`
-    /// que falha ao ler ou gravar a pendência, o `.seen` é gravado antes de o erro sair. Falha ao
-    /// gravar o arquivo é ignorada. Manifest forjado, malformado e de época mais nova não entram.
+    /// devolve o mesmo erro; os ids aí anotados não saem em relatório nenhum. A rodada cancelada
+    /// depois de chamar a gravação (o future solto) ainda termina essa gravação: o
+    /// `spawn_blocking` não é cancelado e segura a guarda da trava do estado até acabar (P-56
+    /// (6)); o que não chegou a chamar a gravação não é anotado. Não anota no `.seen` o `Engine`
+    /// sem `with_state`. Na rodada `Ok` que falha ao ler ou gravar a pendência, o `.seen` é
+    /// gravado antes de o erro sair. Falha ao gravar o arquivo é ignorada. Manifest forjado,
+    /// malformado e de época mais nova não entram.
     ///
     /// **Época mais nova já anotada no `.foreign` (P-56 (2)):** o `pull` lê o `<estado>.foreign`
     /// (com `with_state`; sem ele, a memória deste `Engine`) antes da rodada e pula, nas duas
@@ -1102,13 +1122,19 @@ impl<S: BlobStore + Sync> Engine<S> {
         if let Err(e) = round {
             // a pendência vale mesmo com a rodada abortada; a falha ao gravá-la não troca o erro
             // da rodada (P-56)
-            let _ = self.note_foreign(mine, &report.foreign_epochs).await;
-            self.note_old(old, mine, &report.foreign_epochs).await;
+            let _ = self
+                .note_foreign(mine, &report.foreign_epochs, &_state_lock)
+                .await;
+            self.note_old(old, mine, &report.foreign_epochs, &_state_lock)
+                .await;
             return Err(e.into());
         }
-        let foreign = self.note_foreign(mine, &report.foreign_epochs).await;
+        let foreign = self
+            .note_foreign(mine, &report.foreign_epochs, &_state_lock)
+            .await;
         // mesmo que a pendência falhe, o cache de época antiga é gravado antes do erro
-        self.note_old(old, mine, &report.foreign_epochs).await;
+        self.note_old(old, mine, &report.foreign_epochs, &_state_lock)
+            .await;
         foreign?;
         Ok(report)
     }
@@ -1118,7 +1144,13 @@ impl<S: BlobStore + Sync> Engine<S> {
     /// devolve o erro da pendência, se houver, e, na que aborta, o erro dela; nos dois casos os
     /// ids ficam só na memória deste `Engine` (se a pendência pôde ser lida e gravada), e o
     /// histórico volta a gastar o teto num `Engine` novo.
-    async fn note_old(&self, mut old: OldSeen, mine: u32, seen: &[ForeignEpoch]) {
+    async fn note_old(
+        &self,
+        mut old: OldSeen,
+        mine: u32,
+        seen: &[ForeignEpoch],
+        lock: &Option<Arc<FolderLock>>,
+    ) {
         let Some(state) = self.state.clone() else {
             return;
         };
@@ -1127,7 +1159,11 @@ impl<S: BlobStore + Sync> Engine<S> {
             new |= old.add(f.epoch, &f.id);
         }
         if new {
-            let _ = run(move || old.save(&state).map_err(|e| EngineError::Io(e.kind()))).await;
+            debug_assert!(lock.is_some());
+            let _ = run_state_write(lock, state, move |path| {
+                old.save(path).map_err(|e| EngineError::Io(e.kind()))
+            })
+            .await;
         }
     }
 
@@ -1135,7 +1171,12 @@ impl<S: BlobStore + Sync> Engine<S> {
     /// pendência (é o que passa a bloquear as operações listadas em `foreign_epochs`, já que o
     /// `pull` não grava mais o objeto); as menores e as já reconhecidas só entram no cache negativo. Um par
     /// que não coube no teto de pendências **não** entra no cache, para voltar na próxima rodada.
-    async fn note_foreign(&self, mine: u32, seen: &[ForeignEpoch]) -> Result<(), EngineError> {
+    async fn note_foreign(
+        &self,
+        mine: u32,
+        seen: &[ForeignEpoch],
+        lock: &Option<Arc<FolderLock>>,
+    ) -> Result<(), EngineError> {
         let mut acks = self.load_acks().await?;
         let before = acks.clone();
         acks.drop_pending_up_to(mine);
@@ -1147,7 +1188,7 @@ impl<S: BlobStore + Sync> Engine<S> {
             }
         }
         if acks != before {
-            self.store_acks(acks).await?;
+            self.store_acks(acks, lock).await?;
         }
         let mut seen_ids = self.foreign_seen.lock().unwrap();
         for id in cache {
@@ -1354,7 +1395,7 @@ impl<S: BlobStore + Sync> Engine<S> {
             descends(state, &readable, &first.id) || descends(state, &readable, &second.id)
         });
         if advances {
-            self.remember_after(&sealed.id).await?;
+            self.remember_after(&sealed.id, &_state_lock).await?;
         }
         Ok((
             MergeOutcome::Merged {
@@ -1410,7 +1451,7 @@ impl<S: BlobStore + Sync> Engine<S> {
             });
         }
         let prev = heads.into_iter().next();
-        self.build_snapshot(prev, roots, now_ms, allow_empty, None)
+        self.build_snapshot(prev, roots, now_ms, allow_empty, None, &_state_lock)
             .await
     }
 
@@ -1468,6 +1509,7 @@ impl<S: BlobStore + Sync> Engine<S> {
         now_ms: u64,
         allow_empty: &[Class],
         old_tip: Option<(&Engine<S>, &Head)>,
+        lock: &Option<Arc<FolderLock>>,
     ) -> Result<Snapshot, EngineError> {
         // `old_tip` é da 1ª tentativa (sem manifest da época nova) e `prev` é da retomada
         debug_assert!(prev.is_none() || old_tip.is_none());
@@ -1677,7 +1719,7 @@ impl<S: BlobStore + Sync> Engine<S> {
         if let Some(head) = &prev {
             if head.manifest.files == files {
                 // a pasta já é igual à cabeça: o dispositivo a aceita como estado atual
-                self.remember(&head.id).await?;
+                self.remember(&head.id, lock).await?;
                 return Ok(Snapshot::Unchanged {
                     head: head.id,
                     skipped,
@@ -1689,7 +1731,7 @@ impl<S: BlobStore + Sync> Engine<S> {
         let manifest = self.snapshot_manifest(prev.as_ref(), now_ms, files);
         let sealed = manifest.seal(&self.keys)?;
         self.store.put(&sealed.id, &sealed.bytes).await?;
-        self.remember_after(&sealed.id).await?;
+        self.remember_after(&sealed.id, lock).await?;
         Ok(Snapshot::Created {
             id: sealed.id,
             manifest,
@@ -1872,7 +1914,7 @@ impl<S: BlobStore + Sync> Engine<S> {
         };
         let old_tip = old_tip.as_ref().map(|head| (self, head));
         let snapshot = next
-            .build_snapshot(prev, roots, now_ms, &[], old_tip)
+            .build_snapshot(prev, roots, now_ms, &[], old_tip, &_state_lock)
             .await?;
         Ok((next, snapshot))
     }
@@ -2063,7 +2105,7 @@ impl<S: BlobStore + Sync> Engine<S> {
             Ok(())
         })
         .await?;
-        self.remember_after(to).await?;
+        self.remember_after(to, &_state_lock).await?;
         Ok(applied)
     }
 
@@ -2344,9 +2386,10 @@ impl<S: BlobStore + Sync> Engine<S> {
     /// que a pegam, cria a pasta e o `<estado>.lock` se faltarem; a trava fica presa até o
     /// apagamento acabar, mesmo que a chamada seja cancelada. **Fora do Unix não há trava** (nunca
     /// dá `Busy`, não cria o `.lock`) e a pasta é acessada por caminho: só a idade protege. A
-    /// trava também não cobre quem grava sem ela (`DeviceState::save` é público, e uma operação
-    /// cancelada (`pull`, `snapshot`, `merge`, `apply`, `acknowledge_foreign`...) ainda pode estar
-    /// gravando): esses temporários vivos só a idade protege.
+    /// trava também não cobre quem grava sem ela (`DeviceState::save` é público; uma chamada de
+    /// `pull`, `snapshot`, `merge`, `apply`, `begin_epoch` ou `acknowledge_foreign` cancelada
+    /// segura a trava até a gravação em andamento terminar, P-56 (6)): esses temporários vivos só
+    /// a idade protege.
     ///
     /// `Io(InvalidInput)`, sem tocar em nada, se o caminho do estado não nomeia um arquivo (`""`,
     /// `/`, `..`) ou se o nome do arquivo é ele mesmo um `.tmp-<16 hex>`: a varredura o apagaria,
@@ -2578,6 +2621,35 @@ where
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|_| EngineError::Io(io::ErrorKind::Other))?
+}
+
+/// Roda a gravação de um arquivo de estado num `spawn_blocking` com uma cópia da guarda da
+/// trava do estado (P-56 (6)): o `spawn_blocking` não é cancelado junto com o future que o
+/// esperava, então cancelar a chamada não pode soltar a trava antes de a gravação terminar. `f`
+/// recebe o caminho do estado.
+async fn run_state_write<T, F>(
+    lock: &Option<Arc<FolderLock>>,
+    path: PathBuf,
+    f: F,
+) -> Result<T, EngineError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Path) -> Result<T, EngineError> + Send + 'static,
+{
+    let guard = lock.clone();
+    run(move || {
+        #[cfg(test)]
+        run_state_write_hooks(&path, StateWriteStage::BeforeSave);
+        let result = f(&path);
+        #[cfg(test)]
+        run_state_write_hooks(&path, StateWriteStage::AfterSave);
+        // a guarda só sai depois da gravação: cancelar a chamada não solta a trava no meio
+        drop(guard);
+        #[cfg(test)]
+        run_state_write_hooks(&path, StateWriteStage::AfterDrop);
+        result
+    })
+    .await
 }
 
 /// Caminho com os links resolvidos: canonicaliza o ancestral existente mais próximo e reanexa
@@ -3031,6 +3103,69 @@ fn run_mark_hooks(root: &Path) -> Result<(), EngineError> {
         hook(root)?;
     }
     Ok(())
+}
+
+/// Só nos testes: ponto observável de `run_state_write` na thread bloqueante, antes da gravação
+/// (`BeforeSave`, com a guarda da trava ainda presa), depois de a gravação terminar e antes de a
+/// guarda sair (`AfterSave`) e depois que ela sai (`AfterDrop`). Recebe o caminho do estado; o
+/// teste filtra o seu. Não segura o mutex de registro durante a chamada, porque um gancho pode
+/// bloquear a thread.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StateWriteStage {
+    BeforeSave,
+    AfterSave,
+    AfterDrop,
+}
+
+#[cfg(test)]
+type StateWriteHook = Arc<dyn Fn(&Path, StateWriteStage) + Send + Sync>;
+
+#[cfg(test)]
+static STATE_WRITE_HOOKS: Mutex<Vec<(usize, StateWriteHook)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+static NEXT_STATE_WRITE_HOOK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+struct StateWriteHookGuard(usize);
+
+#[cfg(test)]
+impl Drop for StateWriteHookGuard {
+    fn drop(&mut self) {
+        STATE_WRITE_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != self.0);
+    }
+}
+
+#[cfg(test)]
+#[must_use]
+fn install_state_write_hook<F>(hook: F) -> StateWriteHookGuard
+where
+    F: Fn(&Path, StateWriteStage) + Send + Sync + 'static,
+{
+    let id = NEXT_STATE_WRITE_HOOK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    STATE_WRITE_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((id, Arc::new(hook)));
+    StateWriteHookGuard(id)
+}
+
+#[cfg(test)]
+fn run_state_write_hooks(path: &Path, stage: StateWriteStage) {
+    let hooks: Vec<StateWriteHook> = STATE_WRITE_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(_, hook)| hook.clone())
+        .collect();
+    for hook in hooks {
+        hook(path, stage);
+    }
 }
 
 /// Depois do `commit`: todos os arquivos já foram trocados, então a recuperação passa a
@@ -5037,6 +5172,260 @@ mod tests {
         );
         drop(state_busy(&path));
         drop(held);
+    }
+
+    // ---------- cancelamento durante a gravação do estado (P-56 (6)) ----------
+
+    /// Manifest só com cabeçalho válido de outra época (o `pull` não o abre; o hash confere).
+    fn foreign_manifest(epoch: u32) -> (ObjectId, Vec<u8>) {
+        let header = Header {
+            format_version: FORMAT_VERSION as u16,
+            alg: crate::envelope::Alg::XChaCha20Poly1305,
+            kind: ObjectKind::Manifest,
+            key_epoch: epoch,
+            nonce: [7u8; crate::envelope::NONCE_LEN],
+        };
+        let mut bytes = header.encode().to_vec();
+        bytes.extend_from_slice(b"nao da para verificar");
+        (ObjectId::of(ObjectKind::Manifest, &bytes), bytes)
+    }
+
+    /// Pausa a thread de `run_state_write` antes da gravação (`BeforeSave`), solta quando o
+    /// teste manda, e avisa depois que a guarda da trava do estado saiu (`AfterDrop`).
+    #[cfg(unix)]
+    struct PauseOnStateWrite {
+        target: PathBuf,
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        done: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        released: Mutex<bool>,
+        release_cv: std::sync::Condvar,
+        after_save: Mutex<Vec<bool>>,
+    }
+
+    #[cfg(unix)]
+    impl PauseOnStateWrite {
+        fn new(
+            target: &Path,
+        ) -> (
+            Arc<PauseOnStateWrite>,
+            StateWriteHookGuard,
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        ) {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let pause = Arc::new(PauseOnStateWrite {
+                target: target.to_path_buf(),
+                entered: Mutex::new(Some(entered_tx)),
+                done: Mutex::new(Some(done_tx)),
+                released: Mutex::new(false),
+                release_cv: std::sync::Condvar::new(),
+                after_save: Mutex::new(Vec::new()),
+            });
+            let hook_pause = pause.clone();
+            let guard = install_state_write_hook(move |path, stage| {
+                if path != hook_pause.target.as_path() {
+                    return;
+                }
+                match stage {
+                    StateWriteStage::BeforeSave => {
+                        if let Some(tx) = hook_pause.entered.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        let mut released = hook_pause.released.lock().unwrap();
+                        while !*released {
+                            released = hook_pause.release_cv.wait(released).unwrap();
+                        }
+                    }
+                    StateWriteStage::AfterSave => {
+                        let busy =
+                            crate::state::lock(&hook_pause.target).err() == Some(EngineError::Busy);
+                        hook_pause.after_save.lock().unwrap().push(busy);
+                    }
+                    StateWriteStage::AfterDrop => {
+                        if let Some(tx) = hook_pause.done.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+            });
+            (pause, guard, entered_rx, done_rx)
+        }
+
+        fn release(&self) {
+            *self.released.lock().unwrap() = true;
+            self.release_cv.notify_all();
+        }
+
+        /// A trava estava presa depois de a gravação terminar e antes de a guarda sair.
+        fn after_save_busy(&self) -> bool {
+            let seen = self.after_save.lock().unwrap();
+            !seen.is_empty() && seen.iter().all(|busy| *busy)
+        }
+    }
+
+    /// Solta a thread pausada mesmo quando a asserção falha.
+    #[cfg(unix)]
+    struct ReleaseOnDrop(Arc<PauseOnStateWrite>);
+
+    #[cfg(unix)]
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_pull_keeps_the_state_lock_until_the_seen_save_finishes() {
+        let rig = Rig::new();
+        let path = state_path(&rig);
+        let remote = Backend::Disk(DiskStore::open(rig.tmp.path().join("remoto")).unwrap());
+        let old = foreign_manifest(0);
+        let old_id = old.0;
+        remote.put(&old.0, &old.1).await.unwrap();
+        let (pause, _hook, entered, done) = PauseOnStateWrite::new(&path);
+        let _release = ReleaseOnDrop(pause.clone());
+        let eng = guarded(&rig, "pc", &path);
+        let handle = tokio::spawn(async move {
+            let _ = eng.pull(&remote).await;
+        });
+        entered.await.unwrap();
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        // a gravação em andamento ainda segura a trava do estado
+        assert_eq!(crate::state::lock(&path).err(), Some(EngineError::Busy));
+        pause.release();
+        done.await.unwrap();
+        assert!(pause.after_save_busy());
+        // a guarda saiu depois da gravação: a trava está livre e o `.seen` foi gravado
+        assert!(crate::state::lock(&path).is_ok());
+        assert!(crate::seen::OldSeen::load(&path).is_older(&old_id, 1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_pull_keeps_the_state_lock_until_the_foreign_save_finishes() {
+        let rig = Rig::new();
+        let path = state_path(&rig);
+        let remote = Backend::Disk(DiskStore::open(rig.tmp.path().join("remoto")).unwrap());
+        let newer = foreign_manifest(2);
+        let newer_id = newer.0;
+        remote.put(&newer.0, &newer.1).await.unwrap();
+        let (pause, _hook, entered, done) = PauseOnStateWrite::new(&path);
+        let _release = ReleaseOnDrop(pause.clone());
+        let eng = guarded(&rig, "pc", &path);
+        let handle = tokio::spawn(async move {
+            let _ = eng.pull(&remote).await;
+        });
+        entered.await.unwrap();
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert_eq!(crate::state::lock(&path).err(), Some(EngineError::Busy));
+        pause.release();
+        done.await.unwrap();
+        assert!(pause.after_save_busy());
+        assert!(crate::state::lock(&path).is_ok());
+        // a pendência foi gravada apesar do cancelamento
+        let eng = guarded(&rig, "pc", &path);
+        assert_eq!(
+            eng.foreign_epochs().await.unwrap(),
+            vec![ForeignEpoch {
+                epoch: 2,
+                id: newer_id
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_acknowledge_foreign_keeps_the_state_lock_until_the_save_finishes() {
+        let rig = Rig::new();
+        let path = state_path(&rig);
+        let (pause, _hook, entered, done) = PauseOnStateWrite::new(&path);
+        let _release = ReleaseOnDrop(pause.clone());
+        let item = ForeignEpoch {
+            epoch: 2,
+            id: ObjectId::of(ObjectKind::Manifest, b"ack"),
+        };
+        let eng = guarded(&rig, "pc", &path);
+        let handle = tokio::spawn(async move {
+            let _ = eng.acknowledge_foreign(&[item]).await;
+        });
+        entered.await.unwrap();
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert_eq!(crate::state::lock(&path).err(), Some(EngineError::Busy));
+        pause.release();
+        done.await.unwrap();
+        assert!(pause.after_save_busy());
+        assert!(crate::state::lock(&path).is_ok());
+        let acks = crate::foreign::ForeignAcks::load(&path).unwrap();
+        assert!(acks.contains(2, &item.id));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_merge_keeps_the_state_lock_until_the_state_save_finishes() {
+        let d = diverge(
+            &[("a.md", b"1"), ("b.md", b"1")],
+            vec![
+                ("pa", 10, vec![("a.md", b"A")]),
+                ("pb", 20, vec![("b.md", b"B")]),
+            ],
+        )
+        .await;
+        let path = state_path(&d.rig);
+        let (pause, _hook, entered, done) = PauseOnStateWrite::new(&path);
+        let _release = ReleaseOnDrop(pause.clone());
+        let eng = guarded(&d.rig, "pc", &path);
+        let handle = tokio::spawn(async move {
+            let _ = eng.merge(30).await;
+        });
+        entered.await.unwrap();
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert_eq!(crate::state::lock(&path).err(), Some(EngineError::Busy));
+        pause.release();
+        done.await.unwrap();
+        assert!(pause.after_save_busy());
+        assert!(crate::state::lock(&path).is_ok());
+        let saved_state = saved(&path).expect("estado gravado");
+        assert!(d
+            .rig
+            .store
+            .list(ObjectKind::Manifest)
+            .await
+            .unwrap()
+            .iter()
+            .any(|id| id.hash == saved_state.last_accepted.0));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_snapshot_keeps_the_state_lock_until_the_state_save_finishes() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        write(&vault, "a.md", b"1");
+        let path = state_path(&rig);
+        let (pause, _hook, entered, done) = PauseOnStateWrite::new(&path);
+        let _release = ReleaseOnDrop(pause.clone());
+        let eng = guarded(&rig, "pc", &path);
+        let roots = vault_only(&vault);
+        let handle = tokio::spawn(async move {
+            let _ = eng.snapshot(&roots, 1).await;
+        });
+        entered.await.unwrap();
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert_eq!(crate::state::lock(&path).err(), Some(EngineError::Busy));
+        pause.release();
+        done.await.unwrap();
+        assert!(pause.after_save_busy());
+        assert!(crate::state::lock(&path).is_ok());
+        let ids = rig.store.list(ObjectKind::Manifest).await.unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(saved(&path), Some(accepted(&ids[0], 1)));
     }
 
     // ---------- o estado não grava depois da operação valer (P-31 item 3) ----------
