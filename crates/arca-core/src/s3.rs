@@ -277,7 +277,7 @@ fn map_error(e: &object_store::Error) -> StoreError {
     unavailable(match e {
         E::Unauthenticated { .. } | E::PermissionDenied { .. } => io::ErrorKind::PermissionDenied,
         E::NotSupported { .. } | E::NotImplemented { .. } => io::ErrorKind::Unsupported,
-        E::InvalidPath { .. } => io::ErrorKind::InvalidData,
+        E::InvalidPath { .. } => io::ErrorKind::Other,
         // `Error` é `non_exhaustive`; o resto (rede, 5xx, quota, ...) é "tente de novo ou use outro"
         _ => io::ErrorKind::Other,
     })
