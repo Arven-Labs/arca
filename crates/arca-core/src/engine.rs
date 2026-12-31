@@ -2550,10 +2550,7 @@ impl<S: BlobStore + Sync> Engine<S> {
             }
             let plain = self.plain_blob(entry).await?;
             let dest = safe_join(root, &entry.path)?;
-            let Some((_, folder)) = root_folders
-                .iter()
-                .find(|(r, _)| r.as_path() == root.as_path())
-            else {
+            let Some((_, folder)) = root_folders.iter().find(|(r, _)| r.as_path() == *root) else {
                 return Err(EngineError::Io(io::ErrorKind::NotFound));
             };
             let root_folder = folder.try_clone().map_err(io_error)?;
