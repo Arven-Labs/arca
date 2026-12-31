@@ -290,7 +290,7 @@ mod imp {
             return std::fs::create_dir_all(path);
         }
         let mut fd: Option<OwnedFd> = None;
-        let mut walk = if path.is_absolute() {
+        let mut walk = if !path.is_absolute() {
             PathBuf::new()
         } else {
             std::env::current_dir()?
