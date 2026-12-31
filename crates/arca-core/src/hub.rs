@@ -554,7 +554,7 @@ impl HubStore {
         let expected = declared.unwrap_or(limit).min(limit);
         match self.within(expected, read_capped(response, limit)).await {
             Ok(bytes) => Ok(Some(bytes)),
-            Err(StoreError::Unavailable(io::ErrorKind::InvalidData)) if limit < type_cap => {
+            Err(StoreError::Unavailable(io::ErrorKind::InvalidData)) if limit <= type_cap => {
                 Err(unavailable(io::ErrorKind::OutOfMemory))
             }
             Err(error) => Err(error),
