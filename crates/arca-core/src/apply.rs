@@ -487,14 +487,16 @@ pub(crate) fn is_temp_name(name: &str) -> bool {
 
 /// Remove a pasta vazia `path`, criada pelo `apply` ou pelo `restore`, sem seguir link em
 /// nenhum componente de `created` no Unix (fora dele `remove_dir_beneath` remove por caminho,
-/// como antes): sobe até a pasta mais alta da corrente que também está em `created` (nunca
-/// `/`) e abre o primeiro ancestral fora dela (a base, que pode ter link no caminho, escolhido
-/// por quem configurou a raiz); o resto desce com `remove_dir_beneath`, com `O_NOFOLLOW` nos
-/// componentes criados, ou com `remove_root_dir` quando não há ancestral criado acima (P-45: um
-/// ancestral trocado por link faz a pasta ficar, não apaga fora). Erros são ignorados: pasta
-/// que a pessoa encheu, sumiu ou trocaram por link continua onde está. Limite: grafias
-/// misturadas do mesmo ancestral (absoluto contra relativo, `./`) não são reconhecidas como
-/// iguais, como em `check_disjoint`.
+/// como antes): sobe por todos os ancestrais de `path` que também estão em `created` (inclusive
+/// com buraco na corrente, ex.: corrida entre `mkdirat` e o próximo componente; nunca `/`) e
+/// abre o primeiro ancestral fora dela (a base, que pode ter link no caminho, escolhido por quem
+/// configurou a raiz); o resto desce com `remove_dir_beneath`, com `O_NOFOLLOW` em todos os
+/// componentes do relativo, ou com `remove_root_dir` quando não há ancestral criado acima (P-45:
+/// um ancestral trocado por link faz a pasta ficar, não apaga fora). Erros são ignorados: pasta
+/// que a pessoa encheu, sumiu ou trocaram por link continua onde está. Limites: a comparação é
+/// lexical, então alias de symlink do mesmo ancestral (`/link`→`/real`) não são reconhecidos; no
+/// `apply` grafias misturadas (absoluto contra relativo, `./`) também não (o `restore` grava
+/// `created` em caminho absoluto); nos demais Unix `remove_root_dir` remove por caminho.
 pub(crate) fn remove_created_dir(path: &Path, created: &[PathBuf]) {
     if path.as_os_str().is_empty() {
         return;

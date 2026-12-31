@@ -484,6 +484,8 @@ mod imp {
             Ok(Folder { fd })
         }
 
+        /// Fora do Linux/Android (sem `O_PATH`): `open_beneath` exige leitura em `base` (limite
+        /// conhecido do restore sob pai sem leitura nesses sistemas).
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         pub(crate) fn open_anchored(base: &Path, relative: &Path) -> Result<Folder, OpenError> {
             Folder::open_beneath(base, relative)
@@ -872,6 +874,8 @@ mod imp {
             Ok(Folder { path: walk })
         }
 
+        /// Fora do Unix o `Folder` guarda só o caminho: sem ancoragem por descritor (troca de
+        /// link/junction pode redirecionar gravação e desfazer).
         pub(crate) fn open_anchored(base: &Path, relative: &Path) -> Result<Folder, OpenError> {
             Folder::open_beneath(base, relative)
         }
@@ -1203,6 +1207,45 @@ mod tests {
         let mut created = Vec::new();
         assert!(create_root_dir(&too_long, &mut created).is_err());
         assert_eq!(created, vec![tmp.path().join("novo")]);
+    }
+
+    /// `open_anchored`: segue link na base (escolha de quem configura a raiz), mas recusa link
+    /// em qualquer componente do relativo, inclusive o último, e abre relativo vazio como
+    /// `open_beneath(base, "")` (não é caminho do `restore` normal, mas fica fixado).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn open_anchored_follows_the_base_and_refuses_links_in_the_relative() {
+        let base = TempDir::new();
+        let real = TempDir::new();
+        fs::create_dir_all(real.path().join("a/b")).unwrap();
+        symlink(real.path(), base.path().join("link")).unwrap();
+        let opened = Folder::open_anchored(&base.path().join("link"), Path::new("a/b")).unwrap();
+        assert!(opened.is_empty().unwrap());
+        let loose = TempDir::new();
+        symlink(loose.path(), real.path().join("a/parafora")).unwrap();
+        assert!(matches!(
+            Folder::open_anchored(&base.path().join("link"), Path::new("a/parafora")),
+            Err(OpenError::NotAFolder)
+        ));
+        assert!(matches!(
+            Folder::open_anchored(&base.path().join("link"), Path::new("a/parafora/x")),
+            Err(OpenError::NotAFolder)
+        ));
+        assert!(Folder::open_anchored(&base.path().join("link"), Path::new("")).is_ok());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn open_anchored_works_under_a_base_without_read_permission() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new();
+        let blocked = tmp.path().join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        create_root_dir(&blocked.join("p1/p2"), &mut Vec::new()).unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o311)).unwrap();
+        let opened = Folder::open_anchored(&blocked, Path::new("p1/p2"));
+        let _ = fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755));
+        assert!(opened.is_ok(), "{:?}", opened.err());
     }
 
     #[test]

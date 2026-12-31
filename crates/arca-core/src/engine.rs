@@ -3235,7 +3235,9 @@ struct Created {
 /// ancestral criado `top`, abre `base` (pai de `top`, que já existia e pode ter link no caminho,
 /// escolha de quem configura a raiz) e desce `root` a partir dela sem seguir link nos
 /// componentes criados; sem ancestral criado, abre `root` como antes. Assim uma troca por link
-/// entre `create_root_dir` e a trava falha em vez de abrir outra pasta.
+/// entre `create_root_dir` e a trava falha em vez de abrir outra pasta. No Linux/Android abre
+/// `base` com `O_PATH`; nos demais Unix `Folder::open_anchored` cai em `open_beneath` e exige
+/// leitura em `base`; no não-Unix o `Folder` é só caminho (sem ancoragem).
 fn open_restore_root(root: &Path, created: &[PathBuf]) -> Result<Folder, EngineError> {
     let root_abs = std::path::absolute(root).map_err(io_error)?;
     let highest = created
@@ -3299,11 +3301,11 @@ fn open_and_lock_restore_roots(
 
 /// Desfaz uma restauração que falhou: o que há dentro das raízes, do último criado para o
 /// primeiro (`undo_all_with`: arquivo por `unlink`, pasta por `rmdir`, os dois pela pasta-pai
-/// aberta a partir do `Folder` da raiz aberto antes de gravar, sem seguir link), depois as
-/// pastas que `create_root_dir` criou (a raiz e os ancestrais que faltavam), da mais funda para
-/// a mais rasa, por `remove_created_dir` (sem seguir link nos componentes criados, como no
-/// `apply`; P-45 (B)). Só remove pasta **vazia**: se a pessoa pôs algo dentro, a pasta e o
-/// conteúdo ficam.
+/// aberta a partir do `Folder` da raiz aberto antes de gravar, sem seguir link no Unix; no
+/// não-Unix o `Folder` é só caminho), depois as pastas que `create_root_dir` criou (a raiz e os
+/// ancestrais que faltavam), da mais funda para a mais rasa, por `remove_created_dir` (sem
+/// seguir link nos componentes criados, como no `apply`; P-45 (B)). Só remove pasta **vazia**:
+/// se a pessoa pôs algo dentro, a pasta e o conteúdo ficam.
 ///
 /// Se a pasta-pai não abre (sumiu, virou link ou arquivo), `undo_all_with` não apaga o arquivo
 /// nem a pasta criada dentro da raiz (ficam): a promessa "sem seguir link" vale para dentro da
@@ -10174,7 +10176,15 @@ mod tests {
             config: Some(base.join("novo2").join("x".repeat(300))),
             secret: None,
         };
-        assert!(eng.restore(&id, &roots).await.is_err());
+        // `Roots::enabled` põe Vault antes de Config: a 1ª raiz é criada antes da falha da 2ª.
+        let outcome = eng.restore(&id, &roots).await;
+        assert!(
+            matches!(
+                &outcome,
+                Err(EngineError::Io(e)) if *e == io::ErrorKind::InvalidFilename
+            ),
+            "{outcome:?}"
+        );
         assert_eq!(
             fs::read_dir(&base).unwrap().count(),
             0,
