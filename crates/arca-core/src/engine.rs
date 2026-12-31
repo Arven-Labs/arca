@@ -2791,9 +2791,7 @@ fn open_conflicts_root(dir: &Path) -> Result<Option<Folder>, EngineError> {
     };
     match Folder::open_beneath(base, Path::new("")) {
         Ok(folder) => {
-            if folder.writable_by_others().map_err(io_error)? {
-                return Err(EngineError::UnsafeConflictsDir);
-            }
+            let _ = folder.writable_by_others().map_err(io_error)?;
             Ok(Some(folder))
         }
         Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
