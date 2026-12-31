@@ -1339,6 +1339,7 @@ impl<S: BlobStore + Sync> Engine<S> {
             Error::ManifestTooLarge => Error::MergedManifestTooLarge,
             other => other,
         })?;
+        self.store.put(&sealed.id, &sealed.bytes).await?;
         // M-1: o perdedor de `config`/`secret` não está em nenhum manifest; grava-se antes de
         // publicar o manifest de fusão, para que uma falha aqui deixe o armazenamento como estava
         if let Some((dir, roots)) = losers_to {
@@ -1346,7 +1347,6 @@ impl<S: BlobStore + Sync> Engine<S> {
                 .save_conflict_losers(&merged.conflicts, dir, roots)
                 .await?;
         }
-        self.store.put(&sealed.id, &sealed.bytes).await?;
         // o estado só avança: `guard` aceitou porque ALGUMA ponta continua o aceito, mas o par
         // fundido são as duas primeiras por (counter, hash) e pode não incluí-la. Gravar uma
         // fusão que não descende do aceito faria o estado recuar (achado C1 da auditoria).
