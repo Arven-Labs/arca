@@ -2824,7 +2824,7 @@ fn open_loser_parent(
                 }
                 current = child;
             }
-            Err(OpenError::NotAFolder) => return Err(EngineError::UnsafeConflictsDir),
+            Err(OpenError::NotAFolder) => return Ok(None),
             Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
                 if !create {
                     return Ok(None);
