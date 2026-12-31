@@ -3203,7 +3203,7 @@ fn mark_committed(
     for root in roots {
         let missing = dirs
             .iter()
-            .find(|d| d.root == *root)
+            .find(|d| d.root == *root || !d.root.as_os_str().is_empty())
             .map(|d| d.missing.clone())
             .ok_or(EngineError::CorruptJournal)?;
         let mut journal = Journal::open(root, planned)
