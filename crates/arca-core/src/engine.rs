@@ -3231,6 +3231,7 @@ fn demote_committed(roots: &[PathBuf]) {
         if let Ok(Some(mut journal)) = Journal::load(root) {
             if journal.phase == Phase::Committed {
                 journal.phase = Phase::Open;
+                journal.dirs.clear();
                 let _ = journal.save(root);
             }
         }
