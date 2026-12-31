@@ -2967,7 +2967,7 @@ fn open_journals(
                 .create(root)?;
             created_dirs.push(JournalDirs {
                 root: root.clone(),
-                missing,
+                missing: Vec::new(),
             });
             made.push(root);
             Ok(())
