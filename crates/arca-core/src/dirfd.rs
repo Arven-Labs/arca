@@ -492,7 +492,7 @@ mod imp {
             relative: &Path,
             created: &mut Vec<PathBuf>,
         ) -> Result<Folder, OpenError> {
-            let mut fd = self.try_clone().map_err(OpenError::Io)?;
+            let mut fd = self.fd.try_clone().map_err(OpenError::Io)?;
             let mut walk = root.to_path_buf();
             for part in relative.components() {
                 let Component::Normal(name) = part else {
@@ -522,7 +522,7 @@ mod imp {
         /// Abre outra pasta a partir desta, descendo `relative` sem seguir link (normalmente
         /// `relative` vazio devolve um clone desta).
         pub(crate) fn open_relative(&self, relative: &Path) -> Result<Folder, OpenError> {
-            let mut fd = self.try_clone().map_err(OpenError::Io)?;
+            let mut fd = self.fd.try_clone().map_err(OpenError::Io)?;
             for part in relative.components() {
                 let Component::Normal(name) = part else {
                     return Err(OpenError::NotAFolder);
