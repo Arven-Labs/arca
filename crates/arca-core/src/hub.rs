@@ -506,7 +506,7 @@ impl HubStore {
                             Ok(Some(bytes))
                         }
                         Some(_) => Err(unavailable(io::ErrorKind::OutOfMemory)),
-                        None => self.bounded_get(id, held, budget).await,
+                        None => self.bounded_get(id, &mut 0usize, budget).await,
                     };
                     match result {
                         Ok(result) => out.push(Ok(result)),
