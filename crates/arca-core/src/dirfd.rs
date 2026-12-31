@@ -323,28 +323,6 @@ mod imp {
         Ok(())
     }
 
-    /// Uma raiz relativa é registrada em `created` como caminho absoluto: duas raízes que
-    /// apontam para o mesmo ancestral com grafias diferente (relativa e absoluta) são
-    /// reconhecidas como iguais na remoção.
-    #[test]
-    fn create_root_dir_records_absolute_paths_for_a_relative_root() {
-        let unique = format!(
-            ".arca-p45-rel-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let cwd = std::env::current_dir().unwrap();
-        let rel = PathBuf::from(&unique).join("a");
-        let mut created = Vec::new();
-        let result = create_root_dir(&rel, &mut created);
-        let _ = fs::remove_dir_all(cwd.join(&unique));
-        result.unwrap();
-        assert_eq!(created, vec![cwd.join(&unique), cwd.join(&rel)]);
-    }
-
     /// Remove a pasta vazia `path` pelo nome, abrindo o pai componente a componente com
     /// `O_PATH` (o caminho pode passar do `PATH_MAX` e o pai não precisa ser legível):
     /// `unlinkat(AT_REMOVEDIR)`, que não segue link no último nome.
@@ -1071,6 +1049,28 @@ mod tests {
         assert!(create_root_dir(&blocked, &mut none).is_err());
         assert!(none.is_empty());
         assert!(!blocked.exists());
+    }
+
+    /// Uma raiz relativa é registrada em `created` como caminho absoluto: duas raízes que
+    /// apontam para o mesmo ancestral com grafias diferentes (relativa e absoluta) são
+    /// reconhecidas como iguais na remoção.
+    #[test]
+    fn create_root_dir_records_absolute_paths_for_a_relative_root() {
+        let unique = format!(
+            ".arca-p45-rel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let cwd = std::env::current_dir().unwrap();
+        let rel = PathBuf::from(&unique).join("a");
+        let mut created = Vec::new();
+        let result = create_root_dir(&rel, &mut created);
+        let _ = fs::remove_dir_all(cwd.join(&unique));
+        result.unwrap();
+        assert_eq!(created, vec![cwd.join(&unique), cwd.join(&rel)]);
     }
 
     /// Registra o que foi criado mesmo quando uma pasta seguinte falha (`ENAMETOOLONG` no
