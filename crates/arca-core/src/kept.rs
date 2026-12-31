@@ -80,7 +80,7 @@ fn collect(
                     // some entre a listagem e a leitura: não está mais lá; no Unix, link, pasta,
                     // FIFO, maior que o teto ou arquivo que cresce: `LocalChanges`, sem seguir
                     // link (fora do Unix, como o `sha256_limited` do `Folder` por caminho)
-                    match sha_in_limited(folder, name, MAX_FILE_BYTES)? {
+                    match sha_in_limited(folder, name, u64::MAX)? {
                         Some(sha) => sha.0[..8] != prefix,
                         None => continue,
                     }
