@@ -205,7 +205,10 @@ async fn the_precheck_projection_matches_the_final_manifest_with_a_tip_and_a_car
         base_extra + usize::from(extra_files > 0) <= 255 - FILENAME_HEX,
         "o ajuste do nome cabe no componente"
     );
-    assert!(n + 1 <= MAX_FILES, "premissa: contagem abaixo de MAX_FILES");
+    assert!(
+        n < MAX_FILES,
+        "premissa: contagem (N + 1) abaixo de MAX_FILES"
+    );
     let mut names = Vec::with_capacity(n);
     let mut vault_entries_len = 0;
     for i in 0..n {
