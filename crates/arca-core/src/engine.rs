@@ -3169,14 +3169,19 @@ fn run_state_write_hooks(path: &Path, stage: StateWriteStage) {
 }
 
 /// Depois do `commit`: todos os arquivos já foram trocados, então a recuperação passa a
-/// terminar em vez de desfazer.
+/// terminar em vez de desfazer. Relê o diário em disco em vez de refazê-lo de `planned`, para
+/// preservar as pastas criadas (`dirs`, P-33 4) que a recuperação `open` terá de remover se o
+/// desfazer cair no meio (P-46 6); ausente, reconstrói como antes.
 fn mark_committed(
     roots: &[PathBuf],
     planned: &[Planned],
     group: &ApplyGroup,
 ) -> Result<(), EngineError> {
     for root in roots {
-        let mut journal = Journal::open(root, planned).in_apply(group);
+        let mut journal = match Journal::load(root)? {
+            Some(journal) => journal,
+            None => Journal::open(root, planned).in_apply(group),
+        };
         journal.phase = Phase::Committed;
         #[cfg(test)]
         run_mark_hooks(root)?;
@@ -3192,9 +3197,8 @@ fn mark_committed(
 /// não puder ser relido ou regravado fica como está e o desfazer segue (nunca pior que antes);
 /// um `mark_committed` que falhou por falta de espaço ou de permissão tende a derrubar este
 /// também, e aí a janela continua aberta. Relê o diário em disco (e não o refaz de `planned`)
-/// para manter entradas, id e número de raízes. **Não devolve as pastas listadas:**
-/// `mark_committed` regrava o diário sem elas, então uma raiz marcada já não as tem e a recuperação
-/// `open` não remove as pastas vazias que o `apply` criou (o `committed` também não removia).
+/// para manter entradas, id, número de raízes e as pastas criadas (`dirs`); assim uma raiz
+/// marcada e depois despromovida ainda as tem e a recuperação `open` as remove (P-33 4).
 fn demote_committed(roots: &[PathBuf]) {
     for root in roots {
         if let Ok(Some(mut journal)) = Journal::load(root) {
