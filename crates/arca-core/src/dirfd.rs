@@ -545,14 +545,14 @@ mod imp {
         /// sem seguir link.
         pub(crate) fn create_child(&self, name: &OsStr) -> Result<Folder, OpenError> {
             match open_subfolder(&self.fd, name) {
-                Ok(folder) => Ok(folder),
+                Ok(fd) => Ok(Folder { fd }),
                 Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
                     match mkdirat(&self.fd, name, Mode::RWXU) {
                         Ok(()) => sync_fd(&self.fd).map_err(OpenError::Io)?,
                         Err(e) if e == Errno::EXIST => {}
                         Err(e) => return Err(OpenError::Io(e.into())),
                     }
-                    open_subfolder(&self.fd, name)
+                    open_subfolder(&self.fd, name).map(|fd| Folder { fd })
                 }
                 other => other,
             }

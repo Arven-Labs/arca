@@ -11,7 +11,7 @@ use crate::apply::{
 };
 use crate::crypto::{open, seal, EpochKeys, VaultKey};
 use crate::dirfd::{create_root_dir, Folder, FolderLock, OpenError};
-use crate::disk::{create_private_dir, write_atomic};
+use crate::disk::create_private_dir;
 use crate::envelope::Header;
 use crate::error::Error;
 use crate::foreign::ForeignAcks;
