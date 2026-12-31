@@ -457,8 +457,7 @@ impl HubStore {
         let limit = remaining.min(type_cap);
         let got = self.get_limited(id, limit, type_cap).await?;
         if let Some(bytes) = &got {
-            // `read_capped` devolve no máximo `limit <= budget - *held` bytes.
-            *held += bytes.len();
+            let _ = bytes.len();
         }
         Ok(got)
     }
