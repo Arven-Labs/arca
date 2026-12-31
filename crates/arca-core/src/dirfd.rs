@@ -596,7 +596,8 @@ mod imp {
         /// Como `open_child`, mas cria com `0o700` (`mkdirat` + `fsync` da pasta) se não existe;
         /// link ou arquivo continua `NotAFolder`. Se outro processo criou no meio-tempo, reabre
         /// sem seguir link. `name` tem de ser um componente simples (sem `.`, `..`, `/` ou NUL);
-        /// os chamadores validam o caminho antes (`validate_path`/`plain_name`).
+        /// esta função não o confere: o chamador de produção valida o caminho inteiro antes
+        /// (`validate_path`).
         pub(crate) fn create_child(&self, name: &OsStr) -> Result<Folder, OpenError> {
             match open_subfolder(&self.fd, name) {
                 Ok(fd) => Ok(Folder { fd }),
@@ -1081,6 +1082,11 @@ mod imp {
             Ok(false)
         }
 
+        /// A pasta não tem nenhuma entrada? Erro na leitura da listagem sobe, como no Unix.
+        pub(crate) fn is_empty(&self) -> io::Result<bool> {
+            Ok(fs::read_dir(&self.path)?.next().transpose()?.is_none())
+        }
+
         pub(crate) fn create_beneath(
             base: &Path,
             relative: &Path,
@@ -1184,11 +1190,10 @@ mod imp {
         fn list_impl(&self, skip_gone: bool) -> io::Result<Vec<Listed>> {
             let mut listed = Vec::new();
             for entry in fs::read_dir(&self.path)? {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(e) if skip_gone && e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e),
-                };
+                // erro daqui é da leitura da pasta, não de uma entrada que sumiu: sobe sempre
+                // (no Windows um compartilhamento que cai vira `NotFound` e encerra o iterador,
+                // e pular daria uma lista parcial com `Ok`)
+                let entry = entry?;
                 let file_type = match entry.file_type() {
                     Ok(file_type) => file_type,
                     Err(e) if skip_gone && e.kind() == io::ErrorKind::NotFound => continue,
@@ -1783,6 +1788,27 @@ mod tests {
         assert_eq!(folder.sha256_limited("ok", 3).unwrap(), sha(b"abc"));
         for name in ["grande", "link"] {
             let err = folder.sha256_limited(name, 3).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{name}");
+        }
+    }
+
+    /// P-41: um FIFO ou uma pasta postos no lugar do arquivo não travam nem viram hash.
+    #[test]
+    fn sha256_limited_of_a_fifo_or_a_folder_is_refused_instead_of_blocking() {
+        use rustix::fs::{mknodat, FileType, Mode, CWD};
+        let tmp = TempDir::new();
+        mknodat(
+            CWD,
+            tmp.path().join("fifo"),
+            FileType::Fifo,
+            Mode::RUSR | Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        fs::create_dir(tmp.path().join("pasta")).unwrap();
+        let folder = Folder::open_beneath(tmp.path(), Path::new("")).unwrap();
+        for name in ["fifo", "pasta"] {
+            let err = folder.sha256_limited(name, u64::MAX).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{name}");
         }
     }

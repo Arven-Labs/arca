@@ -359,8 +359,53 @@ mod tests {
         );
     }
 
-    /// P-41: raiz que ainda não existe é lista vazia (não erro), como o `fs::read_dir` antigo
-    /// tratava; vale nos dois ramos do `Folder` (no não-Unix, `open_beneath` confere a base).
+    /// P-41: a cópia que some entre a listagem e a leitura é pulada, e a vizinha que some entre
+    /// o `readdir` e o `statat` não derruba a listagem.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_vanishes_during_the_listing_does_not_fail_it() {
+        let tmp = TempDir::new();
+        let secret = tmp.path().join("secret");
+        let file = put(&secret, b"token-velho");
+        fs::write(secret.join("vizinho"), b"x").unwrap();
+        {
+            let gone = secret.join("vizinho");
+            crate::dirfd::probe::set_list_entry_hook(Some(Box::new(move |name| {
+                if name == std::ffi::OsStr::new("vizinho") {
+                    let _ = fs::remove_file(&gone);
+                }
+            })));
+            let listed = list(&[(Class::Secret, secret.clone())]);
+            crate::dirfd::probe::set_list_entry_hook(None);
+            assert_eq!(listed.unwrap().len(), 1);
+            assert!(!secret.join("vizinho").exists());
+        }
+        let hook_file = file.clone();
+        let _hook = crate::apply::install_hash_pre_open_hook(move || {
+            fs::remove_file(&hook_file).unwrap();
+        });
+        assert_eq!(list(&[(Class::Secret, secret)]).unwrap(), vec![]);
+        assert!(!file.exists());
+    }
+
+    /// P-41: original acima do teto da arca entra como editado, sem ser lido.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_file_above_the_size_cap_is_edited_and_never_read() {
+        let tmp = TempDir::new();
+        let secret = tmp.path().join("secret");
+        let file = put(&secret, b"token-velho");
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        let listed = list(&[(Class::Secret, secret)]).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].edited);
+    }
+
+    /// P-41: raiz que ainda não existe é lista vazia (não erro). No Linux é caracterização; o
+    /// ramo não-Unix (`open_beneath` confere a base) não é compilado pelo CI.
     #[test]
     fn list_of_a_missing_root_is_empty() {
         let tmp = TempDir::new();

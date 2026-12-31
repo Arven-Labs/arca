@@ -120,7 +120,8 @@ pub(crate) fn old_name(n: usize) -> String {
 
 /// Como `sha_in`, para quem precisa do teto de bytes conferido no descritor aberto (P-41):
 /// `None` se `name` não existe em `folder`; `LocalChanges` se é link, pasta, FIFO ou arquivo
-/// maior que `max` (ou que cresce depois da conferência); senão o `sha256` do conteúdo.
+/// maior que `max` (ou que cresce depois da conferência); senão o `sha256` do conteúdo. Fora do
+/// Unix a troca por link entre a conferência e a abertura não é barrada (`sha256_limited`).
 pub(crate) fn sha_in_limited(
     folder: &Folder,
     name: &str,
