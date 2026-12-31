@@ -449,7 +449,7 @@ impl HubStore {
         held: &mut usize,
         budget: usize,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        if *held >= budget {
+        if *held > budget {
             return Err(unavailable(io::ErrorKind::OutOfMemory));
         }
         let remaining = (budget - *held) as u64;
