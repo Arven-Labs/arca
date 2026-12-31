@@ -1034,10 +1034,13 @@ impl<S: BlobStore + Sync> Engine<S> {
     /// menor que a da chave vão para `<estado>.seen` (até 65.536; cheio, para de anotar) e os
     /// anotados não são baixados de novo. A rodada que aborta depois de ler algum manifest (recusa
     /// ou outro erro da origem, `put` do destino) **também anota** o que já tinha lido (P-56), e
-    /// devolve o mesmo erro; os ids aí anotados não saem em relatório nenhum. Não anotam no
-    /// `.seen`: a rodada cancelada (o future solto) e o `Engine` sem `with_state`. Na rodada `Ok`
-    /// que falha ao ler ou gravar a pendência, o `.seen` é gravado antes de o erro sair. Falha ao
-    /// gravar o arquivo é ignorada. Manifest forjado, malformado e de época mais nova não entram.
+    /// devolve o mesmo erro; os ids aí anotados não saem em relatório nenhum. A rodada cancelada
+    /// depois de chamar a gravação (o future solto) ainda termina essa gravação: o
+    /// `spawn_blocking` não é cancelado e segura a guarda da trava do estado até acabar (P-56
+    /// (6)); o que não chegou a chamar a gravação não é anotado. Não anota no `.seen` o `Engine`
+    /// sem `with_state`. Na rodada `Ok` que falha ao ler ou gravar a pendência, o `.seen` é
+    /// gravado antes de o erro sair. Falha ao gravar o arquivo é ignorada. Manifest forjado,
+    /// malformado e de época mais nova não entram.
     ///
     /// **Época mais nova já anotada no `.foreign` (P-56 (2)):** o `pull` lê o `<estado>.foreign`
     /// (com `with_state`; sem ele, a memória deste `Engine`) antes da rodada e pula, nas duas
@@ -2380,9 +2383,9 @@ impl<S: BlobStore + Sync> Engine<S> {
     /// que a pegam, cria a pasta e o `<estado>.lock` se faltarem; a trava fica presa até o
     /// apagamento acabar, mesmo que a chamada seja cancelada. **Fora do Unix não há trava** (nunca
     /// dá `Busy`, não cria o `.lock`) e a pasta é acessada por caminho: só a idade protege. A
-    /// trava também não cobre quem grava sem ela (`DeviceState::save` é público, e uma operação
-    /// cancelada (`pull`, `snapshot`, `merge`, `apply`, `acknowledge_foreign`...) ainda pode estar
-    /// gravando): esses temporários vivos só a idade protege.
+    /// trava também não cobre quem grava sem ela (`DeviceState::save` é público; uma chamada de
+    /// `pull`, `snapshot`, `merge`, `apply` ou `acknowledge_foreign` cancelada segura a trava até a
+    /// gravação em andamento terminar, P-56 (6)): esses temporários vivos só a idade protege.
     ///
     /// `Io(InvalidInput)`, sem tocar em nada, se o caminho do estado não nomeia um arquivo (`""`,
     /// `/`, `..`) ou se o nome do arquivo é ele mesmo um `.tmp-<16 hex>`: a varredura o apagaria,
@@ -2629,11 +2632,13 @@ where
     T: Send + 'static,
     F: FnOnce(&Path) -> Result<T, EngineError> + Send + 'static,
 {
-    let _ = lock;
+    let guard = lock.clone();
     run(move || {
         #[cfg(test)]
         run_state_write_hooks(&path, StateWriteStage::BeforeSave);
         let result = f(&path);
+        // a guarda só sai depois da gravação: cancelar a chamada não solta a trava no meio
+        drop(guard);
         #[cfg(test)]
         run_state_write_hooks(&path, StateWriteStage::AfterDrop);
         result
