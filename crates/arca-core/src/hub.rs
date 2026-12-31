@@ -76,7 +76,7 @@ struct Auth {
 /// `get_manifests` é para manifests: um blob só cabe se caberia no saldo; acima do saldo e dentro
 /// do cap do tipo recebe `OutOfMemory` sem leitura além do saldo; acima do cap do tipo,
 /// `InvalidData` (use `get` para blobs).
-pub const MAX_GET_MANIFESTS_BYTES: usize = MAX_MANIFEST_OBJECT_BYTES as usize;
+pub const MAX_GET_MANIFESTS_BYTES: usize = MAX_MANIFEST_OBJECT_BYTES as usize / 2;
 
 /// O hub como um `BlobStore`.
 #[derive(Clone)]
