@@ -147,7 +147,7 @@ fn collect(
     if depth > MAX_DEPTH {
         return Ok(());
     }
-    // a pasta é lida pelo descritor aberto (`Folder::list` não segue link em cada entrada; P-41)
+    // a pasta é lida pelo descritor aberto (`Folder::list_skipping_gone` não segue link; P-41)
     // e a entrada que sumiu entre a listagem e o `statat` é pulada, como antes
     let listed = folder.list_skipping_gone().map_err(io_error)?;
     for entry in listed {
@@ -674,7 +674,58 @@ mod tests {
                 .set_len(MAX_FILE_BYTES + 1)
                 .unwrap();
         });
-        assert_eq!(list(dir), Err(EngineError::LocalChanges));
+        // a recusa vem do tamanho no descritor, antes da leitura: o gancho de leitura não roda
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = reads.clone();
+        crate::dirfd::probe::set_hash_read_hook(Some(Box::new(move || count.set(count.get() + 1))));
+        let listed = list(dir);
+        crate::dirfd::probe::set_hash_read_hook(None);
+        assert_eq!(listed, Err(EngineError::LocalChanges));
+        assert_eq!(reads.get(), 0);
+    }
+
+    /// P-41: entrada que some no meio não derruba a listagem das cópias nem a das pastas fundas.
+    #[cfg(unix)]
+    #[test]
+    fn a_neighbor_that_vanishes_during_the_listing_does_not_fail_it() {
+        let tmp = TempDir::new();
+        let dir = tmp.path();
+        let file = put(dir, "config", "a.toml", "pa", b"original");
+        let mut deep = dir.join("config");
+        for _ in 0..(MAX_DEPTH + 2) {
+            deep.push("d");
+        }
+        create_private_dir(&deep).unwrap();
+        fs::write(deep.join("fundo"), b"y").unwrap();
+        let neighbor = dir.join("config/vizinho");
+        let hook = |gone: PathBuf| -> Box<dyn FnMut(&OsStr)> {
+            Box::new(move |name| {
+                if name == OsStr::new("vizinho") {
+                    let _ = fs::remove_file(&gone);
+                }
+            })
+        };
+
+        fs::write(&neighbor, b"x").unwrap();
+        crate::dirfd::probe::set_list_entry_hook(Some(hook(neighbor.clone())));
+        let listed = list(dir);
+        crate::dirfd::probe::set_list_entry_hook(None);
+        assert_eq!(listed.unwrap().len(), 1);
+        assert!(!neighbor.exists());
+
+        fs::write(&neighbor, b"x").unwrap();
+        crate::dirfd::probe::set_list_entry_hook(Some(hook(neighbor.clone())));
+        let cut = list_too_deep(dir);
+        crate::dirfd::probe::set_list_entry_hook(None);
+        assert_eq!(cut.unwrap().len(), 1);
+        assert!(!neighbor.exists());
+
+        let hook_file = file.clone();
+        let _hook = crate::apply::install_hash_pre_open_hook(move || {
+            fs::remove_file(&hook_file).unwrap();
+        });
+        assert_eq!(list(dir).unwrap(), vec![]);
+        assert!(!file.exists());
     }
 
     #[test]

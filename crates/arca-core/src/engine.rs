@@ -2171,11 +2171,13 @@ impl<S: BlobStore + Sync> Engine<S> {
     /// (P-37): quem não liga `secret` não guarda segredo em texto claro. Quem perdeu tem a
     /// raiz e grava a própria cópia ao aplicar (`conflicts_between`).
     ///
-    /// A conexão entre subpastas e as gravações é ancorada no `Folder` de `dir` (P-41). Limite:
-    /// a validação (`check_conflicts_dir`) e a abertura do próprio `dir` (ou de um ancestral
-    /// dele) ainda são por caminho — inclusive o `create_root_dir` quando `dir` ainda não existe;
-    /// trocar o nome de `dir`/ancestral por um link entre a conferência e `open_conflicts_root`
-    /// não é barrado (o mesmo modelo "mesmo usuário").
+    /// No Unix, a descida pelas subpastas de `dir` e as gravações são ancoradas no `Folder` de
+    /// `dir` (P-41). Limites: a conferência (`check_conflicts_dir`), a criação
+    /// (`create_root_dir`) e a abertura do próprio `dir` são por caminho; quem puder criar ou
+    /// renomear `dir` ou um ancestral dele (o mesmo usuário, ou outro se a pasta-pai for
+    /// gravável por ele, o que não é conferido) pode pôr ali um link ou outra pasta entre elas.
+    /// O dono de `dir` não é conferido, só o modo. Fora do Unix o `Folder` é um caminho, e a
+    /// troca de uma subpasta também não é barrada.
     pub async fn save_conflict_losers(
         &self,
         conflicts: &[Conflict],
@@ -2270,7 +2272,7 @@ impl<S: BlobStore + Sync> Engine<S> {
             }
             #[cfg(all(test, unix))]
             run_conflicts_write_hooks(&conflicts_dir);
-            // passo 2: grava, sempre pelo `Folder` (trocar subpasta por link no meio não
+            // passo 2: grava, sempre pelo `Folder` (no Unix, trocar subpasta por link no meio não
             // redireciona a gravação)
             for (relative, plain) in pending {
                 if root.is_none() {
@@ -2848,7 +2850,7 @@ fn open_loser_parent(
 
 /// Decide se um perdedor precisa ser gravado, sem escrever. `false` se o destino já é um
 /// arquivo (o mesmo perdedor, ou a cópia que a pessoa editou: nunca é tocada). Algo que não é
-/// arquivo no nome do destino é erro; link ou pasta gravável por outros no caminho é recusado.
+/// arquivo no nome do destino é erro. O caminho até `parent` é conferido por `open_loser_parent`.
 fn needs_write_in(parent: &Folder, name: &str) -> Result<bool, EngineError> {
     match parent.stat(name) {
         Ok(entry) if entry.is_file => Ok(false),
@@ -11899,9 +11901,65 @@ mod tests {
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     }
 
-    /// P-41: pasta do `path` criada por outro processo entre a decisão do lote e a gravação
-    /// (passo 2, `create == true`) é conferida do mesmo jeito que uma já existente: gravável por
-    /// grupo/outros ou link vira `UnsafeConflictsDir`, sem gravar fora nem dentro da pasta alheia.
+    /// P-41: pasta criada por outro processo na janela entre o `open_child` e o `mkdirat` do
+    /// `create_child` também é conferida: gravável por grupo ou por outros é recusada.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_appears_while_creating_the_loser_parent_is_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        // o gancho é global: o nome da subpasta é só deste teste
+        for mode in [0o702, 0o720] {
+            let tmp = TempDir::new();
+            let dir = tmp.path().join("conflitos");
+            create_private_dir(&dir.join("secret")).unwrap();
+            let root = Folder::open_beneath(&dir, Path::new("")).unwrap();
+            let raced = dir.join("secret/janela_alheia");
+            let _hook = crate::dirfd::probe::install_create_child_hook(move |name| {
+                if name == OsStr::new("janela_alheia") {
+                    create_private_dir(&raced).unwrap();
+                    fs::set_permissions(&raced, fs::Permissions::from_mode(mode)).unwrap();
+                }
+            });
+            let result = open_loser_parent(&root, "secret/janela_alheia/x.json", true);
+            assert!(
+                matches!(result, Err(EngineError::UnsafeConflictsDir)),
+                "mode={mode:o}"
+            );
+        }
+    }
+
+    /// P-41: `dir` criado gravável por outros por outro processo, depois da decisão do lote, é
+    /// recusado quando é aberto para gravar.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_conflicts_dir_that_appears_writable_by_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let rig = Rig::new();
+        let roots = roots_of(Class::Secret, &rig.dir("logins-vivo"));
+        let dir = rig.tmp.path().join("conflitos");
+        let loser = stored_loser(&rig, Class::Secret, "oauth/x.json", b"segredo").await;
+        let hook_dir = dir.clone();
+        let _hook = install_conflicts_write_hook(move |d| {
+            if d == hook_dir {
+                create_private_dir(&hook_dir).unwrap();
+                fs::set_permissions(&hook_dir, fs::Permissions::from_mode(0o777)).unwrap();
+            }
+        });
+        let result = rig
+            .engine("pc")
+            .save_conflict_losers(
+                &[conflict(Class::Secret, "oauth/x.json", "pa", Some(loser))],
+                &dir,
+                &roots,
+            )
+            .await;
+        assert_eq!(result, Err(EngineError::UnsafeConflictsDir));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    /// P-41: pasta do `path` que aparece entre a decisão do lote e a gravação é conferida do
+    /// mesmo jeito que uma já existente: gravável por grupo/outros ou link vira
+    /// `UnsafeConflictsDir`, sem gravar fora nem dentro da pasta alheia.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_parent_created_by_another_process_before_writing_is_refused() {
@@ -11935,6 +11993,10 @@ mod tests {
                 .await;
             assert_eq!(result, Err(EngineError::UnsafeConflictsDir), "link={link}");
             assert_eq!(fs::read_dir(&outside).unwrap().count(), 0, "link={link}");
+            if !link {
+                let inside = fs::read_dir(dir.join("secret/oauth")).unwrap().count();
+                assert_eq!(inside, 0);
+            }
         }
     }
 

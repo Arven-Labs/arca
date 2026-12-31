@@ -2,6 +2,17 @@
 
 Mais recente no topo.
 
+### 2026-12-31 — Sessão 282 (individual, P-41: continuação do #1127, que não compilava fora do Unix; arca#1141)
+
+- **Pedido:** o dono mandou assumir o #1127 e reaplicar as correções da releitura. Outra sessão (OpenCode) mesclou o #1127 (`33645b3`) antes de elas entrarem, e elas foram para este PR.
+- **Feito:** `dirfd.rs` (imp não-Unix): `Folder::is_empty` acrescentado e o erro do iterador do `read_dir` passa a subir; testes novos e reforçados em `engine.rs`, `kept.rs`, `losers.rs` e `dirfd.rs`; docstrings corrigidas (inclusive o limite de `save_conflict_losers`, que alcança outro usuário se a pasta-pai for gravável por ele).
+- **Medição:** com os `cfg` do `dirfd.rs` trocados no Linux, o #1128 reproduziu o `E0599` sobre o código do #1127; o #1142, já com a correção, passou no `msrv` (`cargo check`). Os outros jobs do #1142 caíram por artefato da troca.
+- **Testes:** são caracterização e reforço; **não houve rodada vermelha** (o código de produção do Unix não muda). A prova é a mutação.
+- **Revisão:** `security-auditor` e `adversarial-reviewer` em `a205b5d`: sem crítico, alto ou médio; o adversarial apontou 3 importantes (o teto de `kept.rs` sem teste, a medição parcial e o registro). Aplicados em `c2b4eec` (teste novo de arquivo que cresce após a listagem, contador de abertura, docstrings) e neste registro. O delta não voltou aos revisores: é teste e docstring.
+- **Mutações** (base `c2b4eec`, CI verde; PRs #1143–#1156 fechados): 13 caíram só nos testes previstos (`rust / Test`): tira o tipo no `sha256_limited` (m01), `size / 2 > max` (m02b), `list` no lugar de `list_skipping_gone` em `kept` e nos dois pontos de `losers` (m03–m05), `NotFound` vira `LocalChanges` (m06), teto de `kept` em `u64::MAX` (m07), ramo do tamanho em `kept` (m08), sem conferir `writable_by_others` após `create_child` e em `open_conflicts_root` (m09, m10), máscara `0o020` e `0o002` (m11, m12), `list_impl(false)` (m13). A m02 (#1144) caiu no `Format`, sem teste, e não conta.
+- **Não verificado:** alvo Windows ou macOS; a mudança do imp não-Unix não tem teste; nada compilado na VM (só `cargo fmt --check`).
+- **Próximo:** no P-41 resta a decisão sobre o modelo "mesmo usuário"; por decidir, um `cargo check` não-Unix no CI (não li o custo).
+
 ### 2026-12-31 — Sessão 281 (individual, P-41: perdedores/kept e `save_conflict_losers` por descritor com teto no fd; arca#1127)
 
 - **Pedido:** o dono aprovou a recomendação da abertura: fechar o resíduo do P-41 ("mesma classe, menores") — `save_conflict_losers`, `list` de perdedores e `kept` lendo por descritor com teto no fd, fora de `hub.rs` e sem tocar no #1105/mutações —, em sessão individual, com rodada vermelha, revisores e mutações.
