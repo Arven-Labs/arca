@@ -463,7 +463,7 @@ mod imp {
                 let Component::Normal(name) = part else {
                     return Err(OpenError::NotAFolder);
                 };
-                fd = match openat(&fd, *name, WALK.union(OFlags::NOFOLLOW), Mode::empty()) {
+                fd = match openat(&fd, *name, WALK, Mode::empty()) {
                     Ok(next) => next,
                     Err(e) if e == Errno::LOOP || e == Errno::NOTDIR => {
                         return Err(OpenError::NotAFolder)
