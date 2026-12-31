@@ -2636,7 +2636,8 @@ where
     T: Send + 'static,
     F: FnOnce(&Path) -> Result<T, EngineError> + Send + 'static,
 {
-    let guard = lock.clone();
+    let _ = lock;
+    let guard: Option<Arc<FolderLock>> = None;
     run(move || {
         #[cfg(test)]
         run_state_write_hooks(&path, StateWriteStage::BeforeSave);
