@@ -131,7 +131,7 @@ pub(crate) fn sha_in_limited(
     run_hash_pre_open_hook();
     match folder.sha256_limited(name, max) {
         Ok(sha) => Ok(Some(sha)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(EngineError::LocalChanges),
         Err(e) if e.kind() == io::ErrorKind::InvalidInput => Err(EngineError::LocalChanges),
         Err(e) => Err(EngineError::Io(e.kind())),
     }
