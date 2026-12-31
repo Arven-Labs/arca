@@ -3205,7 +3205,7 @@ fn mark_committed(
             .iter()
             .find(|d| d.root == *root)
             .map(|d| d.missing.clone())
-            .unwrap_or_default();
+            .ok_or(EngineError::CorruptJournal)?;
         let mut journal = Journal::open(root, planned)
             .with_dirs(missing)
             .in_apply(group);
@@ -8571,9 +8571,10 @@ mod tests {
                 }
             })
             .collect();
-        for root in &roots {
+        for (i, root) in roots.iter().enumerate() {
+            let dir = if i == 0 { "novo-vault" } else { "novo-config" };
             let to = FileEntry {
-                path: "novo/b.md".to_string(),
+                path: format!("{dir}/b.md"),
                 class: Class::Vault,
                 blob: Hash32([0u8; 32]),
                 size: 1,
@@ -8582,7 +8583,7 @@ mod tests {
             items.push(Item {
                 kind: Kind::Create,
                 root: root.clone(),
-                dest: root.join("novo/b.md"),
+                dest: root.join(dir).join("b.md"),
                 from: None,
                 to: Some(to),
             });
@@ -8597,8 +8598,8 @@ mod tests {
         assert_eq!(before[0].phase, Phase::Committed);
         assert_eq!(before[1].phase, Phase::Open);
         assert_eq!(before[0].peers, Some(2));
-        assert_eq!(before[0].dirs, vec!["novo"]);
-        assert_eq!(before[1].dirs, vec!["novo"]);
+        assert_eq!(before[0].dirs, vec!["novo-vault"]);
+        assert_eq!(before[1].dirs, vec!["novo-config"]);
 
         demote_committed(&roots);
         // só a fase muda: entradas, id do `apply`, número de raízes e pastas ficam como estavam,
@@ -8612,17 +8613,16 @@ mod tests {
             .collect();
         let after: Vec<Journal> = roots.iter().map(load).collect();
         assert_eq!(after, expected);
-        assert!(after.iter().all(|j| j.dirs == vec!["novo"]));
+        assert_eq!(after[0].dirs, vec!["novo-vault"]);
+        assert_eq!(after[1].dirs, vec!["novo-config"]);
 
         // ponta a ponta do resíduo: uma queda no meio do desfazer (sem o undo em memória) e a
         // recuperação `open` remove as pastas vazias que o `apply` criou nas duas raízes
-        for root in &roots {
-            fs::create_dir(root.join("novo")).unwrap();
-        }
+        fs::create_dir(roots[0].join("novo-vault")).unwrap();
+        fs::create_dir(roots[1].join("novo-config")).unwrap();
         recover_all(&roots).unwrap();
-        for root in &roots {
-            assert!(!root.join("novo").exists(), "sobrou novo em {root:?}");
-        }
+        assert!(!roots[0].join("novo-vault").exists());
+        assert!(!roots[1].join("novo-config").exists());
     }
 
     /// P-46 6: a fiação do `apply` — `mark_committed` grava `committed` no vault e no config e
