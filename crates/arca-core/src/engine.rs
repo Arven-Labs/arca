@@ -8625,6 +8625,45 @@ mod tests {
         assert!(!roots[1].join("novo-config").exists());
     }
 
+    /// O `mark_committed` recebe de `open_journals` um `JournalDirs` por raiz; sem a entrada, falha
+    /// fechado antes de gravar em vez de regravar o diário sem `dirs` (P-46 6).
+    #[tokio::test]
+    async fn mark_committed_without_journal_dirs_for_a_root_fails_closed() {
+        let h = hist().await;
+        let config = h.rig.tmp.path().join("config");
+        copy_dir(&h.target, &config);
+        let roots = vec![h.target.clone(), config.clone()];
+        let items: Vec<Item> = roots
+            .iter()
+            .map(|root| {
+                let entry = |data: &[u8]| FileEntry {
+                    path: "a.md".to_string(),
+                    class: Class::Vault,
+                    blob: Hash32([0u8; 32]),
+                    size: data.len() as u64,
+                    sha256: sha(data),
+                };
+                Item {
+                    kind: Kind::Update,
+                    root: root.clone(),
+                    dest: root.join("a.md"),
+                    from: Some(entry(b"1")),
+                    to: Some(entry(b"2")),
+                }
+            })
+            .collect();
+        let (planned, _) = plan(items).unwrap();
+        let group = ApplyGroup::new(roots.len()).unwrap();
+        open_journals(&roots, &planned, &group, &mut Vec::new()).unwrap();
+        assert_eq!(
+            mark_committed(&roots, &planned, &group, &[]),
+            Err(EngineError::CorruptJournal)
+        );
+        for root in &roots {
+            assert_eq!(Journal::load(root).unwrap().unwrap().phase, Phase::Open);
+        }
+    }
+
     /// P-46 6: a fiação do `apply` — `mark_committed` grava `committed` no vault e no config e
     /// falha no secret; **antes** de `rollback`/`undo_all`, `demote_committed` tem de voltar as
     /// duas raízes já marcadas para `open` (o gancho de rollback lê as fases nesse instante).
