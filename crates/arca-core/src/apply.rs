@@ -9,7 +9,7 @@
 //!    esperado, relê o novo (`.arca-new-<n>`) para provar que ainda é o do manifest e o põe no
 //!    lugar. Qualquer falha desfaz o diário (`Undo`) ao contrário.
 
-use crate::dirfd::{remove_dir_beneath, Folder, FolderLock, OpenError};
+use crate::dirfd::{remove_dir_beneath, remove_root_dir, Folder, FolderLock, OpenError};
 use crate::disk::create_private_dir;
 use crate::engine::EngineError;
 use crate::manifest::{FileEntry, Hash32};
@@ -485,29 +485,34 @@ pub(crate) fn is_temp_name(name: &str) -> bool {
     hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Remove a pasta vazia `path`, criada pelo `apply`, sem seguir link em nenhum componente de
-/// `created` no Unix (fora dele `remove_dir_beneath` remove por caminho, como antes): sobe até
-/// a pasta mais alta da corrente que também está em `created` (nunca `/`) e abre o primeiro
-/// ancestral fora dela (a base, que pode ter link no caminho, escolhido por quem configurou a
-/// raiz); o resto desce com `remove_dir_beneath`, com `O_NOFOLLOW` nos componentes criados
-/// (P-45: um ancestral trocado por link faz a pasta ficar, não apaga fora). Erros são ignorados:
-/// pasta que a pessoa encheu, sumiu ou trocaram por link continua onde está. Limite: grafias
-/// misturadas do mesmo ancestral (absoluto contra relativo, `./`) não são reconhecidas como
-/// iguais, como em `check_disjoint`.
+/// Remove a pasta vazia `path`, criada pelo `apply` ou pelo `restore`, sem seguir link em
+/// nenhum componente de `created` no Unix (fora dele `remove_dir_beneath` remove por caminho,
+/// como antes): sobe por todos os ancestrais de `path` que também estão em `created` (inclusive
+/// com buraco na corrente, ex.: corrida entre `mkdirat` e o próximo componente; nunca `/`) e
+/// abre o primeiro ancestral fora dela (a base, que pode ter link no caminho, escolhido por quem
+/// configurou a raiz); o resto desce com `remove_dir_beneath`, com `O_NOFOLLOW` em todos os
+/// componentes do relativo, ou com `remove_root_dir` quando não há ancestral criado acima (P-45:
+/// um ancestral trocado por link faz a pasta ficar, não apaga fora). Erros são ignorados: pasta
+/// que a pessoa encheu, sumiu ou trocaram por link continua onde está. Limites: a comparação é
+/// lexical, então alias de symlink do mesmo ancestral (`/link`→`/real`) não são reconhecidos; no
+/// `apply` grafias misturadas (absoluto contra relativo, `./`) também não (o `restore` grava
+/// `created` em caminho absoluto); nos demais Unix `remove_root_dir` remove por caminho.
 pub(crate) fn remove_created_dir(path: &Path, created: &[PathBuf]) {
     if path.as_os_str().is_empty() {
         return;
     }
     let mut top = path;
-    while let Some(parent) = top
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty() && *p != Path::new("/"))
+    let mut ancestor = path.parent();
+    while let Some(parent) = ancestor.filter(|p| !p.as_os_str().is_empty() && *p != Path::new("/"))
     {
         if created.iter().any(|c| c.as_path() == parent) {
             top = parent;
-        } else {
-            break;
         }
+        ancestor = parent.parent();
+    }
+    if top == path && path.file_name().is_some() {
+        let _ = remove_root_dir(path);
+        return;
     }
     let Some(base) = top.parent() else { return };
     let relative = if base.as_os_str().is_empty() {
@@ -530,6 +535,17 @@ pub(crate) fn remove_created_dir(path: &Path, created: &[PathBuf]) {
 /// foi recriado no meio-tempo, ou a pasta não deixa) **nunca sobrescreve nada**: fica onde
 /// está (`.arca-old-<n>`) e o caminho dele é devolvido.
 pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
+    undo_all_with(log, &|root| Folder::open_beneath(root, Path::new("")).ok())
+}
+
+/// Como `undo_all`, mas cada raiz é reaberta pelo `Folder` que `open_root` devolver: o
+/// `restore` passa o descritor aberto e travado antes de gravar (P-45/C1), então trocar um
+/// ancestral criado por link não redireciona o desfazer. `None` em erro: os passos daquela
+/// raiz ficam onde estão, como quando `open_parent` falhava.
+pub(crate) fn undo_all_with(
+    log: Vec<Undo>,
+    open_root: &dyn Fn(&Path) -> Option<Folder>,
+) -> Vec<PathBuf> {
     let mut kept = Vec::new();
     // as pastas criadas que o log conhece: a descida da raiz e dos ancestrais do `stage` para
     // no primeiro ancestral fora deste conjunto (P-45); as de dentro da raiz não entram (têm o
@@ -546,8 +562,12 @@ pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
     for step in log.into_iter().rev() {
         match step {
             Undo::RemoveFile { root, path } => {
-                if let (Ok(Some(folder)), Ok(name)) = (open_parent(&root, &path), name_of(&path)) {
-                    let _ = folder.unlink(name);
+                if let Some(root_folder) = open_root(&root) {
+                    if let (Ok(Some(folder)), Ok(name)) =
+                        (open_parent_in(&root_folder, &root, &path), name_of(&path))
+                    {
+                        let _ = folder.unlink(name);
+                    }
                 }
             }
             Undo::RemoveDir { root, path } => {
@@ -557,10 +577,12 @@ pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
                 // `remove_created_dir` (`path` é montado a partir de `root` por
                 // `stage`/`place_into`).
                 if path != root && path.starts_with(&root) {
-                    if let (Ok(Some(folder)), Ok(name)) =
-                        (open_parent(&root, &path), name_of(&path))
-                    {
-                        let _ = folder.rmdir(name);
+                    if let Some(root_folder) = open_root(&root) {
+                        if let (Ok(Some(folder)), Ok(name)) =
+                            (open_parent_in(&root_folder, &root, &path), name_of(&path))
+                        {
+                            let _ = folder.rmdir(name);
+                        }
                     }
                 } else {
                     remove_created_dir(&path, &created);
@@ -569,21 +591,30 @@ pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
             Undo::RenameBack { root, aside, orig } => {
                 // `link` falha se `orig` existe; `rename` o sobrescreveria. Se a pasta não abre
                 // sem link, o original fica de lado e é devolvido em `kept`.
-                let restored = match (open_parent(&root, &orig), name_of(&aside), name_of(&orig)) {
-                    (Ok(Some(folder)), Ok(aside_name), Ok(orig_name)) => {
-                        match folder.link(aside_name, orig_name) {
-                            Ok(()) => {
-                                let _ = folder.unlink(aside_name);
-                                true
+                let restored = match open_root(&root) {
+                    Some(root_folder) => {
+                        match (
+                            open_parent_in(&root_folder, &root, &orig),
+                            name_of(&aside),
+                            name_of(&orig),
+                        ) {
+                            (Ok(Some(folder)), Ok(aside_name), Ok(orig_name)) => {
+                                match folder.link(aside_name, orig_name) {
+                                    Ok(()) => {
+                                        let _ = folder.unlink(aside_name);
+                                        true
+                                    }
+                                    Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                                        absent_in(&folder, orig_name).is_ok()
+                                            && folder.rename(aside_name, orig_name).is_ok()
+                                    }
+                                    Err(_) => false,
+                                }
                             }
-                            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                                absent_in(&folder, orig_name).is_ok()
-                                    && folder.rename(aside_name, orig_name).is_ok()
-                            }
-                            Err(_) => false,
+                            _ => false,
                         }
                     }
-                    _ => false,
+                    None => false,
                 };
                 if !restored {
                     kept.push(aside);
@@ -592,6 +623,30 @@ pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
         }
     }
     kept
+}
+
+/// Como `open_parent`, mas relativo ao `Folder` já aberto da raiz (sem reabrir o caminho da
+/// raiz, que poderia ter um ancestral criado trocado por link).
+fn open_parent_in(
+    root_folder: &Folder,
+    root: &Path,
+    dest: &Path,
+) -> Result<Option<Folder>, EngineError> {
+    let relative = dest
+        .strip_prefix(root)
+        .map_err(|_| EngineError::Io(io::ErrorKind::InvalidInput))?;
+    let parent = relative
+        .parent()
+        .ok_or(EngineError::Io(io::ErrorKind::InvalidInput))?;
+    match root_folder.open_relative(parent) {
+        Ok(folder) => Ok(Some(folder)),
+        Err(OpenError::NotAFolder) => Err(EngineError::LocalChanges),
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotADirectory => {
+            Err(EngineError::LocalChanges)
+        }
+        Err(OpenError::Io(e)) => Err(io_error(e)),
+    }
 }
 
 #[cfg(test)]
@@ -1053,6 +1108,31 @@ mod tests {
             !vault.exists() && !config.exists() && !shared.exists(),
             "sobras do desfazer"
         );
+    }
+
+    /// P-45 (B): uma corrente de `created` com buraco (um ancestral conhecido acima de um pai
+    /// que não está na lista, como numa corrida) não pode fazer `remove_created_dir` reabrir o
+    /// ancestral criado por caminho e apagar a pasta do outro lado do link.
+    #[cfg(unix)]
+    #[test]
+    fn remove_created_dir_with_a_gap_does_not_follow_a_created_ancestor_link() {
+        let dir = TempDir::new();
+        let a = dir.path().join("a");
+        let path = a.join("b/c/d");
+        fs::create_dir_all(&path).unwrap();
+        let real = dir.path().join("a-real");
+        fs::rename(&a, &real).unwrap();
+        let outside = TempDir::new();
+        fs::create_dir_all(outside.path().join("b/c/d")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &a).unwrap();
+        assert!(fs::symlink_metadata(&a).unwrap().file_type().is_symlink());
+        assert!(real.join("b/c/d").is_dir() && outside.path().join("b/c/d").is_dir());
+        remove_created_dir(&path, &[a.clone(), path.clone()]);
+        assert!(
+            outside.path().join("b/c/d").is_dir(),
+            "apagou fora pelo buraco da corrente"
+        );
+        assert!(fs::symlink_metadata(&a).unwrap().file_type().is_symlink());
     }
 
     /// O caminho normal continua removendo as pastas criadas dentro da raiz e a raiz com os

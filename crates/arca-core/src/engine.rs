@@ -7,10 +7,10 @@ pub use verify::{RestoreCheck, VerifyMode, VerifyReport};
 
 use crate::apply::{
     commit, finish, is_reserved_name, is_temp_name, lock_roots, missing_dirs, name_of, plan,
-    remove_created_dir, stage, undo_all, Item, Kind, Planned, Undo,
+    remove_created_dir, stage, undo_all, undo_all_with, Item, Kind, Planned, Undo,
 };
 use crate::crypto::{open, seal, EpochKeys, VaultKey};
-use crate::dirfd::{create_root_dir, remove_root_dir, Folder, FolderLock, OpenError};
+use crate::dirfd::{create_root_dir, Folder, FolderLock, OpenError};
 use crate::disk::{create_private_dir, write_atomic};
 use crate::envelope::Header;
 use crate::error::Error;
@@ -2494,22 +2494,32 @@ impl<S: BlobStore + Sync> Engine<S> {
         let mut created = Created::default();
         // as travas só caem no fim desta função, depois do desfazer
         let mut locks: Vec<FolderLock> = Vec::new();
+        let mut root_folders: Vec<(PathBuf, Folder)> = Vec::new();
         let result = async {
-            for (root, existed) in touched {
-                if !existed {
-                    created.roots.push(root.clone());
-                }
+            for (root, _) in touched {
                 let root = root.clone();
-                run(move || create_root_dir(&root).map_err(io_error)).await?;
+                let (made, outcome) = run(move || {
+                    let mut made = Vec::new();
+                    let outcome = create_root_dir(&root, &mut made);
+                    Ok((made, outcome))
+                })
+                .await?;
+                created.dirs.extend(made);
+                outcome.map_err(io_error)?;
             }
             let roots: Vec<PathBuf> = touched.iter().map(|(root, _)| root.clone()).collect();
-            locks = run(move || lock_roots(&roots)).await?;
-            self.write_entries(manifest, enabled, &mut created).await
+            let dirs = created.dirs.clone();
+            let (folders, opened) = run(move || open_and_lock_restore_roots(&roots, &dirs)).await?;
+            root_folders = folders;
+            locks = opened;
+            self.write_entries(manifest, enabled, &mut created, &root_folders)
+                .await
         }
         .await;
         if result.is_err() {
+            let folders = std::mem::take(&mut root_folders);
             let _ = run(move || {
-                undo_restore(created);
+                undo_restore(created, &folders);
                 Ok(())
             })
             .await;
@@ -2523,6 +2533,7 @@ impl<S: BlobStore + Sync> Engine<S> {
         manifest: &Manifest,
         enabled: &[(Class, &Path)],
         created: &mut Created,
+        root_folders: &[(PathBuf, Folder)],
     ) -> Result<Restored, EngineError> {
         let mut files = 0;
         let mut skipped = 0;
@@ -2539,8 +2550,13 @@ impl<S: BlobStore + Sync> Engine<S> {
             }
             let plain = self.plain_blob(entry).await?;
             let dest = safe_join(root, &entry.path)?;
+            let Some((_, folder)) = root_folders.iter().find(|(r, _)| r.as_path() == *root) else {
+                return Err(EngineError::Io(io::ErrorKind::NotFound));
+            };
+            let root_folder = folder.try_clone().map_err(io_error)?;
             let root = root.to_path_buf();
-            let (steps, written) = run(move || Ok(place(&root, &dest, &plain))).await?;
+            let (steps, written) =
+                run(move || Ok(place(&root, &root_folder, &dest, &plain))).await?;
             // as pastas entram na lista mesmo que a gravação tenha falhado
             created.steps.extend(steps);
             written?;
@@ -2815,6 +2831,12 @@ struct Journals {
 fn remove_created_dirs(created: &[PathBuf]) {
     #[cfg(all(test, unix))]
     run_created_dirs_hooks(created);
+    remove_created_dirs_ordered(created);
+}
+
+/// A ordenação e a remoção de `remove_created_dirs`, sem o gancho de teste: usada também pelo
+/// `undo_restore`, que não é um `apply`.
+fn remove_created_dirs_ordered(created: &[PathBuf]) {
     let mut ordered: Vec<&Path> = created.iter().map(PathBuf::as_path).collect();
     ordered.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
     for path in ordered {
@@ -3199,46 +3221,125 @@ fn check_target(root: &Path) -> Result<bool, EngineError> {
 /// protegida de quem a edita: o que não está aqui nunca é apagado.
 #[derive(Default)]
 struct Created {
-    /// Raízes que não existiam.
-    roots: Vec<PathBuf>,
+    /// Pastas que `create_root_dir` criou (a raiz e os ancestrais que faltavam), na ordem em que
+    /// nasceram e em caminho absoluto (P-45 (B)): o desfazer remove só estas, sem seguir link.
+    dirs: Vec<PathBuf>,
     /// Pastas criadas e arquivos gravados dentro das raízes, na ordem em que nasceram (a pasta
     /// antes do que vai nela). Cada passo leva a raiz da classe: o desfazer reabre a pasta-pai
-    /// descendo dela, sem seguir link, e não monta o caminho absoluto (ver `undo_restore` para o
-    /// que acontece quando a pasta-pai não abre).
+    /// a partir do descritor da raiz aberto antes de gravar, sem seguir link, e não monta o
+    /// caminho absoluto (ver `undo_restore` para o que acontece quando a pasta-pai não abre).
     steps: Vec<Undo>,
 }
 
-/// Desfaz uma restauração que falhou: o que há dentro das raízes, do último criado para o
-/// primeiro (`undo_all`: arquivo por `unlink`, pasta por `rmdir`, os dois pela pasta-pai aberta
-/// descendo da raiz sem seguir link), depois as raízes criadas (`remove_root_dir`: abre a
-/// pasta-pai componente a componente e `unlinkat(AT_REMOVEDIR)` no nome da raiz). Só remove
-/// pasta **vazia**: se a pessoa pôs algo dentro, a pasta e o conteúdo ficam.
-///
-/// Se a pasta-pai não abre (sumiu, virou link ou arquivo), o `undo_all` de `apply.rs` não apaga o
-/// arquivo nem a pasta criada dentro da raiz (ficam): a promessa "sem seguir link" vale para
-/// dentro da raiz. A raiz criada sai por `remove_root_dir`, que segue link nos componentes do
-/// caminho da raiz (só remove pasta vazia); as pastas acima da raiz que `create_root_dir` criou
-/// ficam (P-45 (B)). No `apply`, `undo_all` usa `remove_created_dir` (`remove_dir_beneath`, sem
-/// seguir link nos componentes criados) para a raiz e as pastas acima dela registradas por
-/// `stage` (Sessão 272).
-fn undo_restore(created: Created) {
-    let _ = undo_all(created.steps);
-    for root in &created.roots {
-        let _ = remove_root_dir(root);
+/// Abre a raiz de `restore` ancorada nas pastas criadas: se `root` (absoluto) está sob um
+/// ancestral criado `top`, abre `base` (pai de `top`, que já existia e pode ter link no caminho,
+/// escolha de quem configura a raiz) e desce `root` a partir dela sem seguir link nos
+/// componentes criados; sem ancestral criado, abre `root` como antes. Assim uma troca por link
+/// entre `create_root_dir` e a trava falha em vez de abrir outra pasta. No Linux/Android abre
+/// `base` com `O_PATH`; nos demais Unix `Folder::open_anchored` cai em `open_beneath` e exige
+/// leitura em `base`; no não-Unix o `Folder` é só caminho (sem ancoragem).
+fn open_restore_root(root: &Path, created: &[PathBuf]) -> Result<Folder, EngineError> {
+    let root_abs = std::path::absolute(root).map_err(io_error)?;
+    let highest = created
+        .iter()
+        .filter(|c| root_abs.as_path() == c.as_path() || root_abs.starts_with(c.as_path()))
+        .min_by_key(|c| c.components().count());
+    let opened = match highest {
+        Some(top) => {
+            let Some(parent) = top.parent() else {
+                return Err(EngineError::Io(io::ErrorKind::InvalidInput));
+            };
+            let base = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            let relative = root_abs
+                .strip_prefix(base)
+                .map_err(|_| EngineError::Io(io::ErrorKind::InvalidInput))?;
+            Folder::open_anchored(base, relative)
+        }
+        None => Folder::open_beneath(root, Path::new("")),
+    };
+    match opened {
+        Ok(folder) => Ok(folder),
+        Err(OpenError::NotAFolder) => Err(EngineError::LocalChanges),
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotADirectory => {
+            Err(EngineError::LocalChanges)
+        }
+        Err(OpenError::Io(e)) => Err(io_error(e)),
     }
 }
 
-/// Cria as pastas que faltam e grava `plain` em `dest`, tudo por descritor a partir de `root`
-/// (`Folder::create_beneath` e `Folder::write_atomic`, um componente por vez): o caminho
-/// absoluto de `dest` pode passar do `PATH_MAX`, o relativo do manifest não. Devolve o que
-/// desfazer (mesmo se a gravação falhar) e o resultado da gravação.
-fn place(root: &Path, dest: &Path, plain: &[u8]) -> (Vec<Undo>, Result<(), EngineError>) {
+/// As raízes abertas (`Folder`) e as travas das raízes da restauração.
+type OpenedRoots = (Vec<(PathBuf, Folder)>, Vec<FolderLock>);
+
+/// Abre e trava as raízes da restauração, guardando o `Folder` aberto de cada uma para gravar e
+/// desfazer por ele (P-45/C1). Ordena os caminhos como `lock_roots` para a ordem das travas.
+fn open_and_lock_restore_roots(
+    roots: &[PathBuf],
+    created: &[PathBuf],
+) -> Result<OpenedRoots, EngineError> {
+    let mut sorted: Vec<PathBuf> = roots.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    let mut folders = Vec::with_capacity(sorted.len());
+    let mut locks = Vec::with_capacity(sorted.len());
+    for root in sorted {
+        let folder = open_restore_root(&root, created)?;
+        match folder.lock() {
+            Ok(lock) => {
+                locks.push(lock);
+                folders.push((root, folder));
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(EngineError::Busy),
+            Err(e) => return Err(io_error(e)),
+        }
+    }
+    Ok((folders, locks))
+}
+
+/// Desfaz uma restauração que falhou: o que há dentro das raízes, do último criado para o
+/// primeiro (`undo_all_with`: arquivo por `unlink`, pasta por `rmdir`, os dois pela pasta-pai
+/// aberta a partir do `Folder` da raiz aberto antes de gravar, sem seguir link no Unix; no
+/// não-Unix o `Folder` é só caminho), depois as pastas que `create_root_dir` criou (a raiz e os
+/// ancestrais que faltavam), da mais funda para a mais rasa, por `remove_created_dir` (sem
+/// seguir link nos componentes criados, como no `apply`; P-45 (B)). Só remove pasta **vazia**:
+/// se a pessoa pôs algo dentro, a pasta e o conteúdo ficam.
+///
+/// Se a pasta-pai não abre (sumiu, virou link ou arquivo), `undo_all_with` não apaga o arquivo
+/// nem a pasta criada dentro da raiz (ficam): a promessa "sem seguir link" vale para dentro da
+/// raiz. Um ancestral criado e trocado por link faz a pasta criada ficar, não apaga fora; a
+/// base (o primeiro ancestral que já existia) pode ter link no caminho (escolha de quem
+/// configurou a raiz). Uma pasta que já existia não é registrada e nunca é removida.
+fn undo_restore(created: Created, root_folders: &[(PathBuf, Folder)]) {
+    let open_root = |root: &Path| -> Option<Folder> {
+        root_folders
+            .iter()
+            .find(|(r, _)| r.as_path() == root)
+            .and_then(|(_, folder)| folder.try_clone().ok())
+    };
+    let _ = undo_all_with(created.steps, &open_root);
+    remove_created_dirs_ordered(&created.dirs);
+}
+
+/// Cria as pastas que faltam e grava `plain` em `dest`, tudo por descritor a partir do `Folder`
+/// da raiz já aberto (`create_beneath_under` e `Folder::write_atomic`, um componente por vez):
+/// o caminho absoluto de `dest` pode passar do `PATH_MAX`, o relativo do manifest não. Devolve o
+/// que desfazer (mesmo se a gravação falhar) e o resultado da gravação.
+fn place(
+    root: &Path,
+    root_folder: &Folder,
+    dest: &Path,
+    plain: &[u8],
+) -> (Vec<Undo>, Result<(), EngineError>) {
     let mut steps = Vec::new();
-    let result = place_into(root, dest, plain, &mut steps);
+    let result = place_into(root_folder, root, dest, plain, &mut steps);
     (steps, result)
 }
 
 fn place_into(
+    root_folder: &Folder,
     root: &Path,
     dest: &Path,
     plain: &[u8],
@@ -3252,7 +3353,7 @@ fn place_into(
         .ok_or_else(invalid)?;
     let name = name_of(dest)?;
     let mut new_dirs = Vec::new();
-    let folder = Folder::create_beneath(root, parent, &mut new_dirs);
+    let folder = root_folder.create_beneath_under(root, parent, &mut new_dirs);
     // cada pasta entra no desfazer mesmo que uma seguinte falhe
     steps.extend(new_dirs.into_iter().map(|path| Undo::RemoveDir {
         root: root.to_path_buf(),
@@ -5174,6 +5275,8 @@ mod tests {
         script: std::sync::Arc<std::sync::Mutex<LagScript>>,
     }
 
+    type OnGetHook = ([u8; 32], Box<dyn FnOnce() + Send>);
+
     #[derive(Default)]
     struct LagScript {
         hidden: Vec<[u8; 32]>,
@@ -5185,6 +5288,11 @@ mod tests {
         /// Na primeira leitura de um blob, grava este arquivo (a pessoa mexendo na pasta durante
         /// uma restauração). Só roda uma vez.
         drop_in: Option<(PathBuf, Vec<u8>)>,
+        /// Roda uma vez quando o `get` do blob em `failing` vai falhar, antes de devolver o
+        /// erro: o teste simula uma troca na pasta criada nesse meio-tempo.
+        on_failing_get: Option<Box<dyn FnOnce() + Send>>,
+        /// Roda uma vez no `get` bem-sucedido do blob `id`, antes de devolver os bytes.
+        on_get: Option<OnGetHook>,
     }
 
     impl LaggedList {
@@ -5229,6 +5337,16 @@ mod tests {
             self.script.lock().unwrap().drop_in = Some((path.to_path_buf(), bytes.to_vec()));
         }
 
+        /// Na leitura que falha de um blob, roda `action` uma vez antes de devolver o erro.
+        fn on_failing_get(&self, action: impl FnOnce() + Send + 'static) {
+            self.script.lock().unwrap().on_failing_get = Some(Box::new(action));
+        }
+
+        /// No `get` de `id`, roda `action` uma vez antes de devolver o conteúdo.
+        fn on_get(&self, id: &ObjectId, action: impl FnOnce() + Send + 'static) {
+            self.script.lock().unwrap().on_get = Some((id.hash, Box::new(action)));
+        }
+
         fn gets_of(&self, id: &ObjectId) -> usize {
             let script = self.script.lock().unwrap();
             script
@@ -5253,8 +5371,19 @@ mod tests {
                     if let Some((path, bytes)) = script.drop_in.take() {
                         fs::write(path, bytes).unwrap();
                     }
+                    if script
+                        .on_get
+                        .as_ref()
+                        .is_some_and(|(hash, _)| *hash == id.hash)
+                    {
+                        let (_, action) = script.on_get.take().unwrap();
+                        action();
+                    }
                 }
                 if script.failing.contains(&id.hash) {
+                    if let Some(action) = script.on_failing_get.take() {
+                        action();
+                    }
                     return Err(StoreError::Unavailable(std::io::ErrorKind::Other));
                 }
                 if script.gone.contains(&id.hash) {
@@ -9657,6 +9786,20 @@ mod tests {
         .0
     }
 
+    /// O blob do arquivo `index` da ponta atual (para o `LaggedList` o fazer falhar).
+    async fn blob_at(rig: &Rig, index: usize) -> ObjectId {
+        let tip = rig.engine("pc").heads().await.unwrap().tips.remove(0);
+        ObjectId {
+            kind: ObjectKind::Blob,
+            hash: tip.manifest.files[index].blob.0,
+        }
+    }
+
+    /// O blob do primeiro arquivo da ponta atual.
+    async fn first_blob(rig: &Rig) -> ObjectId {
+        blob_at(rig, 0).await
+    }
+
     fn sample_tree(vault: &Path) {
         write(vault, "vazio.md", b"");
         write(vault, "notas/ação.md", "olá, ação\n".as_bytes());
@@ -9821,6 +9964,231 @@ mod tests {
             fs::read_dir(&empty).unwrap().count(),
             0,
             "e a que já existia volta vazia"
+        );
+    }
+
+    /// P-45 (B): a restauração que falha desfaz as pastas que `create_root_dir` fez acima da
+    /// raiz, mas uma pasta que já existia (mesmo vazia) fica.
+    #[tokio::test]
+    async fn a_failed_restore_removes_the_created_ancestors_and_keeps_the_existing_ones() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        write(&vault, "a.md", b"1");
+        let id = snapshot_tree(&rig, &vault).await;
+        let blob = first_blob(&rig).await;
+        let lag = LaggedList::new(&rig.store);
+        lag.fail_get(&blob);
+        let base = rig.dir("base");
+        let kept = base.join("ja");
+        fs::create_dir(&kept).unwrap();
+        let target = kept.join("novo/raiz");
+        let eng = Engine::new(lag, keys(1), "pc").unwrap();
+        assert_eq!(
+            eng.restore(&id, &vault_only(&target)).await,
+            Err(EngineError::Store(StoreError::Unavailable(
+                std::io::ErrorKind::Other
+            )))
+        );
+        assert!(kept.is_dir(), "pasta que já existia fica");
+        assert!(!kept.join("novo").exists(), "ancestral criado sai");
+        assert!(!target.exists());
+    }
+
+    /// P-45 (B): um ancestral criado e trocado por link antes do desfazer não leva o desfazer
+    /// a remover a pasta do outro lado do link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_restore_does_not_remove_an_ancestor_through_a_swapped_symlink() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        write(&vault, "a.md", b"1");
+        let id = snapshot_tree(&rig, &vault).await;
+        let blob = first_blob(&rig).await;
+        let lag = LaggedList::new(&rig.store);
+        lag.fail_get(&blob);
+        let base = rig.dir("base");
+        let outside = TempDir::new();
+        fs::create_dir(outside.path().join("raiz")).unwrap();
+        let novo = base.join("novo");
+        let target = novo.join("raiz");
+        let novo_real = base.join("novo-real");
+        let novo_closure = novo.clone();
+        let outside_closure = outside.path().to_path_buf();
+        lag.on_failing_get(move || {
+            fs::rename(&novo_closure, &novo_real).unwrap();
+            std::os::unix::fs::symlink(&outside_closure, &novo_closure).unwrap();
+        });
+        let eng = Engine::new(lag, keys(1), "pc").unwrap();
+        assert!(eng.restore(&id, &vault_only(&target)).await.is_err());
+        assert!(fs::symlink_metadata(&novo)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::canonicalize(&novo).unwrap(),
+            fs::canonicalize(outside.path()).unwrap()
+        );
+        assert!(
+            outside.path().join("raiz").is_dir(),
+            "o desfazer não pode seguir o link"
+        );
+    }
+
+    /// P-45 (B): se `create_root_dir` falha depois de criar uma pasta do caminho, o desfazer
+    /// ainda remove o que ele já tinha criado.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn a_restore_that_fails_while_creating_a_root_removes_the_folders_already_created() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        write(&vault, "a.md", b"1");
+        let id = snapshot_tree(&rig, &vault).await;
+        let base = rig.dir("base");
+        let target = base.join("novo").join("x".repeat(300));
+        let outcome = rig.engine("pc").restore(&id, &vault_only(&target)).await;
+        assert!(
+            matches!(
+                &outcome,
+                Err(EngineError::Io(e)) if *e == io::ErrorKind::InvalidFilename
+            ),
+            "{outcome:?}"
+        );
+        assert!(
+            !base.join("novo").exists(),
+            "a pasta criada antes da falha sai"
+        );
+    }
+
+    /// C1 da revisão (P-45 (B)): se o ancestral criado é trocado por link depois de o primeiro
+    /// arquivo ser gravado, o desfazer não apaga o arquivo homônimo do outro lado do link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_restore_does_not_delete_files_outside_through_a_swapped_ancestor() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        write(&vault, "a.md", b"1");
+        write(&vault, "b.md", b"2");
+        let id = snapshot_tree(&rig, &vault).await;
+        let failing = blob_at(&rig, 1).await;
+        let lag = LaggedList::new(&rig.store);
+        lag.fail_get(&failing);
+        let base = rig.dir("base");
+        let outside = TempDir::new();
+        fs::create_dir(outside.path().join("raiz")).unwrap();
+        fs::write(outside.path().join("raiz/a.md"), b"da pessoa").unwrap();
+        let novo = base.join("novo");
+        let target = novo.join("raiz");
+        let novo_real = base.join("novo-real");
+        let (n, nr, o) = (
+            novo.clone(),
+            novo_real.clone(),
+            outside.path().to_path_buf(),
+        );
+        lag.on_failing_get(move || {
+            fs::rename(&n, &nr).unwrap();
+            std::os::unix::fs::symlink(&o, &n).unwrap();
+        });
+        let eng = Engine::new(lag, keys(1), "pc").unwrap();
+        assert!(eng.restore(&id, &vault_only(&target)).await.is_err());
+        assert_eq!(
+            fs::read(outside.path().join("raiz/a.md")).unwrap(),
+            b"da pessoa",
+            "o arquivo de fora não é da restauração"
+        );
+        assert!(
+            !novo_real.join("raiz/a.md").exists(),
+            "o arquivo gravado pela restauração some da pasta aberta"
+        );
+        assert!(fs::symlink_metadata(&novo)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    /// C1 da revisão: trocar o ancestral por link antes da gravação do segundo arquivo não
+    /// redireciona a gravação para fora; ela vai para a raiz aberta e travada antes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restore_keeps_writing_into_the_opened_root_after_an_ancestor_is_swapped() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        write(&vault, "a.md", b"1");
+        write(&vault, "b.md", b"2");
+        let id = snapshot_tree(&rig, &vault).await;
+        let second = blob_at(&rig, 1).await;
+        let lag = LaggedList::new(&rig.store);
+        let base = rig.dir("base");
+        let outside = TempDir::new();
+        fs::create_dir(outside.path().join("raiz")).unwrap();
+        fs::write(outside.path().join("raiz/fora.txt"), b"da pessoa").unwrap();
+        let novo = base.join("novo");
+        let target = novo.join("raiz");
+        let novo_real = base.join("novo-real");
+        let (n, nr, o) = (
+            novo.clone(),
+            novo_real.clone(),
+            outside.path().to_path_buf(),
+        );
+        lag.on_get(&second, move || {
+            fs::rename(&n, &nr).unwrap();
+            std::os::unix::fs::symlink(&o, &n).unwrap();
+        });
+        let eng = Engine::new(lag, keys(1), "pc").unwrap();
+        let outcome = eng.restore(&id, &vault_only(&target)).await;
+        assert_eq!(
+            outcome,
+            Ok(Restored {
+                files: 2,
+                skipped: 0
+            })
+        );
+        assert!(
+            !outside.path().join("raiz/b.md").exists(),
+            "gravou fora pelo link"
+        );
+        assert_eq!(
+            fs::read(outside.path().join("raiz/fora.txt")).unwrap(),
+            b"da pessoa"
+        );
+        assert_eq!(fs::read(novo_real.join("raiz/b.md")).unwrap(), b"2");
+    }
+
+    /// Duas classes: a primeira raiz (com ancestrais) e criada e a segunda falha no nome longo
+    /// de `create_root_dir`; o desfazer tira as pastas das duas.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn a_restore_that_fails_creating_the_second_root_removes_the_created_folders() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        let config = rig.dir("config");
+        write(&vault, "a.md", b"1");
+        write(&config, "config.toml", b"x");
+        let both = Roots {
+            vault: Some(vault.clone()),
+            config: Some(config),
+            secret: None,
+        };
+        let eng = rig.engine("pc");
+        let (id, ..) = created(eng.snapshot(&both, 1).await.unwrap());
+        let base = rig.dir("base");
+        let roots = Roots {
+            vault: Some(base.join("novo/vault")),
+            config: Some(base.join("novo2").join("x".repeat(300))),
+            secret: None,
+        };
+        // `Roots::enabled` põe Vault antes de Config: a 1ª raiz é criada antes da falha da 2ª.
+        let outcome = eng.restore(&id, &roots).await;
+        assert!(
+            matches!(
+                &outcome,
+                Err(EngineError::Io(e)) if *e == io::ErrorKind::InvalidFilename
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            fs::read_dir(&base).unwrap().count(),
+            0,
+            "sobrou pasta criada nos caminhos da restauração"
         );
     }
 
