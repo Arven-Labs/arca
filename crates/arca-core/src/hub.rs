@@ -81,7 +81,6 @@ pub struct HubStore {
     /// Teto de bytes por objeto; `None` = o padrão do tipo (`MAX_*_OBJECT_BYTES`).
     max_object_bytes: Option<u64>,
     max_list_ids: usize,
-    #[allow(dead_code)] // esqueleto: a correção lê o campo
     max_batch_bytes: usize,
     timing: Timing,
 }
@@ -429,13 +428,43 @@ impl HubStore {
         Ok(Some(out))
     }
 
+    /// `get` individual com o orçamento de bytes de `get_manifests`: um id depois de o orçamento
+    /// acabar, ou cujo objeto não caberia no que resta, devolve `Unavailable(OutOfMemory)` sem
+    /// buscar o próximo (o objeto que não coube já lido é descartado). `OutOfMemory` é sistêmico
+    /// (`stops_fallback`), então o chamador preenche os ids restantes sem outras requisições.
+    async fn bounded_get(
+        &self,
+        id: &ObjectId,
+        held: &mut usize,
+        budget: usize,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        if *held >= budget {
+            return Err(unavailable(io::ErrorKind::OutOfMemory));
+        }
+        let got = self.get(id).await?;
+        if let Some(bytes) = &got {
+            let total = (*held).saturating_add(bytes.len());
+            if total > budget {
+                return Err(unavailable(io::ErrorKind::OutOfMemory));
+            }
+            *held = total;
+        }
+        Ok(got)
+    }
+
     /// `get` individual em ordem, parando no primeiro erro sistêmico: os ids restantes recebem o
     /// mesmo erro sem outras requisições. `Unavailable(InvalidData)` (objeto acima do teto/HTTP
-    /// 400) é erro por objeto, como no `Engine::scan_manifests`, e não para o laço.
-    async fn get_individually(&self, ids: &[ObjectId]) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+    /// 400) é erro por objeto, como no `Engine::scan_manifests`, e não para o laço; o orçamento
+    /// de bytes compartilhado entre as chamadas desta `get_manifests` é atualizado em `held`.
+    async fn get_individually(
+        &self,
+        ids: &[ObjectId],
+        held: &mut usize,
+        budget: usize,
+    ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
         let mut out = Vec::with_capacity(ids.len());
         for (index, id) in ids.iter().enumerate() {
-            match self.get(id).await {
+            match self.bounded_get(id, held, budget).await {
                 Ok(result) => out.push(Ok(result)),
                 Err(error) if stops_fallback(&error) => {
                     out.push(Err(error.clone()));
@@ -448,24 +477,34 @@ impl HubStore {
         out
     }
 
-    async fn batch_manifests(&self, ids: &[ObjectId]) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+    async fn batch_manifests(
+        &self,
+        ids: &[ObjectId],
+        held: &mut usize,
+        budget: usize,
+    ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
         match self.try_batch_manifests(ids).await {
             Err(error) => vec![Err(error); ids.len()],
-            Ok(None) => self.get_individually(ids).await,
+            Ok(None) => self.get_individually(ids, held, budget).await,
             Ok(Some(batch)) => {
                 let mut out = Vec::with_capacity(ids.len());
                 for (index, (id, found)) in ids.iter().zip(batch).enumerate() {
-                    match found {
-                        Some(bytes) => out.push(Ok(Some(bytes))),
-                        None => match self.get(id).await {
-                            Ok(result) => out.push(Ok(result)),
-                            Err(error) if stops_fallback(&error) => {
-                                out.push(Err(error.clone()));
-                                out.extend((index + 1..ids.len()).map(|_| Err(error.clone())));
-                                return out;
-                            }
-                            Err(error) => out.push(Err(error)),
-                        },
+                    let result = match found {
+                        Some(bytes) if (*held).saturating_add(bytes.len()) <= budget => {
+                            *held += bytes.len();
+                            Ok(Some(bytes))
+                        }
+                        Some(_) => Err(unavailable(io::ErrorKind::OutOfMemory)),
+                        None => self.bounded_get(id, held, budget).await,
+                    };
+                    match result {
+                        Ok(result) => out.push(Ok(result)),
+                        Err(error) if stops_fallback(&error) => {
+                            out.push(Err(error.clone()));
+                            out.extend((index + 1..ids.len()).map(|_| Err(error.clone())));
+                            return out;
+                        }
+                        Err(error) => out.push(Err(error)),
                     }
                 }
                 out
@@ -694,12 +733,19 @@ impl BlobStore for HubStore {
     where
         Self: Sync,
     {
+        let budget = self.max_batch_bytes;
+        let mut held = 0usize;
         let mut out = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(MAX_BATCH_IDS) {
+            if held >= budget {
+                let error = unavailable(io::ErrorKind::OutOfMemory);
+                out.extend((0..ids.len().saturating_sub(out.len())).map(|_| Err(error.clone())));
+                return out;
+            }
             let part = if chunk.iter().any(|id| id.kind != ObjectKind::Manifest) {
-                self.get_individually(chunk).await
+                self.get_individually(chunk, &mut held, budget).await
             } else {
-                self.batch_manifests(chunk).await
+                self.batch_manifests(chunk, &mut held, budget).await
             };
             let stop = part.iter().find_map(|result| match result {
                 Err(error) if stops_fallback(error) => Some(error.clone()),
@@ -2224,6 +2270,8 @@ mod tests {
     #[test]
     fn the_default_get_manifests_budget_holds_one_max_size_manifest() {
         assert_eq!(MAX_GET_MANIFESTS_BYTES, MAX_MANIFEST_OBJECT_BYTES as usize);
+        let store = HubStore::new("https://hub.example.com", TOKEN).unwrap();
+        assert_eq!(store.max_batch_bytes, MAX_GET_MANIFESTS_BYTES);
     }
 
     #[tokio::test]
