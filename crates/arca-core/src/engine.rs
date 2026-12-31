@@ -2173,8 +2173,9 @@ impl<S: BlobStore + Sync> Engine<S> {
     ///
     /// A conexão entre subpastas e as gravações é ancorada no `Folder` de `dir` (P-41). Limite:
     /// a validação (`check_conflicts_dir`) e a abertura do próprio `dir` (ou de um ancestral
-    /// dele) ainda são por caminho; trocar o nome de `dir`/ancestral por um link entre a
-    /// conferência e `open_conflicts_root` não é barrado (o mesmo modelo "mesmo usuário").
+    /// dele) ainda são por caminho — inclusive o `create_root_dir` quando `dir` ainda não existe;
+    /// trocar o nome de `dir`/ancestral por um link entre a conferência e `open_conflicts_root`
+    /// não é barrado (o mesmo modelo "mesmo usuário").
     pub async fn save_conflict_losers(
         &self,
         conflicts: &[Conflict],
@@ -11854,6 +11855,42 @@ mod tests {
             .engine("pc")
             .save_conflict_losers(
                 &[conflict(Class::Secret, "oauth/x.json", "pa", Some(loser))],
+                &dir,
+                &roots,
+            )
+            .await;
+        assert_eq!(result, Err(EngineError::UnsafeConflictsDir));
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    /// P-41: a pasta do `path` que `create_child` vê sumir e reaparecer como link entre o
+    /// `open_child` e o `mkdirat` (`EXIST` -> `open_subfolder` -> `NotAFolder`) vira
+    /// `UnsafeConflictsDir`, sem gravar nada pelo link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_parent_recreated_as_a_link_by_create_child_is_refused() {
+        let rig = Rig::new();
+        let roots = roots_of(Class::Secret, &rig.dir("logins-vivo"));
+        let dir = rig.tmp.path().join("conflitos");
+        create_private_dir(&dir.join("secret")).unwrap();
+        let outside = rig.dir("outro-lugar");
+        let loser = stored_loser(&rig, Class::Secret, "nova_corrida/x.json", b"segredo").await;
+        let (hook_dir, hook_outside) = (dir.clone(), outside.clone());
+        let _hook = crate::dirfd::probe::install_create_child_hook(move |name| {
+            if name == OsStr::new("nova_corrida") {
+                std::os::unix::fs::symlink(&hook_outside, hook_dir.join("secret/nova_corrida"))
+                    .unwrap();
+            }
+        });
+        let result = rig
+            .engine("pc")
+            .save_conflict_losers(
+                &[conflict(
+                    Class::Secret,
+                    "nova_corrida/x.json",
+                    "pa",
+                    Some(loser),
+                )],
                 &dir,
                 &roots,
             )

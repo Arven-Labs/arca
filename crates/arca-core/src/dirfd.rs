@@ -80,24 +80,52 @@ pub(crate) mod probe {
         });
     }
     #[cfg(unix)]
-    type CreateChildHook = Box<dyn FnMut(&OsStr)>;
+    type CreateChildHook = std::sync::Arc<dyn Fn(&OsStr) + Send + Sync>;
     #[cfg(unix)]
-    thread_local!(static CREATE_CHILD_HOOK: RefCell<Option<CreateChildHook>> =
-        const { RefCell::new(None) });
+    static CREATE_CHILD_HOOKS: std::sync::Mutex<Vec<(usize, CreateChildHook)>> =
+        std::sync::Mutex::new(Vec::new());
+    #[cfg(unix)]
+    static NEXT_CREATE_CHILD_HOOK: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    #[cfg(unix)]
+    pub(crate) struct CreateChildHookGuard(usize);
+    #[cfg(unix)]
+    impl Drop for CreateChildHookGuard {
+        fn drop(&mut self) {
+            CREATE_CHILD_HOOKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(id, _)| *id != self.0);
+        }
+    }
     /// Gancho de teste chamado por `Folder::create_child` quando o `open_child` inicial dá
-    /// `NotFound` e antes do `mkdirat`: o teste cria a pasta no meio para cobrir o `EXIST`.
+    /// `NotFound` e antes do `mkdirat`: o teste cria a pasta/link no meio para cobrir o `EXIST`.
+    /// Global (não `thread_local`) porque `save_conflict_losers` roda em `spawn_blocking`; o
+    /// `Drop` do guard tira o gancho.
     #[cfg(unix)]
-    pub(crate) fn set_create_child_hook(hook: Option<CreateChildHook>) {
-        CREATE_CHILD_HOOK.with(|cell| *cell.borrow_mut() = hook);
+    #[must_use]
+    pub(crate) fn install_create_child_hook<F>(hook: F) -> CreateChildHookGuard
+    where
+        F: Fn(&OsStr) + Send + Sync + 'static,
+    {
+        let id = NEXT_CREATE_CHILD_HOOK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        CREATE_CHILD_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, std::sync::Arc::new(hook)));
+        CreateChildHookGuard(id)
     }
     #[cfg(unix)]
     pub(crate) fn run_create_child_hook(name: &OsStr) {
-        CREATE_CHILD_HOOK.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            if let Some(hook) = slot.as_mut() {
-                hook(name);
-            }
-        });
+        let hooks: Vec<CreateChildHook> = CREATE_CHILD_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, hook)| hook.clone())
+            .collect();
+        for hook in hooks {
+            hook(name);
+        }
     }
 }
 #[cfg(not(test))]
@@ -172,7 +200,8 @@ fn hash_reader(mut reader: impl Read) -> io::Result<Hash32> {
 
 /// Como `hash_reader`, mas lê no máximo `max + 1` bytes e recusa (`InvalidInput`) se o que
 /// chega passar de `max` (teto conferido no descritor aberto, P-41). A leitura pede ao `Read`
-/// só o que falta para `max + 1`, então não consome além do teto.
+/// só o que falta para `max + 1`, então não consome além do teto. Com `max == u64::MAX` o `+1`
+/// satura (o teto efetivo fica `u64::MAX`); os tetos usados no arca são muito menores.
 fn hash_reader_limited(mut reader: impl Read, max: u64) -> io::Result<Hash32> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
@@ -862,9 +891,9 @@ mod imp {
         }
 
         /// Como `sha256`, com teto `max` conferido no descritor aberto (P-41): arquivo regular de
-        /// tamanho até `max` e leitura que para em `max + 1` bytes (um arquivo que cresce depois
-        /// do `fstat` também é recusado com `InvalidInput`). Link, FIFO, pasta ou maior que
-        /// `max`: `InvalidInput`, sem ler além do teto.
+        /// tamanho até `max` e leitura limitada a `max + 1` bytes (um arquivo que cresce depois do
+        /// `fstat` é recusado com `InvalidInput`). Link, FIFO, pasta ou maior que `max`:
+        /// `InvalidInput`; lê no máximo `max + 1` bytes.
         pub(crate) fn sha256_limited(&self, name: &str, max: u64) -> io::Result<Hash32> {
             let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
             let fd = openat(&self.fd, plain_name(name)?, flags, Mode::empty()).map_err(|e| {
@@ -1808,18 +1837,34 @@ mod tests {
             folder.create_child(OsStr::new("arquivo")),
             Err(OpenError::NotAFolder)
         ));
-        // outro processo cria a pasta entre o `open_child` e o `mkdirat`: `EXIST` reabre
-        let root = tmp.path().to_path_buf();
-        let hook: Box<dyn FnMut(&OsStr)> = Box::new(move |name| {
-            if name == OsStr::new("corrida") {
-                fs::create_dir(root.join("corrida")).unwrap();
-            }
-        });
-        probe::set_create_child_hook(Some(hook));
-        let raced = folder.create_child(OsStr::new("corrida"));
-        probe::set_create_child_hook(None);
-        assert!(raced.is_ok());
-        assert!(tmp.path().join("corrida").is_dir());
+        // outro processo cria a pasta entre o `open_child` e o `mkdirat`: `EXIST` reabre; o
+        // `syncs` continua em `before + 1` (o `mkdirat` falhou com `EXIST`, não sincronizou)
+        {
+            let root = tmp.path().to_path_buf();
+            let _hook = probe::install_create_child_hook(move |name| {
+                if name == OsStr::new("corrida") {
+                    fs::create_dir(root.join("corrida")).unwrap();
+                }
+            });
+            let raced = folder.create_child(OsStr::new("corrida"));
+            assert!(raced.is_ok());
+            assert_eq!(probe::syncs() - before, 1);
+            assert!(tmp.path().join("corrida").is_dir());
+        }
+        // outro processo cria um link no meio: depois do `EXIST` o `open_subfolder` recusa
+        {
+            let root = tmp.path().to_path_buf();
+            let target = outside.path().to_path_buf();
+            let _hook = probe::install_create_child_hook(move |name| {
+                if name == OsStr::new("corrida_link") {
+                    symlink(&target, root.join("corrida_link")).unwrap();
+                }
+            });
+            assert!(matches!(
+                folder.create_child(OsStr::new("corrida_link")),
+                Err(OpenError::NotAFolder)
+            ));
+        }
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
@@ -1839,21 +1884,31 @@ mod tests {
         fs::write(tmp.path().join("b"), b"2").unwrap();
         let folder = Folder::open_beneath(tmp.path(), Path::new("")).unwrap();
         let gone = tmp.path().join("a");
-        probe::set_list_entry_hook(Some(Box::new(move |name| {
-            if name == std::ffi::OsStr::new("a") {
-                let _ = fs::remove_file(&gone);
-            }
-        })));
-        let strict = folder.list();
+        let hook = || {
+            let gone = gone.clone();
+            Some(Box::new(move |name: &std::ffi::OsStr| {
+                if name == std::ffi::OsStr::new("a") {
+                    let _ = fs::remove_file(&gone);
+                }
+            }) as Box<dyn FnMut(&std::ffi::OsStr)>)
+        };
+        // primeiro a listagem tolerante: `a` existe no `readdir` e some antes do `statat`
+        probe::set_list_entry_hook(hook());
         let tolerant = folder.list_skipping_gone();
         probe::set_list_entry_hook(None);
-        assert_eq!(strict.unwrap_err().kind(), io::ErrorKind::NotFound);
         let names: Vec<_> = tolerant
             .unwrap()
             .into_iter()
             .map(|entry| entry.name)
             .collect();
         assert_eq!(names, vec![std::ffi::OsString::from("b")]);
+        assert!(!tmp.path().join("a").exists());
+        // depois a estrita, com `a` de volta: a entrada sumida vira erro
+        fs::write(tmp.path().join("a"), b"1").unwrap();
+        probe::set_list_entry_hook(hook());
+        let strict = folder.list();
+        probe::set_list_entry_hook(None);
+        assert_eq!(strict.unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

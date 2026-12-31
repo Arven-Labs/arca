@@ -53,8 +53,8 @@ fn collect(
     if depth > MAX_DEPTH {
         return Ok(());
     }
-    // a pasta é lida pelo descritor aberto (`Folder::list` não segue link em cada entrada; P-41)
-    // e a entrada que sumiu entre a listagem e o `statat` é pulada, como antes
+    // a pasta é lida pelo descritor aberto (`Folder::list_skipping_gone` não segue link em cada
+    // entrada e pula a que sumiu entre a listagem e o `statat`, como antes; P-41)
     let listed = folder.list_skipping_gone().map_err(io_error)?;
     for entry in listed {
         let name = entry.name;
