@@ -65,10 +65,12 @@ struct Auth {
 /// `Ok(Some(bytes))`): um manifest pode chegar a `MAX_MANIFEST_OBJECT_BYTES` (~64 MiB), e sem
 /// teto o fallback `GET` individual de `MAX_BATCH_IDS` (32) ids acumularia até ~2 GiB. Um
 /// manifest do tamanho máximo cabe sozinho. Quando o próximo resultado não cabe, o `HubStore`
-/// para de buscar e preenche esse id e os seguintes com `Unavailable(OutOfMemory)`; a busca do
-/// resultado que não coube ainda o traz à memória uma vez, então o pico é o teto mais até um
-/// objeto do tamanho máximo. `get_manifests` é para manifests: um blob acima do teto não é
-/// servido por ele (use `get`).
+/// para de buscar e preenche esse id e os seguintes com `Unavailable(OutOfMemory)`; a leitura
+/// individual usa o saldo restante como teto (`get_limited`/`read_capped`), então um objeto que
+/// não cabe não é baixado além do saldo e o pico de bytes de objetos não passa do teto (mais o
+/// pedaço em trânsito do `reqwest` e, na rota de lote, o corpo de até `MAX_BATCH_RESPONSE_BYTES`).
+/// `get_manifests` é para manifests: um blob só cabe se caberia no saldo; acima disso recebe
+/// `OutOfMemory` sem leitura além do saldo (use `get` para blobs).
 pub const MAX_GET_MANIFESTS_BYTES: usize = MAX_MANIFEST_OBJECT_BYTES as usize;
 
 /// O hub como um `BlobStore`.
@@ -430,8 +432,10 @@ impl HubStore {
 
     /// `get` individual com o orçamento de bytes de `get_manifests`: um id depois de o orçamento
     /// acabar, ou cujo objeto não caberia no que resta, devolve `Unavailable(OutOfMemory)` sem
-    /// buscar o próximo (o objeto que não coube já lido é descartado). `OutOfMemory` é sistêmico
-    /// (`stops_fallback`), então o chamador preenche os ids restantes sem outras requisições.
+    /// buscar o próximo. A leitura usa o saldo restante como teto: um objeto maior que o saldo
+    /// não é baixado inteiro (o `Content-Length`/corpo que passa do saldo vira `OutOfMemory` sem
+    /// ler o resto). `OutOfMemory` é sistêmico (`stops_fallback`), então o chamador preenche os
+    /// ids restantes sem outras requisições.
     async fn bounded_get(
         &self,
         id: &ObjectId,
@@ -441,13 +445,18 @@ impl HubStore {
         if *held >= budget {
             return Err(unavailable(io::ErrorKind::OutOfMemory));
         }
-        let got = self.get(id).await?;
+        let remaining = (budget - *held) as u64;
+        let type_cap = self.cap(id.kind);
+        let limit = remaining.min(type_cap);
+        let over_limit = if limit < type_cap {
+            io::ErrorKind::OutOfMemory
+        } else {
+            io::ErrorKind::InvalidData
+        };
+        let got = self.get_limited(id, limit, over_limit).await?;
         if let Some(bytes) = &got {
-            let total = (*held).saturating_add(bytes.len());
-            if total > budget {
-                return Err(unavailable(io::ErrorKind::OutOfMemory));
-            }
-            *held = total;
+            // `read_capped` devolve no máximo `limit <= budget - *held` bytes.
+            *held += bytes.len();
         }
         Ok(got)
     }
@@ -710,6 +719,20 @@ impl BlobStore for HubStore {
     }
 
     async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.get_limited(id, self.cap(id.kind), io::ErrorKind::InvalidData)
+            .await
+    }
+
+    /// `GET` de um objeto com teto de leitura `limit` bytes; corpo/`Content-Length` acima de
+    /// `limit` vira `Unavailable(over_limit)` (o teto do tipo em `get`; o saldo do orçamento em
+    /// `get_manifests`, sem baixar o restante). `check_status` antes da leitura mantém o `400`
+    /// do hub como `InvalidData` (erro por objeto), mesmo com `limit` menor que o do tipo.
+    async fn get_limited(
+        &self,
+        id: &ObjectId,
+        limit: u64,
+        over_limit: io::ErrorKind,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
         let url = self.object_url(id);
         let response = self
             .send_authed(0, || self.request(reqwest::Method::GET, url.clone()))
@@ -718,11 +741,14 @@ impl BlobStore for HubStore {
             return Ok(None);
         }
         // o prazo da leitura vem do tamanho declarado (ou do teto, se não há `Content-Length`)
-        let cap = self.cap(id.kind);
-        let expected = response.content_length().unwrap_or(cap).min(cap);
-        self.within(expected, read_capped(response, cap))
-            .await
-            .map(Some)
+        let expected = response.content_length().unwrap_or(limit).min(limit);
+        match self.within(expected, read_capped(response, limit)).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(StoreError::Unavailable(io::ErrorKind::InvalidData)) => {
+                Err(unavailable(over_limit))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn manifest_batch_limit(&self) -> usize {
@@ -2268,7 +2294,7 @@ mod tests {
     }
 
     #[test]
-    fn the_default_get_manifests_budget_holds_one_max_size_manifest() {
+    fn the_default_batch_budget_equals_the_max_manifest_cap() {
         assert_eq!(MAX_GET_MANIFESTS_BYTES, MAX_MANIFEST_OBJECT_BYTES as usize);
         let store = HubStore::new("https://hub.example.com", TOKEN).unwrap();
         assert_eq!(store.max_batch_bytes, MAX_GET_MANIFESTS_BYTES);
@@ -2313,10 +2339,12 @@ mod tests {
         );
         assert_eq!(seen[0].method, "POST");
         assert!(seen[1..].iter().all(|r| r.method == "GET"));
+        assert!(seen[1].path.ends_with(&hex_id(&a)), "{seen:?}");
+        assert!(seen[2].path.ends_with(&hex_id(&b)), "{seen:?}");
     }
 
     #[tokio::test]
-    async fn get_manifests_drops_the_next_manifest_that_does_not_fit_and_stops_fetching() {
+    async fn get_manifests_stops_before_a_manifest_that_does_not_fit_and_does_not_fetch_the_rest() {
         let (hub, store) = setup().await;
         let objs: Vec<_> = (1..=4u8)
             .map(|i| obj(ObjectKind::Manifest, &[i; 400]))
@@ -2326,7 +2354,6 @@ mod tests {
         }
         let size = objs[0].1.len();
         assert!(objs.iter().all(|(_, bytes)| bytes.len() == size));
-        assert!(size.is_multiple_of(2));
         let budget = 2 * size + size / 2;
         let capped = store
             .with_limits(1024, MAX_LIST_IDS)
@@ -2356,7 +2383,7 @@ mod tests {
         assert_eq!(
             seen.len(),
             4,
-            "POST + GET a + GET b + GET c (dropped), never d: {seen:?}"
+            "POST + GET a + GET b + GET c (refused), never d: {seen:?}"
         );
         assert_eq!(seen[0].method, "POST");
         assert!(seen[1..].iter().all(|r| r.method == "GET"));
@@ -2403,7 +2430,7 @@ mod tests {
     #[tokio::test]
     async fn get_manifests_does_not_start_a_later_chunk_after_the_byte_budget() {
         let (hub, store) = setup().await;
-        let objs: Vec<_> = (0..=MAX_BATCH_IDS)
+        let objs: Vec<_> = (0..(2 * MAX_BATCH_IDS + 2))
             .map(|i| obj(ObjectKind::Manifest, &[i as u8; 100]))
             .collect();
         for (id, bytes) in &objs {
@@ -2424,12 +2451,126 @@ mod tests {
         for (index, (_, bytes)) in objs[..MAX_BATCH_IDS].iter().enumerate() {
             assert_eq!(got[index], Ok(Some(bytes.clone())));
         }
+        for (index, result) in got[MAX_BATCH_IDS..].iter().enumerate() {
+            assert_eq!(
+                *result,
+                Err(StoreError::Unavailable(io::ErrorKind::OutOfMemory)),
+                "item {}",
+                MAX_BATCH_IDS + index
+            );
+        }
+        let seen = hub.seen().split_off(before);
+        assert_eq!(seen.len(), 1, "only the first chunk's POST: {seen:?}");
+        assert_eq!(seen[0].method, "POST");
+    }
+
+    #[tokio::test]
+    async fn get_manifests_keeps_the_budget_used_by_the_batch_in_a_partial_batch_fallback() {
+        let (hub, store) = setup().await;
+        let (a, a_bytes) = obj(ObjectKind::Manifest, &[1u8; 400]);
+        let (b, b_bytes) = obj(ObjectKind::Manifest, &[2u8; 400]);
+        store.put(&a, &a_bytes).await.unwrap();
+        store.put(&b, &b_bytes).await.unwrap();
+        let body = format!(
+            r#"{{"results":[{{"id":"{}","hex":"{}"}}]}}"#,
+            hex_id(&a),
+            hex_text(&a_bytes)
+        );
+        hub.state.lock().unwrap().force_batch_body = Some(body.into_bytes());
+        let capped = store
+            .with_limits(1024, MAX_LIST_IDS)
+            .with_batch_budget(a_bytes.len());
+        let before = hub.seen().len();
+
+        let got = capped.get_manifests(&[a, b]).await;
+
+        assert_eq!(
+            got,
+            vec![
+                Ok(Some(a_bytes)),
+                Err(StoreError::Unavailable(io::ErrorKind::OutOfMemory))
+            ]
+        );
+        let seen = hub.seen().split_off(before);
+        assert_eq!(seen.len(), 1, "only the batch POST; no GET for b: {seen:?}");
+        assert_eq!(seen[0].method, "POST");
+    }
+
+    #[tokio::test]
+    async fn get_manifests_keeps_the_used_budget_when_a_later_chunk_falls_back_to_get() {
+        let (hub, store) = setup().await;
+        let objs: Vec<_> = (0..(MAX_BATCH_IDS + 1))
+            .map(|i| obj(ObjectKind::Manifest, &[i as u8; 100]))
+            .collect();
+        for (id, bytes) in &objs {
+            store.put(id, bytes).await.unwrap();
+        }
+        let size = objs[0].1.len();
+        let budget = MAX_BATCH_IDS * size + size / 2;
+        let capped = store
+            .with_limits(1024, MAX_LIST_IDS)
+            .with_batch_budget(budget);
+        hub.state.lock().unwrap().force_batch_body = Some(b"not json".to_vec());
+        let before = hub.seen().len();
+        let ids: Vec<ObjectId> = objs.iter().map(|(id, _)| *id).collect();
+
+        let got = capped.get_manifests(&ids).await;
+
+        assert_eq!(got.len(), ids.len());
+        for (index, (_, bytes)) in objs[..MAX_BATCH_IDS].iter().enumerate() {
+            assert_eq!(got[index], Ok(Some(bytes.clone())));
+        }
         assert_eq!(
             got[MAX_BATCH_IDS],
             Err(StoreError::Unavailable(io::ErrorKind::OutOfMemory))
         );
         let seen = hub.seen().split_off(before);
-        assert_eq!(seen.len(), 1, "only the first chunk's POST: {seen:?}");
+        assert_eq!(
+            seen.iter().filter(|r| r.method == "POST").count(),
+            2,
+            "{seen:?}"
+        );
+        assert_eq!(
+            seen.iter().filter(|r| r.method == "GET").count(),
+            MAX_BATCH_IDS + 1,
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_manifests_maps_an_object_over_the_remaining_budget_without_reading_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for request_index in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 2048];
+                let _ = socket.read(&mut request).await;
+                if request_index == 0 {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                } else {
+                    // Os 900 bytes declarados passam do saldo de 100; o corpo nem vem.
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 900\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            }
+        });
+        let store = HubStore::new(&url, TOKEN).unwrap().with_batch_budget(100);
+        let id = obj(ObjectKind::Manifest, &[1u8; 400]).0;
+
+        let got = store.get_manifests(&[id]).await;
+
+        assert_eq!(
+            got,
+            vec![Err(StoreError::Unavailable(io::ErrorKind::OutOfMemory))]
+        );
     }
 
     #[tokio::test]
