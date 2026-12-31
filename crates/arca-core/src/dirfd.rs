@@ -214,7 +214,7 @@ fn hash_reader_limited(mut reader: impl Read, max: u64) -> io::Result<Hash32> {
             break;
         }
         total = total.saturating_add(read as u64);
-        if total > max {
+        if total > max.saturating_add(1) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         hasher.update(&buffer[..read]);
