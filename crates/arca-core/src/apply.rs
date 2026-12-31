@@ -9,7 +9,7 @@
 //!    esperado, relê o novo (`.arca-new-<n>`) para provar que ainda é o do manifest e o põe no
 //!    lugar. Qualquer falha desfaz o diário (`Undo`) ao contrário.
 
-use crate::dirfd::{remove_dir_beneath, Folder, FolderLock, OpenError};
+use crate::dirfd::{remove_dir_beneath, remove_root_dir, Folder, FolderLock, OpenError};
 use crate::disk::create_private_dir;
 use crate::engine::EngineError;
 use crate::manifest::{FileEntry, Hash32};
@@ -485,13 +485,14 @@ pub(crate) fn is_temp_name(name: &str) -> bool {
     hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Remove a pasta vazia `path`, criada pelo `apply`, sem seguir link em nenhum componente de
-/// `created` no Unix (fora dele `remove_dir_beneath` remove por caminho, como antes): sobe até
-/// a pasta mais alta da corrente que também está em `created` (nunca `/`) e abre o primeiro
-/// ancestral fora dela (a base, que pode ter link no caminho, escolhido por quem configurou a
-/// raiz); o resto desce com `remove_dir_beneath`, com `O_NOFOLLOW` nos componentes criados
-/// (P-45: um ancestral trocado por link faz a pasta ficar, não apaga fora). Erros são ignorados:
-/// pasta que a pessoa encheu, sumiu ou trocaram por link continua onde está. Limite: grafias
+/// Remove a pasta vazia `path`, criada pelo `apply` ou pelo `restore`, sem seguir link em
+/// nenhum componente de `created` no Unix (fora dele `remove_dir_beneath` remove por caminho,
+/// como antes): sobe até a pasta mais alta da corrente que também está em `created` (nunca
+/// `/`) e abre o primeiro ancestral fora dela (a base, que pode ter link no caminho, escolhido
+/// por quem configurou a raiz); o resto desce com `remove_dir_beneath`, com `O_NOFOLLOW` nos
+/// componentes criados, ou com `remove_root_dir` quando não há ancestral criado acima (P-45: um
+/// ancestral trocado por link faz a pasta ficar, não apaga fora). Erros são ignorados: pasta
+/// que a pessoa encheu, sumiu ou trocaram por link continua onde está. Limite: grafias
 /// misturadas do mesmo ancestral (absoluto contra relativo, `./`) não são reconhecidas como
 /// iguais, como em `check_disjoint`.
 pub(crate) fn remove_created_dir(path: &Path, created: &[PathBuf]) {
@@ -508,6 +509,10 @@ pub(crate) fn remove_created_dir(path: &Path, created: &[PathBuf]) {
         } else {
             break;
         }
+    }
+    if top == path && path.file_name().is_some() {
+        let _ = remove_root_dir(path);
+        return;
     }
     let Some(base) = top.parent() else { return };
     let relative = if base.as_os_str().is_empty() {

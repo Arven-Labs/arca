@@ -10,7 +10,7 @@ use crate::apply::{
     remove_created_dir, stage, undo_all, Item, Kind, Planned, Undo,
 };
 use crate::crypto::{open, seal, EpochKeys, VaultKey};
-use crate::dirfd::{create_root_dir, remove_root_dir, Folder, FolderLock, OpenError};
+use crate::dirfd::{create_root_dir, Folder, FolderLock, OpenError};
 use crate::disk::{create_private_dir, write_atomic};
 use crate::envelope::Header;
 use crate::error::Error;
@@ -2495,12 +2495,16 @@ impl<S: BlobStore + Sync> Engine<S> {
         // as travas só caem no fim desta função, depois do desfazer
         let mut locks: Vec<FolderLock> = Vec::new();
         let result = async {
-            for (root, existed) in touched {
-                if !existed {
-                    created.roots.push(root.clone());
-                }
+            for (root, _) in touched {
                 let root = root.clone();
-                run(move || create_root_dir(&root).map_err(io_error)).await?;
+                let (made, outcome) = run(move || {
+                    let mut made = Vec::new();
+                    let outcome = create_root_dir(&root, &mut made);
+                    Ok((made, outcome))
+                })
+                .await?;
+                created.dirs.extend(made);
+                outcome.map_err(io_error)?;
             }
             let roots: Vec<PathBuf> = touched.iter().map(|(root, _)| root.clone()).collect();
             locks = run(move || lock_roots(&roots)).await?;
@@ -2815,6 +2819,12 @@ struct Journals {
 fn remove_created_dirs(created: &[PathBuf]) {
     #[cfg(all(test, unix))]
     run_created_dirs_hooks(created);
+    remove_created_dirs_ordered(created);
+}
+
+/// A ordenação e a remoção de `remove_created_dirs`, sem o gancho de teste: usada também pelo
+/// `undo_restore`, que não é um `apply`.
+fn remove_created_dirs_ordered(created: &[PathBuf]) {
     let mut ordered: Vec<&Path> = created.iter().map(PathBuf::as_path).collect();
     ordered.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
     for path in ordered {
@@ -3199,8 +3209,9 @@ fn check_target(root: &Path) -> Result<bool, EngineError> {
 /// protegida de quem a edita: o que não está aqui nunca é apagado.
 #[derive(Default)]
 struct Created {
-    /// Raízes que não existiam.
-    roots: Vec<PathBuf>,
+    /// Pastas que `create_root_dir` criou (a raiz e os ancestrais que faltavam), na ordem em que
+    /// nasceram (P-45 (B)): o desfazer remove só estas, sem seguir link.
+    dirs: Vec<PathBuf>,
     /// Pastas criadas e arquivos gravados dentro das raízes, na ordem em que nasceram (a pasta
     /// antes do que vai nela). Cada passo leva a raiz da classe: o desfazer reabre a pasta-pai
     /// descendo dela, sem seguir link, e não monta o caminho absoluto (ver `undo_restore` para o
@@ -3210,22 +3221,19 @@ struct Created {
 
 /// Desfaz uma restauração que falhou: o que há dentro das raízes, do último criado para o
 /// primeiro (`undo_all`: arquivo por `unlink`, pasta por `rmdir`, os dois pela pasta-pai aberta
-/// descendo da raiz sem seguir link), depois as raízes criadas (`remove_root_dir`: abre a
-/// pasta-pai componente a componente e `unlinkat(AT_REMOVEDIR)` no nome da raiz). Só remove
-/// pasta **vazia**: se a pessoa pôs algo dentro, a pasta e o conteúdo ficam.
+/// descendo da raiz sem seguir link), depois as pastas que `create_root_dir` criou (a raiz e os
+/// ancestrais que faltavam), da mais funda para a mais rasa, por `remove_created_dir` (sem
+/// seguir link nos componentes criados, como no `apply`; P-45 (B)). Só remove pasta **vazia**:
+/// se a pessoa pôs algo dentro, a pasta e o conteúdo ficam.
 ///
 /// Se a pasta-pai não abre (sumiu, virou link ou arquivo), o `undo_all` de `apply.rs` não apaga o
 /// arquivo nem a pasta criada dentro da raiz (ficam): a promessa "sem seguir link" vale para
-/// dentro da raiz. A raiz criada sai por `remove_root_dir`, que segue link nos componentes do
-/// caminho da raiz (só remove pasta vazia); as pastas acima da raiz que `create_root_dir` criou
-/// ficam (P-45 (B)). No `apply`, `undo_all` usa `remove_created_dir` (`remove_dir_beneath`, sem
-/// seguir link nos componentes criados) para a raiz e as pastas acima dela registradas por
-/// `stage` (Sessão 272).
+/// dentro da raiz. Um ancestral criado e trocado por link faz a pasta criada ficar, não apaga
+/// fora; a base (o primeiro ancestral que já existia) pode ter link no caminho (escolha de quem
+/// configurou a raiz). Uma pasta que já existia não é registrada e nunca é removida.
 fn undo_restore(created: Created) {
     let _ = undo_all(created.steps);
-    for root in &created.roots {
-        let _ = remove_root_dir(root);
-    }
+    remove_created_dirs_ordered(&created.dirs);
 }
 
 /// Cria as pastas que faltam e grava `plain` em `dest`, tudo por descritor a partir de `root`

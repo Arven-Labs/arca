@@ -282,10 +282,14 @@ mod imp {
     /// `PATH_MAX`. Os componentes são abertos com `O_PATH` (só busca, sem exigir leitura do
     /// ancestral) e o que falta nasce com `mkdirat` (`Mode::RWXU`); componente que já existe
     /// segue link, como o `create_dir_all` de antes, e pasta que já existe fica como está.
+    /// Empilha em `created` cada pasta que **esta chamada** criou (a raiz e os ancestrais que
+    /// faltavam, do mais raso ao mais fundo), inclusive as criadas antes de uma falha no meio.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub(crate) fn create_root_dir(path: &Path) -> io::Result<()> {
+    pub(crate) fn create_root_dir(path: &Path, created: &mut Vec<PathBuf>) -> io::Result<()> {
         let mut fd: Option<OwnedFd> = None;
+        let mut walk = PathBuf::new();
         for part in path.components() {
+            walk.push(part.as_os_str());
             match part {
                 Component::RootDir => fd = Some(openat(CWD, "/", WALK, Mode::empty())?),
                 Component::CurDir => continue,
@@ -299,7 +303,8 @@ mod imp {
                                 None => mkdirat(CWD, name, Mode::RWXU),
                             };
                             match made {
-                                Ok(()) | Err(Errno::EXIST) => {}
+                                Ok(()) => created.push(walk.clone()),
+                                Err(Errno::EXIST) => {}
                                 Err(e) => return Err(e.into()),
                             }
                             at(&fd, name, WALK)?
@@ -318,12 +323,6 @@ mod imp {
         Ok(())
     }
 
-    /// Fora do Linux/Android: o `create_dir_all` por caminho, como antes.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    pub(crate) fn create_root_dir(path: &Path) -> io::Result<()> {
-        crate::disk::create_private_dir(path)
-    }
-
     /// Remove a pasta vazia `path` pelo nome, abrindo o pai componente a componente com
     /// `O_PATH` (o caminho pode passar do `PATH_MAX` e o pai não precisa ser legível):
     /// `unlinkat(AT_REMOVEDIR)`, que não segue link no último nome.
@@ -337,6 +336,29 @@ mod imp {
         Ok(())
     }
 
+    /// Fora do Linux/Android: o `create_dir_all` por caminho, como antes, registrando em
+    /// `created` as pastas que faltavam (da mais rasa à mais funda).
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub(crate) fn create_root_dir(path: &Path, created: &mut Vec<PathBuf>) -> io::Result<()> {
+        let mut walk = PathBuf::new();
+        for part in path.components() {
+            walk.push(part.as_os_str());
+            if !matches!(part, Component::Normal(_)) {
+                continue;
+            }
+            match std::fs::metadata(&walk) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    crate::disk::create_private_dir(&walk)?;
+                    created.push(walk.clone());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     /// Fora do Linux/Android: remove pelo caminho, como antes.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     pub(crate) fn remove_root_dir(path: &Path) -> io::Result<()> {
@@ -345,7 +367,7 @@ mod imp {
 
     /// Remove a pasta vazia `relative` sob `base` sem seguir link em nenhum componente de
     /// `relative`: `base` (escolhida por quem chama) pode ter link no caminho e não precisa
-    /// ser legível (`O_PATH` no Linux/Android, como em `remove_root_dir`); cada componente
+    /// ser legível (`O_PATH` no Linux/Android, como em `open_path_walking`); cada componente
     /// depois dela é aberto com `O_PATH|O_NOFOLLOW`, e o último nome sai por
     /// `unlinkat(AT_REMOVEDIR)`, que também não segue link.
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -697,9 +719,25 @@ mod imp {
     pub(crate) struct FolderLock;
 
     /// Fora do Unix o caminho continua aberto de uma vez (sem o limite de componentes do
-    /// Linux tratado aqui).
-    pub(crate) fn create_root_dir(path: &Path) -> io::Result<()> {
-        create_private_dir(path)
+    /// Linux tratado aqui). Registra em `created` as pastas que faltavam, como o ramo Unix.
+    pub(crate) fn create_root_dir(path: &Path, created: &mut Vec<PathBuf>) -> io::Result<()> {
+        let mut walk = PathBuf::new();
+        for part in path.components() {
+            walk.push(part.as_os_str());
+            if !matches!(part, std::path::Component::Normal(_)) {
+                continue;
+            }
+            match fs::metadata(&walk) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    create_private_dir(&walk)?;
+                    created.push(walk.clone());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     /// Fora do Unix remove pelo caminho, como antes.
@@ -992,22 +1030,43 @@ mod tests {
         fs::create_dir(&existing).unwrap();
         fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
         let nested = existing.join("a/b");
-        create_root_dir(&nested).unwrap();
+        let mut created = Vec::new();
+        create_root_dir(&nested, &mut created).unwrap();
+        assert_eq!(created, vec![existing.join("a"), nested.clone()]);
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&existing), 0o755);
         assert_eq!(mode(&existing.join("a")), 0o700);
         assert_eq!(mode(&nested), 0o700);
-        create_root_dir(&nested).unwrap();
+        let mut again = Vec::new();
+        create_root_dir(&nested, &mut again).unwrap();
+        assert!(
+            again.is_empty(),
+            "pasta que já existia não entra: {again:?}"
+        );
         fs::write(tmp.path().join("f"), b"x").unwrap();
         let blocked = tmp.path().join("f/x/y");
-        assert!(create_root_dir(&blocked).is_err());
+        let mut none = Vec::new();
+        assert!(create_root_dir(&blocked, &mut none).is_err());
+        assert!(none.is_empty());
         assert!(!blocked.exists());
+    }
+
+    /// Registra o que foi criado mesmo quando uma pasta seguinte falha (`ENAMETOOLONG` no
+    /// nome longo): o desfazer do `restore` precisa dela.
+    #[test]
+    fn create_root_dir_records_folders_created_before_a_failure() {
+        let tmp = TempDir::new();
+        let too_long = tmp.path().join("novo").join("x".repeat(300));
+        let mut created = Vec::new();
+        assert!(create_root_dir(&too_long, &mut created).is_err());
+        assert_eq!(created, vec![tmp.path().join("novo")]);
     }
 
     #[test]
     fn remove_root_dir_removes_only_an_empty_folder() {
         let tmp = TempDir::new();
-        create_root_dir(&tmp.path().join("a/b")).unwrap();
+        let mut created = Vec::new();
+        create_root_dir(&tmp.path().join("a/b"), &mut created).unwrap();
         remove_root_dir(&tmp.path().join("a/b")).unwrap();
         assert!(fs::symlink_metadata(tmp.path().join("a/b")).is_err());
         fs::write(tmp.path().join("a/keep"), b"x").unwrap();
@@ -1030,7 +1089,7 @@ mod tests {
         fs::set_permissions(&blocked, fs::Permissions::from_mode(0o311)).unwrap();
         let nested = blocked.join("a/b");
         let result = (|| -> io::Result<()> {
-            create_root_dir(&nested)?;
+            create_root_dir(&nested, &mut Vec::new())?;
             let folder = Folder::open_beneath(&nested, Path::new("")).map_err(|e| match e {
                 OpenError::Io(e) => e,
                 OpenError::NotAFolder => io::ErrorKind::NotADirectory.into(),
@@ -1049,7 +1108,7 @@ mod tests {
     fn remove_dir_beneath_removes_an_empty_folder_under_a_symlinked_base() {
         let base = TempDir::new();
         let real = TempDir::new();
-        create_root_dir(&real.path().join("pai/filho")).unwrap();
+        create_root_dir(&real.path().join("pai/filho"), &mut Vec::new()).unwrap();
         symlink(real.path(), base.path().join("link")).unwrap();
         remove_dir_beneath(&base.path().join("link"), Path::new("pai/filho")).unwrap();
         assert!(fs::symlink_metadata(real.path().join("pai/filho")).is_err());
@@ -1103,7 +1162,7 @@ mod tests {
         let tmp = TempDir::new();
         let base = tmp.path().join("blocked");
         fs::create_dir(&base).unwrap();
-        create_root_dir(&base.join("p1/p2")).unwrap();
+        create_root_dir(&base.join("p1/p2"), &mut Vec::new()).unwrap();
         fs::set_permissions(&base, fs::Permissions::from_mode(0o311)).unwrap();
         let privileged = fs::read_dir(&base).is_ok();
         let (first, second) = if privileged {
@@ -1126,7 +1185,7 @@ mod tests {
     #[test]
     fn is_empty_ignores_dot_entries_and_sees_any_entry() {
         let tmp = TempDir::new();
-        create_root_dir(&tmp.path().join("vazia")).unwrap();
+        create_root_dir(&tmp.path().join("vazia"), &mut Vec::new()).unwrap();
         let empty = Folder::open_beneath(&tmp.path().join("vazia"), Path::new("")).unwrap();
         assert!(empty.is_empty().unwrap());
         fs::write(tmp.path().join("vazia/x"), b"x").unwrap();
