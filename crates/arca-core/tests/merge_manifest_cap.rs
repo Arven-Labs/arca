@@ -15,6 +15,7 @@ use arca_core::manifest::{Class, FileEntry, Hash32, Manifest, MAX_MANIFEST_JSON_
 use arca_core::merge::{merge_files, Side};
 use arca_core::store::BlobStore;
 use arca_core::{seal, EpochKeys, Error, ObjectKind, VaultKey, FORMAT_VERSION};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
 
@@ -49,6 +50,7 @@ fn manifest_of(
     counter: u64,
     blob: Hash32,
     config_blob: Hash32,
+    config_sha: Hash32,
 ) -> Manifest {
     let dir = vec!["a".repeat(255); 15].join("/");
     let mut files: Vec<FileEntry> = (0..FILES_PER_DEVICE)
@@ -66,7 +68,7 @@ fn manifest_of(
         class: Class::Config,
         blob: config_blob,
         size: 1,
-        sha256: Hash32([if tag == 'a' { 0xA1 } else { 0xB2 }; 32]),
+        sha256: config_sha,
     });
     Manifest {
         format_version: FORMAT_VERSION as u16,
@@ -97,9 +99,24 @@ async fn a_merge_that_would_pass_the_json_ceiling_refuses_and_writes_nothing() {
     assert_ne!(config_a.id, config_b.id);
     store.put(&config_a.id, &config_a.bytes).await.unwrap();
     store.put(&config_b.id, &config_b.bytes).await.unwrap();
+    let config_sha = |bytes: &[u8]| Hash32(Sha256::digest(bytes).into());
     let (a, b) = (
-        manifest_of("disp-a", 'a', 1, blob, Hash32(config_a.id.hash)),
-        manifest_of("disp-b", 'b', 1, blob, Hash32(config_b.id.hash)),
+        manifest_of(
+            "disp-a",
+            'a',
+            1,
+            blob,
+            Hash32(config_a.id.hash),
+            config_sha(b"from-a"),
+        ),
+        manifest_of(
+            "disp-b",
+            'b',
+            1,
+            blob,
+            Hash32(config_b.id.hash),
+            config_sha(b"from-b"),
+        ),
     );
     let (json_a, json_b) = (a.to_vec().unwrap(), b.to_vec().unwrap());
     // premissas: cada um cabe, a união (a soma menos um pouco de moldura) não, com folga de 1 MB
