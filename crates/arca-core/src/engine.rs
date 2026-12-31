@@ -1342,9 +1342,7 @@ impl<S: BlobStore + Sync> Engine<S> {
         // M-1: o perdedor de `config`/`secret` não está em nenhum manifest; grava-se antes de
         // publicar o manifest de fusão, para que uma falha aqui deixe o armazenamento como estava
         if let Some((dir, roots)) = losers_to {
-            saved = self
-                .save_conflict_losers(&merged.conflicts, dir, roots)
-                .await?;
+            saved = self.save_conflict_losers(&[], dir, roots).await?;
         }
         self.store.put(&sealed.id, &sealed.bytes).await?;
         // o estado só avança: `guard` aceitou porque ALGUMA ponta continua o aceito, mas o par
