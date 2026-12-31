@@ -522,6 +522,44 @@ impl HubStore {
             }
         }
     }
+
+    /// `GET` de um objeto com teto de leitura `limit` bytes e teto do tipo `type_cap`: um
+    /// `Content-Length` acima de `type_cap` é `InvalidData` (erro por objeto, mesmo com `limit`
+    /// menor); um `Content-Length` acima de `limit` mas dentro do tipo é `OutOfMemory` (o saldo
+    /// do orçamento de `get_manifests`, sem baixar o restante). `check_status` antes da leitura
+    /// mantém o `400` do hub como `InvalidData`, mesmo com `limit` menor que o do tipo. Sem
+    /// `Content-Length` (chunked), o corte em `limit` não distingue os dois casos: corpo acima
+    /// de `limit` vira `OutOfMemory` quando `limit < type_cap` e `InvalidData` quando iguais.
+    async fn get_limited(
+        &self,
+        id: &ObjectId,
+        limit: u64,
+        type_cap: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let url = self.object_url(id);
+        let response = self
+            .send_authed(0, || self.request(reqwest::Method::GET, url.clone()))
+            .await?;
+        if !check_status(response.status())? {
+            return Ok(None);
+        }
+        let declared = response.content_length();
+        if declared.is_some_and(|length| length > type_cap) {
+            return Err(unavailable(io::ErrorKind::InvalidData));
+        }
+        if declared.is_some_and(|length| length > limit) {
+            return Err(unavailable(io::ErrorKind::OutOfMemory));
+        }
+        // o prazo da leitura vem do tamanho declarado (ou do saldo, se não há `Content-Length`)
+        let expected = declared.unwrap_or(limit).min(limit);
+        match self.within(expected, read_capped(response, limit)).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(StoreError::Unavailable(io::ErrorKind::InvalidData)) if limit < type_cap => {
+                Err(unavailable(io::ErrorKind::OutOfMemory))
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// Erro do `get` que para o fallback e os lotes seguintes (o `Engine::scan_manifests` aborta
@@ -723,44 +761,6 @@ impl BlobStore for HubStore {
     async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
         let type_cap = self.cap(id.kind);
         self.get_limited(id, type_cap, type_cap).await
-    }
-
-    /// `GET` de um objeto com teto de leitura `limit` bytes e teto do tipo `type_cap`: um
-    /// `Content-Length` acima de `type_cap` é `InvalidData` (erro por objeto, mesmo com `limit`
-    /// menor); um `Content-Length` acima de `limit` mas dentro do tipo é `OutOfMemory` (o saldo
-    /// do orçamento de `get_manifests`, sem baixar o restante). `check_status` antes da leitura
-    /// mantém o `400` do hub como `InvalidData`, mesmo com `limit` menor que o do tipo. Sem
-    /// `Content-Length` (chunked), o corte em `limit` não distingue os dois casos: corpo acima
-    /// de `limit` vira `OutOfMemory` quando `limit < type_cap` e `InvalidData` quando iguais.
-    async fn get_limited(
-        &self,
-        id: &ObjectId,
-        limit: u64,
-        type_cap: u64,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
-        let url = self.object_url(id);
-        let response = self
-            .send_authed(0, || self.request(reqwest::Method::GET, url.clone()))
-            .await?;
-        if !check_status(response.status())? {
-            return Ok(None);
-        }
-        let declared = response.content_length();
-        if declared.is_some_and(|length| length > type_cap) {
-            return Err(unavailable(io::ErrorKind::InvalidData));
-        }
-        if declared.is_some_and(|length| length > limit) {
-            return Err(unavailable(io::ErrorKind::OutOfMemory));
-        }
-        // o prazo da leitura vem do tamanho declarado (ou do saldo, se não há `Content-Length`)
-        let expected = declared.unwrap_or(limit).min(limit);
-        match self.within(expected, read_capped(response, limit)).await {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(StoreError::Unavailable(io::ErrorKind::InvalidData)) if limit < type_cap => {
-                Err(unavailable(io::ErrorKind::OutOfMemory))
-            }
-            Err(error) => Err(error),
-        }
     }
 
     fn manifest_batch_limit(&self) -> usize {
