@@ -10,9 +10,9 @@
 use crate::disk::{create_private_dir, write_atomic};
 use crate::manifest::Hash32;
 use crate::object::ObjectId;
+use crate::state::read_state_file;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -111,17 +111,12 @@ impl OldSeen {
     pub(crate) fn load(state: &Path) -> OldSeen {
         let mut old = OldSeen::new(MAX_OLD);
         let file = Self::path(state);
-        // `symlink_metadata`: um link no lugar do arquivo não é seguido
-        let ours = fs::symlink_metadata(&file)
-            .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_OLD_BYTES);
-        if !ours {
-            return old;
-        }
-        #[cfg(test)]
-        crate::state::run_state_load_hook();
-        let parsed = fs::read(&file)
+        let bytes = match read_state_file(&file, MAX_OLD_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            _ => return old,
+        };
+        let parsed = serde_json::from_slice::<OldFile>(&bytes)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<OldFile>(&bytes).ok())
             .filter(|f| f.version == OLD_VERSION && f.seen.len() <= old.cap);
         if let Some(parsed) = parsed {
             old.epochs = parsed.seen.iter().map(|e| (e.id.0, e.epoch)).collect();

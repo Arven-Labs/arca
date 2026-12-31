@@ -14,10 +14,9 @@ use crate::disk::{create_private_dir, write_atomic};
 use crate::engine::EngineError;
 use crate::manifest::Hash32;
 use crate::object::{ObjectId, ObjectKind};
+use crate::state::read_state_file;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 
 const FOREIGN_VERSION: u8 = 1;
@@ -71,18 +70,9 @@ impl ForeignAcks {
     /// reconhecido; `unacknowledged` filtra por `contains`).
     pub(crate) fn load(state: &Path) -> Result<ForeignAcks, EngineError> {
         let file = path(state);
-        // `symlink_metadata`: um link no lugar do arquivo não é seguido, vale como corrupção
-        let meta = match fs::symlink_metadata(&file) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ForeignAcks::default()),
-            Err(e) => return Err(EngineError::Io(e.kind())),
+        let Some(bytes) = read_state_file(&file, MAX_FOREIGN_BYTES)? else {
+            return Ok(ForeignAcks::default());
         };
-        if !meta.is_file() || meta.len() > MAX_FOREIGN_BYTES {
-            return Err(EngineError::CorruptState);
-        }
-        #[cfg(test)]
-        crate::state::run_state_load_hook();
-        let bytes = fs::read(&file).map_err(|e| EngineError::Io(e.kind()))?;
         let parsed: ForeignFile =
             serde_json::from_slice(&bytes).map_err(|_| EngineError::CorruptState)?;
         if parsed.version != FOREIGN_VERSION

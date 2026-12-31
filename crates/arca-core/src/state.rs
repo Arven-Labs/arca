@@ -5,7 +5,7 @@
 //! O arquivo é local, `0600`, e **corrupção nunca vale como ausência**: tratá-la assim seria um
 //! jeito de desligar a proteção.
 
-use crate::dirfd::FolderLock;
+use crate::dirfd::{Folder, FolderLock, OpenError};
 use crate::disk::{create_private_dir, write_atomic};
 use crate::engine::EngineError;
 use crate::heads::equivalent_merges;
@@ -14,7 +14,6 @@ use crate::merge::reachable;
 use crate::object::ObjectId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -56,6 +55,43 @@ pub(crate) fn install_state_load_hook(hook: impl FnMut() + 'static) -> StateLoad
     StateLoadHookGuard
 }
 
+/// Lê um arquivo de estado local (`estado.json`, `.foreign`, `.seen`) pelo descritor da
+/// pasta-pai, sem seguir link no último nome e com o teto conferido no arquivo aberto (P-41):
+/// `Folder::read_limited` abre com `O_NOFOLLOW`/`O_NONBLOCK` e para em `max + 1` bytes.
+/// `Ok(None)` se o arquivo ou a pasta-pai não existe; link, pasta, FIFO, arquivo maior que
+/// `max` ou que cresceu depois da conferência: `CorruptState`; erro de E/S: `Io(kind)`.
+pub(crate) fn read_state_file(path: &Path, max: u64) -> Result<Option<Vec<u8>>, EngineError> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Err(EngineError::CorruptState);
+    };
+    let base = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let folder = match Folder::open_beneath(base, Path::new("")) {
+        Ok(folder) => folder,
+        Err(OpenError::NotAFolder) => return Err(EngineError::CorruptState),
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(OpenError::Io(e)) => return Err(EngineError::Io(e.kind())),
+    };
+    match folder.stat(name) {
+        Ok(entry) if entry.is_file && entry.len <= max => {}
+        Ok(_) => return Err(EngineError::CorruptState),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Err(EngineError::CorruptState),
+        Err(e) => return Err(EngineError::Io(e.kind())),
+    }
+    #[cfg(test)]
+    run_state_load_hook();
+    match folder.read_limited(name, max) {
+        Ok(read) => Ok(Some(read.bytes)),
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Err(EngineError::CorruptState),
+        Err(e) => Err(EngineError::Io(e.kind())),
+    }
+}
+
 /// O último manifest aceito e a época das chaves com que foi aceito.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceState {
@@ -76,18 +112,9 @@ impl DeviceState {
     /// `None` se o arquivo não existe (dispositivo que ainda não aceitou nada). Arquivo
     /// ilegível, de versão desconhecida, grande demais ou com campo a mais é `CorruptState`.
     pub fn load(path: &Path) -> Result<Option<DeviceState>, EngineError> {
-        // `symlink_metadata`: um link no lugar do arquivo não é seguido, vale como corrupção
-        let meta = match fs::symlink_metadata(path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(EngineError::Io(e.kind())),
+        let Some(bytes) = read_state_file(path, MAX_STATE_BYTES)? else {
+            return Ok(None);
         };
-        if !meta.is_file() || meta.len() > MAX_STATE_BYTES {
-            return Err(EngineError::CorruptState);
-        }
-        #[cfg(test)]
-        run_state_load_hook();
-        let bytes = fs::read(path).map_err(|e| EngineError::Io(e.kind()))?;
         let file: StateFile =
             serde_json::from_slice(&bytes).map_err(|_| EngineError::CorruptState)?;
         if file.version != STATE_VERSION {
@@ -196,6 +223,7 @@ fn descends_in(state: &DeviceState, index: &Index<'_>, id: &ObjectId) -> bool {
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
+    use std::fs;
 
     fn state(byte: u8) -> DeviceState {
         DeviceState {
