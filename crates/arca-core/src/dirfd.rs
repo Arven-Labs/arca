@@ -839,7 +839,7 @@ mod imp {
         /// `statat` (`ENOENT`), em vez de falhar a listagem inteira: é o que `list_kept` e
         /// `list_conflict_losers` faziam por caminho (P-41).
         pub(crate) fn list_skipping_gone(&self) -> io::Result<Vec<Listed>> {
-            self.list_impl(true)
+            self.list_impl(false)
         }
 
         fn list_impl(&self, skip_gone: bool) -> io::Result<Vec<Listed>> {
