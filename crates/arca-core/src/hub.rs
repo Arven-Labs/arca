@@ -775,7 +775,7 @@ impl BlobStore for HubStore {
         let mut held = 0usize;
         let mut out = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(MAX_BATCH_IDS) {
-            if held >= budget {
+            if held > budget {
                 let error = unavailable(io::ErrorKind::OutOfMemory);
                 out.extend((0..ids.len().saturating_sub(out.len())).map(|_| Err(error.clone())));
                 return out;
