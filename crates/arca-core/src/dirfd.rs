@@ -554,7 +554,7 @@ mod imp {
                     }
                     open_subfolder(&self.fd, name).map(|fd| Folder { fd })
                 }
-                other => other,
+                other => other.map(|fd| Folder { fd }),
             }
         }
 
@@ -1693,13 +1693,14 @@ mod tests {
         fs::write(&path, b"abc").unwrap();
         let folder = Folder::open_beneath(tmp.path(), Path::new("")).unwrap();
         let hook_path = path.clone();
-        probe::set_hash_read_hook(Some(Box::new(move || {
+        let hook: Box<dyn FnMut()> = Box::new(move || {
             let mut file = fs::OpenOptions::new()
                 .append(true)
                 .open(&hook_path)
                 .unwrap();
             std::io::Write::write_all(&mut file, b"d").unwrap();
-        })));
+        });
+        probe::set_hash_read_hook(Some(hook));
         let result = folder.sha256_limited("a", 3);
         probe::set_hash_read_hook(None);
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
