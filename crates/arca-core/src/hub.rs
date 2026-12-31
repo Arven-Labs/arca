@@ -548,7 +548,7 @@ impl HubStore {
             return Err(unavailable(io::ErrorKind::InvalidData));
         }
         if declared.is_some_and(|length| length > limit) {
-            return Err(unavailable(io::ErrorKind::OutOfMemory));
+            return Err(unavailable(io::ErrorKind::InvalidData));
         }
         // o prazo da leitura vem do tamanho declarado (ou do saldo, se não há `Content-Length`)
         let expected = declared.unwrap_or(limit).min(limit);
