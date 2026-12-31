@@ -305,7 +305,7 @@ pub(crate) fn cut_folders_in(
         }
         return Ok(());
     }
-    for entry in folder.list_skipping_gone().map_err(io_error)? {
+    for entry in folder.list().map_err(io_error)? {
         if matches!(entry.kind, ListedKind::Folder) {
             let child_rel = rel.join(&entry.name);
             match folder.open_child(&entry.name) {
