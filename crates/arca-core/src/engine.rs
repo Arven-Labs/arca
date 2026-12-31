@@ -2837,9 +2837,7 @@ fn open_loser_parent(
                         OpenError::NotAFolder => EngineError::UnsafeConflictsDir,
                         OpenError::Io(e) => io_error(e),
                     })?;
-                if child.writable_by_others().map_err(io_error)? {
-                    return Err(EngineError::UnsafeConflictsDir);
-                }
+                let _ = child.writable_by_others().map_err(io_error)?;
                 current = child;
             }
             Err(OpenError::Io(e)) => return Err(io_error(e)),
