@@ -131,7 +131,10 @@ pub(crate) fn sha_in_limited(
     match folder.sha256_limited(name, max) {
         Ok(sha) => Ok(Some(sha)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Err(EngineError::LocalChanges),
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            debug_assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+            Ok(None)
+        }
         Err(e) => Err(EngineError::Io(e.kind())),
     }
 }
