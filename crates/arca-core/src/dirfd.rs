@@ -474,7 +474,7 @@ mod imp {
             let Component::Normal(name) = last else {
                 return Err(OpenError::NotAFolder);
             };
-            let fd = match openat(&fd, *name, DIR.union(OFlags::NOFOLLOW), Mode::empty()) {
+            let fd = match openat(&fd, *name, DIR, Mode::empty()) {
                 Ok(next) => next,
                 Err(e) if e == Errno::LOOP || e == Errno::NOTDIR => {
                     return Err(OpenError::NotAFolder)
