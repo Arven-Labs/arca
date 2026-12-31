@@ -67,7 +67,7 @@ fn manifest_of(
         path: "settings.toml".to_string(),
         class: Class::Config,
         blob: config_blob,
-        size: 1,
+        size: 6,
         sha256: config_sha,
     });
     Manifest {
