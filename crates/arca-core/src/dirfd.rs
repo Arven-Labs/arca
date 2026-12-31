@@ -80,12 +80,14 @@ pub(crate) mod probe {
         });
     }
     #[cfg(unix)]
-    thread_local!(static CREATE_CHILD_HOOK: RefCell<Option<Box<dyn FnMut(&OsStr)>>> =
+    type CreateChildHook = Box<dyn FnMut(&OsStr)>;
+    #[cfg(unix)]
+    thread_local!(static CREATE_CHILD_HOOK: RefCell<Option<CreateChildHook>> =
         const { RefCell::new(None) });
     /// Gancho de teste chamado por `Folder::create_child` quando o `open_child` inicial dá
     /// `NotFound` e antes do `mkdirat`: o teste cria a pasta no meio para cobrir o `EXIST`.
     #[cfg(unix)]
-    pub(crate) fn set_create_child_hook(hook: Option<Box<dyn FnMut(&OsStr)>>) {
+    pub(crate) fn set_create_child_hook(hook: Option<CreateChildHook>) {
         CREATE_CHILD_HOOK.with(|cell| *cell.borrow_mut() = hook);
     }
     #[cfg(unix)]
