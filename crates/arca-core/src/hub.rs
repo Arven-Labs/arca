@@ -777,7 +777,7 @@ impl BlobStore for HubStore {
         for chunk in ids.chunks(MAX_BATCH_IDS) {
             if held >= budget {
                 let error = unavailable(io::ErrorKind::OutOfMemory);
-                out.extend((0..ids.len().saturating_sub(out.len())).map(|_| Err(error.clone())));
+                out.extend((0..chunk.len()).map(|_| Err(error.clone())));
                 return out;
             }
             let part = if chunk.iter().any(|id| id.kind != ObjectKind::Manifest) {
