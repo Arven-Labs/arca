@@ -496,7 +496,7 @@ impl HubStore {
     ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
         match self.try_batch_manifests(ids).await {
             Err(error) => vec![Err(error); ids.len()],
-            Ok(None) => self.get_individually(ids, held, budget).await,
+            Ok(None) => self.get_individually(ids, &mut 0usize, budget).await,
             Ok(Some(batch)) => {
                 let mut out = Vec::with_capacity(ids.len());
                 for (index, (id, found)) in ids.iter().zip(batch).enumerate() {
