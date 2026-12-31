@@ -1239,7 +1239,8 @@ impl<S: BlobStore + Sync> Engine<S> {
     /// é determinística e a gravação é idempotente: se o save falhar ou o processo cair, nada
     /// da fusão foi gravado e a próxima chamada recalcula os mesmos conflitos. Se o save
     /// falhar, o erro volta e as pontas continuam como estavam. Classe sem raiz em `roots` não
-    /// tem perdedor gravado (P-37).
+    /// tem perdedor gravado (P-37). Uma fusão recusada pelo `seal` (teto ou validação) não grava
+    /// perdedor nenhum (P-45).
     pub async fn merge_with_losers(
         &self,
         now_ms: u64,
@@ -1316,13 +1317,6 @@ impl<S: BlobStore + Sync> Engine<S> {
                 return Err(EngineError::MissingObject);
             }
         }
-        // M-1: o perdedor de `config`/`secret` não está em nenhum manifest; grava-se antes do
-        // manifest de fusão, para que uma falha aqui deixe o armazenamento como estava
-        if let Some((dir, roots)) = losers_to {
-            saved = self
-                .save_conflict_losers(&merged.conflicts, dir, roots)
-                .await?;
-        }
         let manifest = Manifest {
             format_version: FORMAT_VERSION as u16,
             key_epoch: self.keys.epoch(),
@@ -1337,12 +1331,21 @@ impl<S: BlobStore + Sync> Engine<S> {
             created_at: now_ms,
             files: merged.files,
         };
-        // a fusão de duas pontas que cabem cada uma pode passar do teto: apagar arquivos aqui não
-        // resolve (o `merge` só une os manifests), então o texto é o do `merge`, sem essa promessa
+        // a fusão de duas pontas que cabem cada uma pode passar do teto (ou cair na validação do
+        // `to_vec`): apagar arquivos aqui não resolve (o `merge` só une os manifests), então o
+        // texto é o do `merge`, sem essa promessa. O `seal` roda antes de gravar o perdedor: uma
+        // fusão recusada não pode deixar cópia de `config`/`secret` no disco (P-45).
         let sealed = manifest.seal(&self.keys).map_err(|e| match e {
             Error::ManifestTooLarge => Error::MergedManifestTooLarge,
             other => other,
         })?;
+        // M-1: o perdedor de `config`/`secret` não está em nenhum manifest; grava-se antes de
+        // publicar o manifest de fusão, para que uma falha aqui deixe o armazenamento como estava
+        if let Some((dir, roots)) = losers_to {
+            saved = self
+                .save_conflict_losers(&merged.conflicts, dir, roots)
+                .await?;
+        }
         self.store.put(&sealed.id, &sealed.bytes).await?;
         // o estado só avança: `guard` aceitou porque ALGUMA ponta continua o aceito, mas o par
         // fundido são as duas primeiras por (counter, hash) e pode não incluí-la. Gravar uma
