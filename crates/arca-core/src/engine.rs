@@ -3205,7 +3205,7 @@ fn mark_committed(
             .iter()
             .find(|d| d.root == *root)
             .map(|d| d.missing.clone())
-            .ok_or(EngineError::CorruptJournal)?;
+            .unwrap_or_default();
         let mut journal = Journal::open(root, planned)
             .with_dirs(missing)
             .in_apply(group);
