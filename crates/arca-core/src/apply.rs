@@ -20,13 +20,13 @@ use std::path::{Path, PathBuf};
 
 #[cfg(all(test, unix))]
 thread_local! {
-    static HASH_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+    static HASH_PRE_OPEN_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(test, unix))]
-pub(crate) fn run_hash_read_hook() {
-    HASH_READ_HOOK.with(|cell| {
+pub(crate) fn run_hash_pre_open_hook() {
+    HASH_PRE_OPEN_HOOK.with(|cell| {
         if let Some(hook) = cell.borrow_mut().as_mut() {
             hook();
         }
@@ -34,21 +34,24 @@ pub(crate) fn run_hash_read_hook() {
 }
 
 #[cfg(all(test, unix))]
-pub(crate) struct HashReadHookGuard;
+pub(crate) struct HashPreOpenHookGuard;
 
 #[cfg(all(test, unix))]
-impl Drop for HashReadHookGuard {
+impl Drop for HashPreOpenHookGuard {
     fn drop(&mut self) {
-        HASH_READ_HOOK.with(|cell| *cell.borrow_mut() = None);
+        HASH_PRE_OPEN_HOOK.with(|cell| *cell.borrow_mut() = None);
     }
 }
 
-/// Roda `hook` entre a conferência de tipo/tamanho e a leitura do arquivo: os testes do P-41
-/// simulam a troca do nome por um link nessa janela.
+/// Roda `hook` antes de `sha_in_limited` chamar `Folder::sha256_limited` (antes, portanto, do
+/// `open`/`fstat` do nome): os testes do P-41 simulam a troca do nome por link ou um arquivo
+/// maior entre a listagem/conferência do chamador e a abertura pelo descritor. A janela depois
+/// do `fstat` e antes da leitura tem o gancho próprio em `dirfd::probe::set_hash_read_hook`.
 #[cfg(all(test, unix))]
-pub(crate) fn install_hash_read_hook(hook: impl FnMut() + 'static) -> HashReadHookGuard {
-    HASH_READ_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
-    HashReadHookGuard
+#[must_use]
+pub(crate) fn install_hash_pre_open_hook(hook: impl FnMut() + 'static) -> HashPreOpenHookGuard {
+    HASH_PRE_OPEN_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+    HashPreOpenHookGuard
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,7 +127,7 @@ pub(crate) fn sha_in_limited(
     max: u64,
 ) -> Result<Option<Hash32>, EngineError> {
     #[cfg(all(test, unix))]
-    run_hash_read_hook();
+    run_hash_pre_open_hook();
     match folder.sha256_limited(name, max) {
         Ok(sha) => Ok(Some(sha)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -702,19 +705,34 @@ mod tests {
                 "{name}"
             );
         }
-        fs::write(tmp.path().join("cresce"), b"abc").unwrap();
-        let hook_path = tmp.path().join("cresce");
-        let _hook = install_hash_read_hook(move || {
-            let mut file = fs::OpenOptions::new()
-                .append(true)
-                .open(&hook_path)
-                .unwrap();
-            std::io::Write::write_all(&mut file, b"d").unwrap();
-        });
-        assert_eq!(
-            sha_in_limited(&folder, "cresce", 3),
-            Err(EngineError::LocalChanges)
-        );
+        // crescimento antes do open/fstat (o chamador listou/conferiu o tamanho antigo)
+        {
+            fs::write(tmp.path().join("cresce"), b"abc").unwrap();
+            let hook_path = tmp.path().join("cresce");
+            let _hook = install_hash_pre_open_hook(move || {
+                append_byte(&hook_path);
+            });
+            assert_eq!(
+                sha_in_limited(&folder, "cresce", 3),
+                Err(EngineError::LocalChanges)
+            );
+        }
+        // crescimento depois do fstat e antes da leitura (gancho dentro de `sha256_limited`):
+        // prova o teto do `hash_reader_limited` usado por `sha_in_limited`
+        {
+            fs::write(tmp.path().join("cresce_no_open"), b"abc").unwrap();
+            let hook_path = tmp.path().join("cresce_no_open");
+            let hook: Box<dyn FnMut()> = Box::new(move || append_byte(&hook_path));
+            crate::dirfd::probe::set_hash_read_hook(Some(hook));
+            let result = sha_in_limited(&folder, "cresce_no_open", 3);
+            crate::dirfd::probe::set_hash_read_hook(None);
+            assert_eq!(result, Err(EngineError::LocalChanges));
+        }
+    }
+
+    fn append_byte(path: &Path) {
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        std::io::Write::write_all(&mut file, b"d").unwrap();
     }
 
     fn planned(kind: Kind, root: &Path, name: &str, from: Option<&[u8]>) -> Planned {

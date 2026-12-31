@@ -148,7 +148,8 @@ fn collect(
         return Ok(());
     }
     // a pasta é lida pelo descritor aberto (`Folder::list` não segue link em cada entrada; P-41)
-    let listed = folder.list().map_err(io_error)?;
+    // e a entrada que sumiu entre a listagem e o `statat` é pulada, como antes
+    let listed = folder.list_skipping_gone().map_err(io_error)?;
     for entry in listed {
         let name = entry.name;
         let child_rel = rel.join(&name);
@@ -201,8 +202,9 @@ fn collect(
                 let edited = if len > MAX_FILE_BYTES {
                     true
                 } else {
-                    // some entre a listagem e a leitura: não está mais lá; link, pasta, FIFO,
-                    // maior que o teto ou arquivo que cresce: `LocalChanges`, sem seguir link
+                    // some entre a listagem e a leitura: não está mais lá; no Unix, link, pasta,
+                    // FIFO, maior que o teto ou arquivo que cresce: `LocalChanges`, sem seguir
+                    // link (fora do Unix, como o `sha256_limited` do `Folder` por caminho)
                     match sha_in_limited(folder, name, MAX_FILE_BYTES)? {
                         Some(sha) => sha.0[..8] != prefix,
                         None => continue,
@@ -271,11 +273,11 @@ pub(crate) fn list(dir: &Path) -> Result<Vec<LoserCopy>, EngineError> {
 /// A pasta anotada **não prova** que há uma cópia ou um `.arca-kept-*` nela: é só "a listagem não
 /// olhou aqui" (no `vault` pode ser dado comum da pessoa).
 ///
-/// Falha fechada, e **não "como o `collect`"**: esta função lê (`read_dir` e o 1º `next`) a pasta
-/// de profundidade `MAX_DEPTH + 1`, que o `collect` nunca lê. Erro de E/S nela (que não seja
-/// "não existe"), como pasta sem permissão, devolve `Err` para o percurso inteiro, mesmo com um
-/// corte válido ao lado. Quem cai sempre nisso é quem tem uma pasta de corte ilegível, e sai
-/// dando permissão a ela, movendo ou apagando a pasta por fora.
+/// Falha fechada, e **não "como o `collect`"**: esta função lê (`Folder::list_skipping_gone` e
+/// `Folder::is_empty`) a pasta de profundidade `MAX_DEPTH + 1`, que o `collect` nunca lê. Erro de
+/// E/S nela (que não seja "não existe"), como pasta sem permissão, devolve `Err` para o percurso
+/// inteiro, mesmo com um corte válido ao lado. Quem cai sempre nisso é quem tem uma pasta de corte
+/// ilegível, e sai dando permissão a ela, movendo ou apagando a pasta por fora.
 pub(crate) fn cut_folders(
     root: &Path,
     depth: usize,
@@ -303,7 +305,7 @@ pub(crate) fn cut_folders_in(
         }
         return Ok(());
     }
-    for entry in folder.list().map_err(io_error)? {
+    for entry in folder.list_skipping_gone().map_err(io_error)? {
         if matches!(entry.kind, ListedKind::Folder) {
             let child_rel = rel.join(&entry.name);
             match folder.open_child(&entry.name) {
@@ -648,7 +650,7 @@ mod tests {
         let target = outside.path().join("fora");
         fs::write(&target, b"original").unwrap();
         let (hook_file, hook_target) = (file, target);
-        let _hook = crate::apply::install_hash_read_hook(move || {
+        let _hook = crate::apply::install_hash_pre_open_hook(move || {
             fs::remove_file(&hook_file).unwrap();
             std::os::unix::fs::symlink(&hook_target, &hook_file).unwrap();
         });
@@ -665,7 +667,7 @@ mod tests {
         let dir = tmp.path();
         let file = put(dir, "config", "a.toml", "pa", b"original");
         let hook_path = file.clone();
-        let _hook = crate::apply::install_hash_read_hook(move || {
+        let _hook = crate::apply::install_hash_pre_open_hook(move || {
             fs::remove_file(&hook_path).unwrap();
             fs::File::create(&hook_path)
                 .unwrap()

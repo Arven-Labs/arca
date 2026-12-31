@@ -54,7 +54,8 @@ fn collect(
         return Ok(());
     }
     // a pasta é lida pelo descritor aberto (`Folder::list` não segue link em cada entrada; P-41)
-    let listed = folder.list().map_err(io_error)?;
+    // e a entrada que sumiu entre a listagem e o `statat` é pulada, como antes
+    let listed = folder.list_skipping_gone().map_err(io_error)?;
     for entry in listed {
         let name = entry.name;
         let child_rel = rel.join(&name);
@@ -76,8 +77,9 @@ fn collect(
                 let edited = if len > MAX_FILE_BYTES {
                     true
                 } else {
-                    // some entre a listagem e a leitura: não está mais lá; link, pasta, FIFO,
-                    // maior que o teto ou arquivo que cresce: `LocalChanges`, sem seguir link
+                    // some entre a listagem e a leitura: não está mais lá; no Unix, link, pasta,
+                    // FIFO, maior que o teto ou arquivo que cresce: `LocalChanges`, sem seguir
+                    // link (fora do Unix, como o `sha256_limited` do `Folder` por caminho)
                     match sha_in_limited(folder, name, MAX_FILE_BYTES)? {
                         Some(sha) => sha.0[..8] != prefix,
                         None => continue,
@@ -347,7 +349,7 @@ mod tests {
         let target = outside.path().join("fora");
         fs::write(&target, b"token-velho").unwrap();
         let (hook_file, hook_target) = (file, target);
-        let _hook = crate::apply::install_hash_read_hook(move || {
+        let _hook = crate::apply::install_hash_pre_open_hook(move || {
             fs::remove_file(&hook_file).unwrap();
             std::os::unix::fs::symlink(&hook_target, &hook_file).unwrap();
         });
@@ -355,6 +357,16 @@ mod tests {
             list(&[(Class::Secret, secret)]),
             Err(EngineError::LocalChanges)
         );
+    }
+
+    /// P-41: raiz que ainda não existe é lista vazia (não erro), como o `fs::read_dir` antigo
+    /// tratava; vale nos dois ramos do `Folder` (no não-Unix, `open_beneath` confere a base).
+    #[test]
+    fn list_of_a_missing_root_is_empty() {
+        let tmp = TempDir::new();
+        let missing = tmp.path().join("nao-existe");
+        assert_eq!(list(&[(Class::Secret, missing.clone())]).unwrap(), vec![]);
+        assert_eq!(list_too_deep(&[(Class::Secret, missing)]).unwrap(), vec![]);
     }
 
     #[test]

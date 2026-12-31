@@ -79,6 +79,24 @@ pub(crate) mod probe {
             }
         });
     }
+    #[cfg(unix)]
+    thread_local!(static CREATE_CHILD_HOOK: RefCell<Option<Box<dyn FnMut(&OsStr)>>> =
+        const { RefCell::new(None) });
+    /// Gancho de teste chamado por `Folder::create_child` quando o `open_child` inicial dá
+    /// `NotFound` e antes do `mkdirat`: o teste cria a pasta no meio para cobrir o `EXIST`.
+    #[cfg(unix)]
+    pub(crate) fn set_create_child_hook(hook: Option<Box<dyn FnMut(&OsStr)>>) {
+        CREATE_CHILD_HOOK.with(|cell| *cell.borrow_mut() = hook);
+    }
+    #[cfg(unix)]
+    pub(crate) fn run_create_child_hook(name: &OsStr) {
+        CREATE_CHILD_HOOK.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some(hook) = slot.as_mut() {
+                hook(name);
+            }
+        });
+    }
 }
 #[cfg(not(test))]
 mod probe {
@@ -150,14 +168,17 @@ fn hash_reader(mut reader: impl Read) -> io::Result<Hash32> {
     Ok(Hash32(hasher.finalize().into()))
 }
 
-/// Como `hash_reader`, mas para em `max + 1` bytes e recusa (`InvalidInput`) se o que chega
-/// passar de `max` (teto conferido no descritor aberto, P-41).
+/// Como `hash_reader`, mas lê no máximo `max + 1` bytes e recusa (`InvalidInput`) se o que
+/// chega passar de `max` (teto conferido no descritor aberto, P-41). A leitura pede ao `Read`
+/// só o que falta para `max + 1`, então não consome além do teto.
 fn hash_reader_limited(mut reader: impl Read, max: u64) -> io::Result<Hash32> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
+    let mut pending = max.saturating_add(1);
     let mut total: u64 = 0;
-    loop {
-        let read = reader.read(&mut buffer)?;
+    while pending > 0 {
+        let want = usize::try_from(pending.min(buffer.len() as u64)).unwrap_or(buffer.len());
+        let read = reader.read(&mut buffer[..want])?;
         if read == 0 {
             break;
         }
@@ -166,6 +187,7 @@ fn hash_reader_limited(mut reader: impl Read, max: u64) -> io::Result<Hash32> {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         hasher.update(&buffer[..read]);
+        pending -= read as u64;
     }
     Ok(Hash32(hasher.finalize().into()))
 }
@@ -542,11 +564,14 @@ mod imp {
 
         /// Como `open_child`, mas cria com `0o700` (`mkdirat` + `fsync` da pasta) se não existe;
         /// link ou arquivo continua `NotAFolder`. Se outro processo criou no meio-tempo, reabre
-        /// sem seguir link.
+        /// sem seguir link. `name` tem de ser um componente simples (sem `.`, `..`, `/` ou NUL);
+        /// os chamadores validam o caminho antes (`validate_path`/`plain_name`).
         pub(crate) fn create_child(&self, name: &OsStr) -> Result<Folder, OpenError> {
             match open_subfolder(&self.fd, name) {
                 Ok(fd) => Ok(Folder { fd }),
                 Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                    #[cfg(test)]
+                    super::probe::run_create_child_hook(name);
                     match mkdirat(&self.fd, name, Mode::RWXU) {
                         Ok(()) => sync_fd(&self.fd).map_err(OpenError::Io)?,
                         Err(e) if e == Errno::EXIST => {}
@@ -775,6 +800,17 @@ mod imp {
         /// (macOS) a fonte do `rustix` 1.1.6 (`backend/libc/fs/dir.rs:123-127`) trata `ENOENT` de
         /// `openat` como iteração vazia — não medido.
         pub(crate) fn list(&self) -> io::Result<Vec<Listed>> {
+            self.list_impl(false)
+        }
+
+        /// Como `list`, mas pula (`continue`) a entrada que sumiu entre a leitura da pasta e o
+        /// `statat` (`ENOENT`), em vez de falhar a listagem inteira: é o que `list_kept` e
+        /// `list_conflict_losers` faziam por caminho (P-41).
+        pub(crate) fn list_skipping_gone(&self) -> io::Result<Vec<Listed>> {
+            self.list_impl(true)
+        }
+
+        fn list_impl(&self, skip_gone: bool) -> io::Result<Vec<Listed>> {
             let mut listed = Vec::new();
             for entry in Dir::read_from(&self.fd)? {
                 let entry = entry?;
@@ -784,7 +820,11 @@ mod imp {
                 }
                 #[cfg(test)]
                 super::probe::run_list_entry_hook(OsStr::from_bytes(name.to_bytes()));
-                let st = statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                let st = match statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(st) => st,
+                    Err(e) if skip_gone && e == Errno::NOENT => continue,
+                    Err(e) => return Err(e.into()),
+                };
                 let kind = match FileType::from_raw_mode(st.st_mode) {
                     FileType::RegularFile => ListedKind::File {
                         len: u64::try_from(st.st_size).unwrap_or(0),
@@ -953,6 +993,15 @@ mod imp {
 
         pub(crate) fn open_beneath(base: &Path, relative: &Path) -> Result<Folder, OpenError> {
             let mut walk = base.to_path_buf();
+            // como o ramo Unix (open_base), a base tem de existir e ser pasta mesmo com
+            // `relative` vazio (antes só era conferida quando havia componente em `relative`)
+            if relative.components().next().is_none() {
+                match fs::metadata(&walk) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => return Err(OpenError::Io(io::ErrorKind::NotADirectory.into())),
+                    Err(e) => return Err(OpenError::Io(e)),
+                }
+            }
             for part in relative.components() {
                 walk.push(part);
                 match fs::symlink_metadata(&walk) {
@@ -981,7 +1030,8 @@ mod imp {
             }
         }
 
-        /// Como `open_child`, mas cria a pasta (`0o700`) se não existe.
+        /// Como `open_child`, mas cria a pasta (`0o700`) se não existe. `name` tem de ser um
+        /// componente simples (sem `.`, `..`, `/` ou NUL); os chamadores validam o caminho.
         pub(crate) fn create_child(&self, name: &std::ffi::OsStr) -> Result<Folder, OpenError> {
             let path = self.path.join(name);
             match fs::symlink_metadata(&path) {
@@ -1092,18 +1142,38 @@ mod imp {
 
         /// Fora do Unix a listagem usa o caminho: o limite de caminho do sistema continua valendo.
         pub(crate) fn list(&self) -> io::Result<Vec<Listed>> {
+            self.list_impl(false)
+        }
+
+        /// Como `list`, mas pula a entrada que sumiu (`NotFound`), como o ramo Unix.
+        pub(crate) fn list_skipping_gone(&self) -> io::Result<Vec<Listed>> {
+            self.list_impl(true)
+        }
+
+        fn list_impl(&self, skip_gone: bool) -> io::Result<Vec<Listed>> {
             let mut listed = Vec::new();
             for entry in fs::read_dir(&self.path)? {
-                let entry = entry?;
-                let file_type = entry.file_type()?;
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) if skip_gone && e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                let file_type = match entry.file_type() {
+                    Ok(file_type) => file_type,
+                    Err(e) if skip_gone && e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
                 let kind = if file_type.is_symlink() {
                     ListedKind::Link
                 } else if file_type.is_dir() {
                     ListedKind::Folder
                 } else if file_type.is_file() {
-                    ListedKind::File {
-                        len: entry.metadata()?.len(),
-                    }
+                    let len = match entry.metadata() {
+                        Ok(meta) => meta.len(),
+                        Err(e) if skip_gone && e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    };
+                    ListedKind::File { len }
                 } else {
                     ListedKind::Other
                 };
@@ -1709,25 +1779,79 @@ mod tests {
 
     #[test]
     fn create_child_creates_missing_and_refuses_a_link() {
+        use std::ffi::OsStr;
         use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new();
         let outside = TempDir::new();
         symlink(outside.path(), tmp.path().join("link")).unwrap();
+        fs::write(tmp.path().join("arquivo"), b"x").unwrap();
         let folder = Folder::open_beneath(tmp.path(), Path::new("")).unwrap();
-        let child = folder.create_child(std::ffi::OsStr::new("novo")).unwrap();
+        let before = probe::syncs();
+        let child = folder.create_child(OsStr::new("novo")).unwrap();
         assert!(child.is_empty().unwrap());
+        assert_eq!(probe::syncs() - before, 1);
         let mode = fs::metadata(tmp.path().join("novo"))
             .unwrap()
             .permissions()
             .mode()
             & 0o777;
         assert_eq!(mode, 0o700);
-        assert!(folder.create_child(std::ffi::OsStr::new("novo")).is_ok());
+        assert!(folder.create_child(OsStr::new("novo")).is_ok());
+        assert_eq!(probe::syncs() - before, 1);
         assert!(matches!(
-            folder.create_child(std::ffi::OsStr::new("link")),
+            folder.create_child(OsStr::new("link")),
             Err(OpenError::NotAFolder)
         ));
+        assert!(matches!(
+            folder.create_child(OsStr::new("arquivo")),
+            Err(OpenError::NotAFolder)
+        ));
+        // outro processo cria a pasta entre o `open_child` e o `mkdirat`: `EXIST` reabre
+        let root = tmp.path().to_path_buf();
+        let hook: Box<dyn FnMut(&OsStr)> = Box::new(move |name| {
+            if name == OsStr::new("corrida") {
+                fs::create_dir(root.join("corrida")).unwrap();
+            }
+        });
+        probe::set_create_child_hook(Some(hook));
+        let raced = folder.create_child(OsStr::new("corrida"));
+        probe::set_create_child_hook(None);
+        assert!(raced.is_ok());
+        assert!(tmp.path().join("corrida").is_dir());
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn hash_reader_limited_reads_at_most_max_plus_one_bytes() {
+        use std::io::Cursor;
+        let mut reader = Cursor::new(vec![0u8; 100_000]);
+        let err = hash_reader_limited(&mut reader, 3).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(reader.position(), 4);
+    }
+
+    #[test]
+    fn list_skipping_gone_skips_an_entry_that_vanishes_and_list_fails() {
+        let tmp = TempDir::new();
+        fs::write(tmp.path().join("a"), b"1").unwrap();
+        fs::write(tmp.path().join("b"), b"2").unwrap();
+        let folder = Folder::open_beneath(tmp.path(), Path::new("")).unwrap();
+        let gone = tmp.path().join("a");
+        probe::set_list_entry_hook(Some(Box::new(move |name| {
+            if name == std::ffi::OsStr::new("a") {
+                let _ = fs::remove_file(&gone);
+            }
+        })));
+        let strict = folder.list();
+        let tolerant = folder.list_skipping_gone();
+        probe::set_list_entry_hook(None);
+        assert_eq!(strict.unwrap_err().kind(), io::ErrorKind::NotFound);
+        let names: Vec<_> = tolerant
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("b")]);
     }
 
     #[test]
