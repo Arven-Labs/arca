@@ -2640,11 +2640,11 @@ where
     run(move || {
         #[cfg(test)]
         run_state_write_hooks(&path, StateWriteStage::BeforeSave);
+        // a guarda sai antes da gravação (mutação)
+        drop(guard);
         let result = f(&path);
         #[cfg(test)]
         run_state_write_hooks(&path, StateWriteStage::AfterSave);
-        // a guarda só sai depois da gravação: cancelar a chamada não solta a trava no meio
-        drop(guard);
         #[cfg(test)]
         run_state_write_hooks(&path, StateWriteStage::AfterDrop);
         result
