@@ -3208,7 +3208,8 @@ fn mark_committed(
             .ok_or(EngineError::CorruptJournal)?;
         let mut journal = Journal::open(root, planned)
             .with_dirs(missing)
-            .in_apply(group);
+            .in_apply(group)
+            .with_dirs(Vec::new());
         journal.phase = Phase::Committed;
         #[cfg(test)]
         run_mark_hooks(root)?;
