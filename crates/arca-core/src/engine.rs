@@ -3269,12 +3269,15 @@ fn open_restore_root(root: &Path, created: &[PathBuf]) -> Result<Folder, EngineE
     }
 }
 
+/// As raízes abertas (`Folder`) e as travas das raízes da restauração.
+type OpenedRoots = (Vec<(PathBuf, Folder)>, Vec<FolderLock>);
+
 /// Abre e trava as raízes da restauração, guardando o `Folder` aberto de cada uma para gravar e
 /// desfazer por ele (P-45/C1). Ordena os caminhos como `lock_roots` para a ordem das travas.
 fn open_and_lock_restore_roots(
     roots: &[PathBuf],
     created: &[PathBuf],
-) -> Result<(Vec<(PathBuf, Folder)>, Vec<FolderLock>), EngineError> {
+) -> Result<OpenedRoots, EngineError> {
     let mut sorted: Vec<PathBuf> = roots.to_vec();
     sorted.sort();
     sorted.dedup();
