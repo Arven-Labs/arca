@@ -346,10 +346,15 @@ impl BlobStore for S3Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::stream::BoxStream;
     use object_store::memory::InMemory;
     use object_store::path::Path;
-    use object_store::{ObjectStoreExt, PutPayload};
+    use object_store::{ObjectMeta, ObjectStoreExt, PutPayload};
+    use std::future::Future;
     use std::io;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     fn mem_store(consistent_list: bool) -> (S3Store, Arc<InMemory>) {
         let mem = Arc::new(InMemory::new());
@@ -801,6 +806,221 @@ mod tests {
             let shown = format!("{mapped:?} {mapped}");
             assert!(!shown.contains("AKIDVAZADO") && !shown.contains("segredo.example.com"));
         }
+    }
+
+    // ---- erro de stream no `walk` (P-45 (4)) ----
+
+    type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+    /// Envolve um `InMemory` e roteiriza o `list` com um roteiro fixo de `ObjectMeta`/erro; as
+    /// operações diretas vão para o `InMemory` (o default `list_with_offset`, omitido, cairia
+    /// neste `list`). Conta cada item puxado do fluxo para provar onde o `walk` parou.
+    struct ScriptedListStore {
+        inner: Arc<InMemory>,
+        script: Mutex<Option<Vec<object_store::Result<ObjectMeta>>>>,
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl std::fmt::Display for ScriptedListStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ScriptedListStore")
+        }
+    }
+
+    impl std::fmt::Debug for ScriptedListStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ScriptedListStore").finish_non_exhaustive()
+        }
+    }
+
+    #[allow(clippy::missing_trait_methods)]
+    impl ObjectStore for ScriptedListStore {
+        fn put_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 Path,
+            payload: PutPayload,
+            opts: object_store::PutOptions,
+        ) -> BoxFuture<'async_trait, object_store::Result<object_store::PutResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.put_opts(location, payload, opts).await })
+        }
+
+        fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> BoxFuture<'async_trait, object_store::Result<Box<dyn object_store::MultipartUpload>>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.put_multipart_opts(location, opts).await })
+        }
+
+        fn get_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 Path,
+            options: object_store::GetOptions,
+        ) -> BoxFuture<'async_trait, object_store::Result<object_store::GetResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.get_opts(location, options).await })
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            _prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            let script = self
+                .script
+                .lock()
+                .unwrap()
+                .take()
+                .expect("list chamado duas vezes no fake");
+            let polls = self.polls.clone();
+            futures_util::stream::iter(script)
+                .map(move |item| {
+                    polls.fetch_add(1, Ordering::SeqCst);
+                    item
+                })
+                .boxed()
+        }
+
+        fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            prefix: Option<&'life1 Path>,
+        ) -> BoxFuture<'async_trait, object_store::Result<object_store::ListResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.list_with_delimiter(prefix).await })
+        }
+
+        fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            from: &'life1 Path,
+            to: &'life2 Path,
+            options: object_store::CopyOptions,
+        ) -> BoxFuture<'async_trait, object_store::Result<()>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.copy_opts(from, to, options).await })
+        }
+    }
+
+    fn scripted_store(
+        inner: Arc<InMemory>,
+        script: Vec<object_store::Result<ObjectMeta>>,
+    ) -> (S3Store, Arc<AtomicUsize>) {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let fake = Arc::new(ScriptedListStore {
+            inner,
+            script: Mutex::new(Some(script)),
+            polls: polls.clone(),
+        });
+        (S3Store::from_object_store(fake, false), polls)
+    }
+
+    #[tokio::test]
+    async fn walk_maps_a_stream_error_through_map_error_and_stops_listing() {
+        let boxed = |m: &str| -> Box<dyn std::error::Error + Send + Sync> { m.to_string().into() };
+        let invalid_path = object_store::Error::from(Path::parse("blob//x").unwrap_err());
+        let cases: Vec<(object_store::Error, io::ErrorKind)> = vec![
+            (
+                object_store::Error::Unauthenticated {
+                    path: "blob/x".to_string(),
+                    source: boxed("SEGREDO-AKID"),
+                },
+                io::ErrorKind::PermissionDenied,
+            ),
+            (
+                object_store::Error::PermissionDenied {
+                    path: "blob/x".to_string(),
+                    source: boxed("SEGREDO-AKID"),
+                },
+                io::ErrorKind::PermissionDenied,
+            ),
+            (
+                object_store::Error::NotSupported {
+                    source: boxed("SEGREDO-ENDPOINT"),
+                },
+                io::ErrorKind::Unsupported,
+            ),
+            (
+                object_store::Error::NotImplemented {
+                    operation: "list".to_string(),
+                    implementer: "fake".to_string(),
+                },
+                io::ErrorKind::Unsupported,
+            ),
+            (invalid_path, io::ErrorKind::InvalidData),
+            (
+                object_store::Error::NotFound {
+                    path: "blob/x".to_string(),
+                    source: boxed("SEGREDO-AKID"),
+                },
+                io::ErrorKind::Other,
+            ),
+            (
+                object_store::Error::Generic {
+                    store: "S3",
+                    source: boxed("SEGREDO-ENDPOINT"),
+                },
+                io::ErrorKind::Other,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (err, kind) in cases {
+            let inner = Arc::new(InMemory::new());
+            let (before, bytes_before) = obj(ObjectKind::Blob, b"antes");
+            let (after, bytes_after) = obj(ObjectKind::Blob, b"depois");
+            raw_put(&inner, &before.to_string(), &bytes_before).await;
+            raw_put(&inner, &after.to_string(), &bytes_after).await;
+            let mut metas: Vec<ObjectMeta> = inner
+                .list(Some(&Path::from("blob")))
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .expect("premissa: listar o InMemory");
+            assert_eq!(metas.len(), 2, "premissa: dois objetos no InMemory");
+            let after_meta = metas.pop().unwrap();
+            let before_meta = metas.pop().unwrap();
+            let (s, polls) = scripted_store(inner, vec![Ok(before_meta), Err(err), Ok(after_meta)]);
+            let got = s.list(ObjectKind::Blob).await;
+            let want = Err(StoreError::Unavailable(kind));
+            if got != want {
+                failures.push(format!("{kind:?}: {got:?}, esperava {want:?}"));
+            }
+            let polls = polls.load(Ordering::SeqCst);
+            if polls != 2 {
+                failures.push(format!(
+                    "{kind:?}: o fluxo foi lido {polls} vezes, esperava 2"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ---- configuração ----
