@@ -310,7 +310,7 @@ mod imp {
                                 None => mkdirat(CWD, name, Mode::RWXU),
                             };
                             match made {
-                                Ok(()) => created.push(walk.clone()),
+                                Ok(()) => created.push(PathBuf::new()),
                                 Err(Errno::EXIST) => {}
                                 Err(e) => return Err(e.into()),
                             }
