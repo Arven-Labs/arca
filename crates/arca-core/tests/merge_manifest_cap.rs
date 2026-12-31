@@ -12,7 +12,7 @@
 use arca_core::disk::DiskStore;
 use arca_core::engine::{Engine, EngineError, Roots};
 use arca_core::manifest::{Class, FileEntry, Hash32, Manifest, MAX_MANIFEST_JSON_BYTES};
-use arca_core::merge::{merge_files, Side};
+use arca_core::merge::{merge_files, Conflict, Side};
 use arca_core::store::BlobStore;
 use arca_core::{seal, EpochKeys, Error, ObjectKind, VaultKey, FORMAT_VERSION};
 use sha2::{Digest, Sha256};
@@ -38,6 +38,28 @@ impl Drop for Tmp {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// Prova que o conflito do cenário tem um perdedor que `save_conflict_losers` de fato gravaria
+/// (blob presente, `size`/`sha256` conferem, raiz da classe ligada), numa pasta de prova que não
+/// é a que a recusa precisa deixar vazia.
+async fn assert_loser_is_writable(
+    engine: &Engine<DiskStore>,
+    conflicts: &[Conflict],
+    roots: &Roots,
+    tmp: &Tmp,
+    probe_name: &str,
+) {
+    let probe = tmp.0.join(probe_name);
+    let would = engine
+        .save_conflict_losers(conflicts, &probe, roots)
+        .await
+        .unwrap();
+    assert_eq!(
+        (would.saved, would.already),
+        (1, 0),
+        "o perdedor do cenário precisa poder ser gravado"
+    );
 }
 
 /// Manifest de `device` com `FILES_PER_DEVICE` arquivos de caminho ~3.850 bytes (15 componentes
@@ -188,6 +210,14 @@ async fn a_merge_that_would_pass_the_json_ceiling_refuses_and_writes_nothing() {
     };
     let conflicts_dir = tmp.0.join("conflitos");
     fs::create_dir_all(&conflicts_dir).unwrap();
+    assert_loser_is_writable(
+        &engine,
+        &computed.conflicts,
+        &roots,
+        &tmp,
+        "conflitos-prova",
+    )
+    .await;
     let saved = engine
         .merge_with_losers(2_000, &conflicts_dir, &roots)
         .await;
@@ -206,4 +236,109 @@ async fn a_merge_that_would_pass_the_json_ceiling_refuses_and_writes_nothing() {
         written.is_empty(),
         "a fusão recusada não pode deixar cópia de perdedor: {written:?}"
     );
+    let heads = engine.heads().await.unwrap();
+    assert_eq!(heads.tips.len(), 2, "as duas pontas continuam");
+    assert!(heads.rejected.is_empty(), "nenhum manifest ilegível");
+}
+
+/// Uma fusão que não passa na validação do `seal` (aqui, caminhos que só diferem por caixa:
+/// `A.md` de um lado, `a.md` do outro) também é recusada antes de gravar o perdedor de `config`.
+#[tokio::test]
+async fn a_merge_with_paths_differing_only_by_case_refuses_before_saving_the_loser() {
+    let tmp = Tmp::new();
+    let store = DiskStore::open(tmp.0.join("store")).unwrap();
+    let keys = EpochKeys::derive(&VaultKey::from_bytes([4u8; 32]), 1);
+    let vault_blob = seal(&keys, ObjectKind::Blob, b"v").unwrap();
+    let config_a = seal(&keys, ObjectKind::Blob, b"from-a").unwrap();
+    let config_b = seal(&keys, ObjectKind::Blob, b"from-b").unwrap();
+    for blob in [&vault_blob, &config_a, &config_b] {
+        store.put(&blob.id, &blob.bytes).await.unwrap();
+    }
+    let vault = Hash32(vault_blob.id.hash);
+    let config_entry = |blob: &arca_core::Sealed, data: &[u8]| FileEntry {
+        path: "settings.toml".to_string(),
+        class: Class::Config,
+        blob: Hash32(blob.id.hash),
+        size: data.len() as u64,
+        sha256: Hash32(Sha256::digest(data).into()),
+    };
+    let manifest = |device: &str, vault_path: &str, config: FileEntry| Manifest {
+        format_version: FORMAT_VERSION as u16,
+        key_epoch: 1,
+        base_version: None,
+        merged_from: vec![],
+        counter: 1,
+        device: device.to_string(),
+        created_at: 1_793_455_331_000,
+        files: vec![
+            FileEntry {
+                path: vault_path.to_string(),
+                class: Class::Vault,
+                blob: vault,
+                size: 1,
+                sha256: Hash32(Sha256::digest(b"v").into()),
+            },
+            config,
+        ],
+    };
+    let (a, b) = (
+        manifest("disp-a", "A.md", config_entry(&config_a, b"from-a")),
+        manifest("disp-b", "a.md", config_entry(&config_b, b"from-b")),
+    );
+    let sealed_a = a.seal(&keys).unwrap();
+    let sealed_b = b.seal(&keys).unwrap();
+    let (id_a, id_b) = (sealed_a.id, sealed_b.id);
+    store.put(&sealed_a.id, &sealed_a.bytes).await.unwrap();
+    store.put(&sealed_b.id, &sealed_b.bytes).await.unwrap();
+    let computed = merge_files(
+        &[],
+        Side {
+            id: id_a,
+            manifest: &a,
+        },
+        Side {
+            id: id_b,
+            manifest: &b,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        computed.conflicts.len(),
+        1,
+        "precisa de um conflito de config"
+    );
+
+    let engine = Engine::new(store, keys, "disp-a").unwrap();
+    assert_eq!(engine.heads().await.unwrap().tips.len(), 2, "duas pontas");
+    let roots = Roots {
+        config: Some(tmp.0.join("config-vivo")),
+        ..Roots::default()
+    };
+    let conflicts_dir = tmp.0.join("conflitos");
+    fs::create_dir_all(&conflicts_dir).unwrap();
+    assert_loser_is_writable(
+        &engine,
+        &computed.conflicts,
+        &roots,
+        &tmp,
+        "conflitos-prova",
+    )
+    .await;
+    let result = engine
+        .merge_with_losers(2_000, &conflicts_dir, &roots)
+        .await;
+    assert_eq!(
+        result,
+        Err(EngineError::Object(Error::InvalidManifest(
+            "paths differ only by case"
+        ))),
+        "o merge_with_losers deveria recusar na validação do manifest"
+    );
+    let written: Vec<_> = fs::read_dir(&conflicts_dir).unwrap().collect();
+    assert!(
+        written.is_empty(),
+        "a fusão recusada não pode deixar cópia de perdedor: {written:?}"
+    );
+    let heads = engine.heads().await.unwrap();
+    assert_eq!(heads.tips.len(), 2, "as duas pontas continuam");
 }
