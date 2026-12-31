@@ -5196,6 +5196,8 @@ mod tests {
         /// Roda uma vez quando o `get` do blob em `failing` vai falhar, antes de devolver o
         /// erro: o teste simula uma troca na pasta criada nesse meio-tempo.
         on_failing_get: Option<Box<dyn FnOnce() + Send>>,
+        /// Roda uma vez no `get` bem-sucedido do blob `id`, antes de devolver os bytes.
+        on_get: Option<([u8; 32], Box<dyn FnOnce() + Send>)>,
     }
 
     impl LaggedList {
@@ -5245,6 +5247,11 @@ mod tests {
             self.script.lock().unwrap().on_failing_get = Some(Box::new(action));
         }
 
+        /// No `get` de `id`, roda `action` uma vez antes de devolver o conteúdo.
+        fn on_get(&self, id: &ObjectId, action: impl FnOnce() + Send + 'static) {
+            self.script.lock().unwrap().on_get = Some((id.hash, Box::new(action)));
+        }
+
         fn gets_of(&self, id: &ObjectId) -> usize {
             let script = self.script.lock().unwrap();
             script
@@ -5268,6 +5275,14 @@ mod tests {
                 if id.kind == ObjectKind::Blob {
                     if let Some((path, bytes)) = script.drop_in.take() {
                         fs::write(path, bytes).unwrap();
+                    }
+                    if script
+                        .on_get
+                        .as_ref()
+                        .is_some_and(|(hash, _)| *hash == id.hash)
+                    {
+                        let (_, action) = script.on_get.take().unwrap();
+                        action();
                     }
                 }
                 if script.failing.contains(&id.hash) {
@@ -9676,13 +9691,18 @@ mod tests {
         .0
     }
 
-    /// O blob do primeiro arquivo da ponta atual (para o `LaggedList` o fazer falhar).
-    async fn first_blob(rig: &Rig) -> ObjectId {
+    /// O blob do arquivo `index` da ponta atual (para o `LaggedList` o fazer falhar).
+    async fn blob_at(rig: &Rig, index: usize) -> ObjectId {
         let tip = rig.engine("pc").heads().await.unwrap().tips.remove(0);
         ObjectId {
             kind: ObjectKind::Blob,
-            hash: tip.manifest.files[0].blob.0,
+            hash: tip.manifest.files[index].blob.0,
         }
+    }
+
+    /// O blob do primeiro arquivo da ponta atual.
+    async fn first_blob(rig: &Rig) -> ObjectId {
+        blob_at(rig, 0).await
     }
 
     fn sample_tree(vault: &Path) {
@@ -9921,6 +9941,7 @@ mod tests {
 
     /// P-45 (B): se `create_root_dir` falha depois de criar uma pasta do caminho, o desfazer
     /// ainda remove o que ele já tinha criado.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn a_restore_that_fails_while_creating_a_root_removes_the_folders_already_created() {
         let rig = Rig::new();
@@ -9940,6 +9961,131 @@ mod tests {
         assert!(
             !base.join("novo").exists(),
             "a pasta criada antes da falha sai"
+        );
+    }
+
+    /// C1 da revisão (P-45 (B)): se o ancestral criado é trocado por link depois de o primeiro
+    /// arquivo ser gravado, o desfazer não apaga o arquivo homônimo do outro lado do link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_restore_does_not_delete_files_outside_through_a_swapped_ancestor() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        write(&vault, "a.md", b"1");
+        write(&vault, "b.md", b"2");
+        let id = snapshot_tree(&rig, &vault).await;
+        let failing = blob_at(&rig, 1).await;
+        let lag = LaggedList::new(&rig.store);
+        lag.fail_get(&failing);
+        let base = rig.dir("base");
+        let outside = TempDir::new();
+        fs::create_dir(outside.path().join("raiz")).unwrap();
+        fs::write(outside.path().join("raiz/a.md"), b"da pessoa").unwrap();
+        let novo = base.join("novo");
+        let target = novo.join("raiz");
+        let novo_real = base.join("novo-real");
+        let (n, nr, o) = (
+            novo.clone(),
+            novo_real.clone(),
+            outside.path().to_path_buf(),
+        );
+        lag.on_failing_get(move || {
+            fs::rename(&n, &nr).unwrap();
+            std::os::unix::fs::symlink(&o, &n).unwrap();
+        });
+        let eng = Engine::new(lag, keys(1), "pc").unwrap();
+        assert!(eng.restore(&id, &vault_only(&target)).await.is_err());
+        assert_eq!(
+            fs::read(outside.path().join("raiz/a.md")).unwrap(),
+            b"da pessoa",
+            "o arquivo de fora não é da restauração"
+        );
+        assert!(
+            !novo_real.join("raiz/a.md").exists(),
+            "o arquivo gravado pela restauração some da pasta aberta"
+        );
+        assert!(fs::symlink_metadata(&novo)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    /// C1 da revisão: trocar o ancestral por link antes da gravação do segundo arquivo não
+    /// redireciona a gravação para fora; ela vai para a raiz aberta e travada antes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restore_keeps_writing_into_the_opened_root_after_an_ancestor_is_swapped() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        write(&vault, "a.md", b"1");
+        write(&vault, "b.md", b"2");
+        let id = snapshot_tree(&rig, &vault).await;
+        let second = blob_at(&rig, 1).await;
+        let lag = LaggedList::new(&rig.store);
+        let base = rig.dir("base");
+        let outside = TempDir::new();
+        fs::create_dir(outside.path().join("raiz")).unwrap();
+        fs::write(outside.path().join("raiz/fora.txt"), b"da pessoa").unwrap();
+        let novo = base.join("novo");
+        let target = novo.join("raiz");
+        let novo_real = base.join("novo-real");
+        let (n, nr, o) = (
+            novo.clone(),
+            novo_real.clone(),
+            outside.path().to_path_buf(),
+        );
+        lag.on_get(&second, move || {
+            fs::rename(&n, &nr).unwrap();
+            std::os::unix::fs::symlink(&o, &n).unwrap();
+        });
+        let eng = Engine::new(lag, keys(1), "pc").unwrap();
+        let outcome = eng.restore(&id, &vault_only(&target)).await;
+        assert_eq!(
+            outcome,
+            Ok(Restored {
+                files: 2,
+                skipped: 0
+            })
+        );
+        assert!(
+            !outside.path().join("raiz/b.md").exists(),
+            "gravou fora pelo link"
+        );
+        assert_eq!(
+            fs::read(outside.path().join("raiz/fora.txt")).unwrap(),
+            b"da pessoa"
+        );
+        assert_eq!(fs::read(novo_real.join("raiz/b.md")).unwrap(), b"2");
+    }
+
+    /// Duas classes: a primeira raiz (com ancestrais) e criada e a segunda falha no nome longo
+    /// de `create_root_dir`; o desfazer tira as pastas das duas.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn a_restore_that_fails_creating_the_second_root_removes_the_created_folders() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        let config = rig.dir("config");
+        write(&vault, "a.md", b"1");
+        write(&config, "config.toml", b"x");
+        let both = Roots {
+            vault: Some(vault.clone()),
+            config: Some(config),
+            secret: None,
+        };
+        let eng = rig.engine("pc");
+        let (id, ..) = created(eng.snapshot(&both, 1).await.unwrap());
+        let base = rig.dir("base");
+        let roots = Roots {
+            vault: Some(base.join("novo/vault")),
+            config: Some(base.join("novo2").join("x".repeat(300))),
+            secret: None,
+        };
+        assert!(eng.restore(&id, &roots).await.is_err());
+        assert_eq!(
+            fs::read_dir(&base).unwrap().count(),
+            0,
+            "sobrou pasta criada nos caminhos da restauração"
         );
     }
 

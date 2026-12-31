@@ -1060,6 +1060,31 @@ mod tests {
         );
     }
 
+    /// P-45 (B): uma corrente de `created` com buraco (um ancestral conhecido acima de um pai
+    /// que não está na lista, como numa corrida) não pode fazer `remove_created_dir` reabrir o
+    /// ancestral criado por caminho e apagar a pasta do outro lado do link.
+    #[cfg(unix)]
+    #[test]
+    fn remove_created_dir_with_a_gap_does_not_follow_a_created_ancestor_link() {
+        let dir = TempDir::new();
+        let a = dir.path().join("a");
+        let path = a.join("b/c/d");
+        fs::create_dir_all(&path).unwrap();
+        let real = dir.path().join("a-real");
+        fs::rename(&a, &real).unwrap();
+        let outside = TempDir::new();
+        fs::create_dir_all(outside.path().join("b/c/d")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &a).unwrap();
+        assert!(fs::symlink_metadata(&a).unwrap().file_type().is_symlink());
+        assert!(real.join("b/c/d").is_dir() && outside.path().join("b/c/d").is_dir());
+        remove_created_dir(&path, &[a.clone(), path.clone()]);
+        assert!(
+            outside.path().join("b/c/d").is_dir(),
+            "apagou fora pelo buraco da corrente"
+        );
+        assert!(fs::symlink_metadata(&a).unwrap().file_type().is_symlink());
+    }
+
     /// O caminho normal continua removendo as pastas criadas dentro da raiz e a raiz com os
     /// ancestrais criados por caminho (`stage`).
     #[test]
