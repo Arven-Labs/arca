@@ -22,13 +22,13 @@ const STATE_VERSION: u8 = 1;
 /// O arquivo tem uns 120 bytes; acima disto não é nosso.
 const MAX_STATE_BYTES: u64 = 4096;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     static STATE_LOAD_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn run_state_load_hook() {
     STATE_LOAD_HOOK.with(|cell| {
         if let Some(hook) = cell.borrow_mut().as_mut() {
@@ -37,10 +37,10 @@ pub(crate) fn run_state_load_hook() {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) struct StateLoadHookGuard;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for StateLoadHookGuard {
     fn drop(&mut self) {
         STATE_LOAD_HOOK.with(|cell| *cell.borrow_mut() = None);
@@ -49,17 +49,21 @@ impl Drop for StateLoadHookGuard {
 
 /// Roda `hook` entre a conferência de tipo/tamanho e a leitura do arquivo de estado: os testes
 /// do P-41 simulam a troca do nome por um link nessa janela.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn install_state_load_hook(hook: impl FnMut() + 'static) -> StateLoadHookGuard {
     STATE_LOAD_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
     StateLoadHookGuard
 }
 
 /// Lê um arquivo de estado local (`estado.json`, `.foreign`, `.seen`) pelo descritor da
-/// pasta-pai, sem seguir link no último nome e com o teto conferido no arquivo aberto (P-41):
-/// `Folder::read_limited` abre com `O_NOFOLLOW`/`O_NONBLOCK` e para em `max + 1` bytes.
-/// `Ok(None)` se o arquivo ou a pasta-pai não existe; link, pasta, FIFO, arquivo maior que
-/// `max` ou que cresceu depois da conferência: `CorruptState`; erro de E/S: `Io(kind)`.
+/// pasta-pai, sem seguir link no último nome e com o teto conferido no arquivo aberto (P-41).
+/// No Unix `Folder::read_limited` abre com `O_NOFOLLOW`/`O_NONBLOCK` e para em `max + 1` bytes;
+/// fora do Unix o `Folder` é só caminho e a janela de link continua, como em `dirfd.rs`.
+/// `Ok(None)` se a pasta-pai não existe na abertura ou o arquivo falta no `stat`; link, pasta,
+/// FIFO ou arquivo maior que `max`/que cresce depois da conferência: `CorruptState`;
+/// pasta-pai que é arquivo: `Io(NotADirectory)`; arquivo removido entre o `stat` e a leitura ou
+/// outro erro de E/S: `Io(kind)`. Nome de arquivo não-UTF8 vira `CorruptState`, e pasta-pai sem
+/// permissão de leitura vira `Io(PermissionDenied)` (limites do `Folder`, P-41).
 pub(crate) fn read_state_file(path: &Path, max: u64) -> Result<Option<Vec<u8>>, EngineError> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
     else {
@@ -83,7 +87,7 @@ pub(crate) fn read_state_file(path: &Path, max: u64) -> Result<Option<Vec<u8>>, 
         Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Err(EngineError::CorruptState),
         Err(e) => return Err(EngineError::Io(e.kind())),
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     run_state_load_hook();
     match folder.read_limited(name, max) {
         Ok(read) => Ok(Some(read.bytes)),
@@ -362,6 +366,50 @@ mod tests {
         let _hook = install_state_load_hook(move || {
             fs::remove_file(&hook_path).unwrap();
             std::os::unix::fs::symlink(&hook_outside, &hook_path).unwrap();
+        });
+        assert_eq!(DeviceState::load(&path), Err(EngineError::CorruptState));
+    }
+
+    #[test]
+    fn a_missing_parent_is_absent_and_a_file_as_parent_is_not_a_directory() {
+        let dir = TempDir::new();
+        assert_eq!(
+            DeviceState::load(&dir.path().join("nao-existe").join("estado.json")),
+            Ok(None)
+        );
+        let file = dir.path().join("arquivo");
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(
+            DeviceState::load(&file.join("estado.json")),
+            Err(EngineError::Io(io::ErrorKind::NotADirectory))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_removed_between_the_check_and_the_read_is_io_not_found() {
+        let dir = TempDir::new();
+        let path = dir.path().join("estado.json");
+        state(5).save(&path).unwrap();
+        let hook_path = path.clone();
+        let _hook = install_state_load_hook(move || {
+            fs::remove_file(&hook_path).unwrap();
+        });
+        assert_eq!(
+            DeviceState::load(&path),
+            Err(EngineError::Io(io::ErrorKind::NotFound))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_grows_past_the_cap_between_the_check_and_the_read_is_corrupt() {
+        let dir = TempDir::new();
+        let path = dir.path().join("estado.json");
+        state(5).save(&path).unwrap();
+        let hook_path = path.clone();
+        let _hook = install_state_load_hook(move || {
+            fs::write(&hook_path, vec![b' '; MAX_STATE_BYTES as usize + 1]).unwrap();
         });
         assert_eq!(DeviceState::load(&path), Err(EngineError::CorruptState));
     }

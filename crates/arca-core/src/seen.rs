@@ -236,8 +236,6 @@ mod tests {
         assert!(!old.is_older(&id(3), 1));
     }
 
-    /// O teto de bytes da leitura tem de caber o arquivo cheio do pior caso, senão ele se apaga
-    /// sozinho ao encher.
     #[cfg(unix)]
     #[test]
     fn a_cache_swapped_for_a_link_between_the_check_and_the_read_is_empty() {
@@ -262,8 +260,30 @@ mod tests {
         });
         let loaded = OldSeen::load(&state);
         assert!(!loaded.is_older(&id(10), 1));
+        assert!(!loaded.is_older(&id(1), 1), "o gancho não trocou o arquivo");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_or_a_folder_in_place_of_the_cache_is_empty() {
+        let tmp = TempDir::new();
+        let state = tmp.path().join("estado.json");
+        let mut old = OldSeen::new(3);
+        old.add(0, &id(1));
+        old.save(&state).unwrap();
+        let outside = tmp.path().join("fora.seen");
+        std::fs::rename(OldSeen::path(&state), &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, OldSeen::path(&state)).unwrap();
+        assert!(!OldSeen::load(&state).is_older(&id(1), 1));
+
+        let tmp = TempDir::new();
+        let state = tmp.path().join("estado.json");
+        std::fs::create_dir(OldSeen::path(&state)).unwrap();
+        assert!(!OldSeen::load(&state).is_older(&id(1), 1));
+    }
+
+    /// O teto de bytes da leitura tem de caber o arquivo cheio do pior caso, senão ele se apaga
+    /// sozinho ao encher.
     #[test]
     fn a_full_old_cache_at_its_largest_is_read_back_whole() {
         let tmp = TempDir::new();
