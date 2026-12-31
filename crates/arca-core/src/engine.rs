@@ -1160,7 +1160,7 @@ impl<S: BlobStore + Sync> Engine<S> {
         }
         if new {
             debug_assert!(lock.is_some());
-            let _ = run_state_write(lock, state, move |path| {
+            let _ = run_state_write(&None, state, move |path| {
                 old.save(path).map_err(|e| EngineError::Io(e.kind()))
             })
             .await;
