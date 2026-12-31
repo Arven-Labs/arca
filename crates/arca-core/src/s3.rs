@@ -218,8 +218,15 @@ impl S3Store {
         let prefix = Path::from(kind.as_str());
         let mut stream = self.store.list(Some(&prefix));
         let mut seen = 0usize;
+        let mut first_err = None;
         while let Some(item) = stream.next().await {
-            let meta = item.map_err(|e| map_error(&e))?;
+            let meta = match item {
+                Ok(meta) => meta,
+                Err(e) => {
+                    first_err = Some(map_error(&e));
+                    continue;
+                }
+            };
             // o teto conta tudo o que o bucket devolve, não só o que vira id: um bucket
             // compartilhado com milhões de arquivos de outro uso não pode prender o cliente
             seen += 1;
@@ -232,6 +239,9 @@ impl S3Store {
                     on_id(id);
                 }
             }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
         }
         Ok(seen)
     }
