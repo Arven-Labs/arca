@@ -502,13 +502,15 @@ pub(crate) fn remove_created_dir(path: &Path, created: &[PathBuf]) {
         return;
     }
     let mut top = path;
-    let mut ancestor = path.parent();
-    while let Some(parent) = ancestor.filter(|p| !p.as_os_str().is_empty() && *p != Path::new("/"))
+    while let Some(parent) = top
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && *p != Path::new("/"))
     {
         if created.iter().any(|c| c.as_path() == parent) {
             top = parent;
+        } else {
+            break;
         }
-        ancestor = parent.parent();
     }
     if top == path && path.file_name().is_some() {
         let _ = remove_root_dir(path);
