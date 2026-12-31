@@ -603,7 +603,7 @@ mod imp {
                 Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
                     #[cfg(test)]
                     super::probe::run_create_child_hook(name);
-                    match mkdirat(&self.fd, name, Mode::RWXU) {
+                    match mkdirat(&self.fd, name, Mode::RWXU | Mode::RWXG | Mode::RWXO) {
                         Ok(()) => sync_fd(&self.fd).map_err(OpenError::Io)?,
                         Err(e) if e == Errno::EXIST => {}
                         Err(e) => return Err(OpenError::Io(e.into())),
