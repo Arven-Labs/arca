@@ -906,7 +906,7 @@ mod imp {
             })?;
             let st = fstat(&fd)?;
             let size = u64::try_from(st.st_size).unwrap_or(u64::MAX);
-            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile || size > max {
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile || size / 2 > max {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             #[cfg(test)]
