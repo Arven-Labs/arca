@@ -69,8 +69,11 @@ pub trait BlobStore {
     /// Lê vários manifests, devolvendo um resultado por id, na mesma ordem, com a mesma regra de
     /// `get` (bytes não verificados; `None` quando não existe). O padrão chama `get` uma vez por
     /// id; o `HubStore` usa o `POST /arca/v1/manifests/batch` e cai no `get` individual quando o
-    /// hub não tem a rota ou responde forma inválida. `Engine::heads` chama em lotes de
-    /// `manifest_batch_limit` ids.
+    /// hub não tem a rota ou responde forma inválida. O `HubStore` limita a soma dos bytes
+    /// devolvidos por chamada (`MAX_GET_MANIFESTS_BYTES`) e devolve
+    /// `Unavailable(OutOfMemory)` para o id que não cabe e os seguintes (erro sistêmico); quem
+    /// chama pode reler esses ids com `get` um a um, como `Engine::scan_manifests` faz.
+    /// `Engine::heads` chama em lotes de `manifest_batch_limit` ids.
     fn get_manifests(
         &self,
         ids: &[ObjectId],

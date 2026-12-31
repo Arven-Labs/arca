@@ -1,6 +1,6 @@
 # arca: Estado do Projeto
 
-> Última atualização: 2026-12-30 (Sessão 269: lote de manifests no `/arca/v1/`, ADR 0020; estado detalhado em `OVERVIEW.md` e `SESSIONS.md`)
+> Última atualização: 2026-12-31 (Sessão 280: teto de bytes no `get_manifests` do `HubStore` para o P44 do anchor, arca#1105; estado detalhado em `OVERVIEW.md` e `SESSIONS.md`)
 
 ## Como usar este arquivo
 
