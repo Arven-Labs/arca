@@ -91,7 +91,7 @@ pub(crate) fn read_state_file(path: &Path, max: u64) -> Result<Option<Vec<u8>>, 
     run_state_load_hook();
     match folder.read_limited(name, max) {
         Ok(read) => Ok(Some(read.bytes)),
-        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Err(EngineError::CorruptState),
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(None),
         Err(e) => Err(EngineError::Io(e.kind())),
     }
 }
