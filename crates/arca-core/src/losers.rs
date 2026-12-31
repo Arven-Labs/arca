@@ -7,12 +7,12 @@
 //! um arquivo regular, dentro de `dir/config` ou `dir/secret`, com nome no padrão e conteúdo que
 //! ainda tem o hash do nome. Uma cópia que a pessoa editou nunca é apagada.
 
-use crate::apply::current_sha;
-use crate::dirfd::{Folder, OpenError};
+use crate::apply::sha_in_limited;
+use crate::dirfd::{Folder, ListedKind, OpenError};
 use crate::engine::EngineError;
 use crate::manifest::{validate_device, validate_path_shape, Class};
 use crate::scan::MAX_FILE_BYTES;
-use std::fs;
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -136,7 +136,9 @@ fn parse_name(name: &str) -> Option<(&str, &str, [u8; 8])> {
 fn collect(
     class_dir: &Path,
     class: Class,
-    current: &Path,
+    folder: &Folder,
+    rel: &Path,
+    rel_utf8: Option<&str>,
     depth: usize,
     out: &mut Vec<LoserCopy>,
 ) -> Result<(), EngineError> {
@@ -145,68 +147,80 @@ fn collect(
     if depth > MAX_DEPTH {
         return Ok(());
     }
-    let entries = match fs::read_dir(current) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(io_error(e)),
-    };
-    for entry in entries {
-        let entry = entry.map_err(io_error)?;
-        let path = entry.path();
-        // `DirEntry::file_type` não segue link: link e o que não é arquivo nem pasta são ignorados
-        let kind = entry.file_type().map_err(io_error)?;
-        if kind.is_dir() {
-            collect(class_dir, class, &path, depth + 1, out)?;
-            continue;
+    // a pasta é lida pelo descritor aberto (`Folder::list` não segue link em cada entrada; P-41)
+    // e a entrada que sumiu entre a listagem e o `statat` é pulada, como antes
+    let listed = folder.list_skipping_gone().map_err(io_error)?;
+    for entry in listed {
+        let name = entry.name;
+        let child_rel = rel.join(&name);
+        match entry.kind {
+            ListedKind::Folder => {
+                // pasta com nome que não é UTF-8 não vira `path` de manifest: não é cópia da arca
+                let child_utf8 = match (rel_utf8, name.to_str()) {
+                    (Some(""), Some(name)) => Some(name.to_string()),
+                    (Some(parent), Some(name)) => Some(format!("{parent}/{name}")),
+                    _ => None,
+                };
+                match folder.open_child(&name) {
+                    Ok(child) => collect(
+                        class_dir,
+                        class,
+                        &child,
+                        &child_rel,
+                        child_utf8.as_deref(),
+                        depth + 1,
+                        out,
+                    )?,
+                    Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(OpenError::NotAFolder) => {}
+                    Err(OpenError::Io(e)) => return Err(io_error(e)),
+                }
+            }
+            ListedKind::File { len } => {
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                let Some((base, device, prefix)) = parse_name(name) else {
+                    continue;
+                };
+                let Some(parent_utf8) = rel_utf8 else {
+                    continue;
+                };
+                let original = if parent_utf8.is_empty() {
+                    base.to_string()
+                } else {
+                    format!("{parent_utf8}/{base}")
+                };
+                // a cópia já está em disco: uma gravada antes da regra do P-42b pode ter
+                // caractere de formatação no nome, e continua visível ao `list` e ao `clear` (só
+                // a forma vale)
+                if validate_path_shape(&original).is_err() {
+                    continue;
+                }
+                // acima do teto da arca não é cópia dela: não se lê (seria só custo), conta como
+                // editada
+                let edited = if len > MAX_FILE_BYTES {
+                    true
+                } else {
+                    // some entre a listagem e a leitura: não está mais lá; no Unix, link, pasta,
+                    // FIFO, maior que o teto ou arquivo que cresce: `LocalChanges`, sem seguir
+                    // link (fora do Unix, como o `sha256_limited` do `Folder` por caminho)
+                    match sha_in_limited(folder, name, MAX_FILE_BYTES)? {
+                        Some(sha) => sha.0[..8] != prefix,
+                        None => continue,
+                    }
+                };
+                out.push(LoserCopy {
+                    class,
+                    path: original,
+                    device: device.to_string(),
+                    sha_prefix: prefix,
+                    file: class_dir.join(&child_rel),
+                    edited,
+                });
+            }
+            ListedKind::Link | ListedKind::Other => {}
         }
-        if !kind.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Some((base, device, prefix)) = parse_name(name) else {
-            continue;
-        };
-        let Ok(relative) = path.strip_prefix(class_dir) else {
-            continue;
-        };
-        // pasta com nome que não é UTF-8 não vira `path` de manifest: não é cópia da arca
-        let Some(mut parts) = relative
-            .parent()
-            .into_iter()
-            .flat_map(|p| p.iter())
-            .map(|c| c.to_str())
-            .collect::<Option<Vec<&str>>>()
-        else {
-            continue;
-        };
-        parts.push(base);
-        let original = parts.join("/");
-        // a cópia já está em disco: uma gravada antes da regra do P-42b pode ter caractere de
-        // formatação no nome, e continua visível ao `list` e ao `clear` (só a forma vale)
-        if validate_path_shape(&original).is_err() {
-            continue;
-        }
-        // acima do teto da arca não é cópia dela: não se lê (seria só custo), conta como editada
-        let edited = match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.len() > MAX_FILE_BYTES => true,
-            // some entre o `read_dir` e a leitura: não está mais lá
-            Ok(_) => match current_sha(&path)? {
-                Some(sha) => sha.0[..8] != prefix,
-                None => continue,
-            },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(io_error(e)),
-        };
-        out.push(LoserCopy {
-            class,
-            path: original,
-            device: device.to_string(),
-            sha_prefix: prefix,
-            file: path,
-            edited,
-        });
     }
     Ok(())
 }
@@ -214,16 +228,36 @@ fn collect(
 /// As cópias que existem em `dir`, em ordem estável (por caminho do arquivo).
 pub(crate) fn list(dir: &Path) -> Result<Vec<LoserCopy>, EngineError> {
     let mut out = Vec::new();
+    // `dir` é a pasta escolhida pelo consumidor e pode passar por link; as classes e o que está
+    // abaixo são lidos pelo descritor, sem seguir link
+    let base = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let root = match Folder::open_beneath(base, Path::new("")) {
+        Ok(folder) => folder,
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+        Err(OpenError::NotAFolder) => return Err(EngineError::Io(io::ErrorKind::NotADirectory)),
+        Err(OpenError::Io(e)) => return Err(io_error(e)),
+    };
     for (name, class) in CLASS_DIRS {
         let class_dir = dir.join(name);
-        // a pasta da classe tem de ser uma pasta de verdade (um link não é seguido)
-        match fs::symlink_metadata(&class_dir) {
-            Ok(meta) if meta.file_type().is_dir() => {}
-            Ok(_) => continue,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(io_error(e)),
-        }
-        collect(&class_dir, class, &class_dir, 0, &mut out)?;
+        let folder = match root.open_child(OsStr::new(name)) {
+            Ok(folder) => folder,
+            Err(OpenError::NotAFolder) => continue,
+            Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(OpenError::Io(e)) => return Err(io_error(e)),
+        };
+        collect(
+            &class_dir,
+            class,
+            &folder,
+            Path::new(""),
+            Some(""),
+            0,
+            &mut out,
+        )?;
     }
     out.sort_by(|a, b| a.file.cmp(&b.file));
     Ok(out)
@@ -239,31 +273,47 @@ pub(crate) fn list(dir: &Path) -> Result<Vec<LoserCopy>, EngineError> {
 /// A pasta anotada **não prova** que há uma cópia ou um `.arca-kept-*` nela: é só "a listagem não
 /// olhou aqui" (no `vault` pode ser dado comum da pessoa).
 ///
-/// Falha fechada, e **não "como o `collect`"**: esta função lê (`read_dir` e o 1º `next`) a pasta
-/// de profundidade `MAX_DEPTH + 1`, que o `collect` nunca lê. Erro de E/S nela (que não seja
-/// "não existe"), como pasta sem permissão, devolve `Err` para o percurso inteiro, mesmo com um
-/// corte válido ao lado. Quem cai sempre nisso é quem tem uma pasta de corte ilegível, e sai
-/// dando permissão a ela, movendo ou apagando a pasta por fora.
+/// Falha fechada, e **não "como o `collect`"**: esta função lê (`Folder::list_skipping_gone` e
+/// `Folder::is_empty`) a pasta de profundidade `MAX_DEPTH + 1`, que o `collect` nunca lê. Erro de
+/// E/S nela (que não seja "não existe"), como pasta sem permissão, devolve `Err` para o percurso
+/// inteiro, mesmo com um corte válido ao lado. Quem cai sempre nisso é quem tem uma pasta de corte
+/// ilegível, e sai dando permissão a ela, movendo ou apagando a pasta por fora.
 pub(crate) fn cut_folders(
-    current: &Path,
+    root: &Path,
     depth: usize,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), EngineError> {
-    let mut entries = match fs::read_dir(current) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(io_error(e)),
+    let folder = match Folder::open_beneath(root, Path::new("")) {
+        Ok(folder) => folder,
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(OpenError::NotAFolder) => return Err(EngineError::Io(io::ErrorKind::NotADirectory)),
+        Err(OpenError::Io(e)) => return Err(io_error(e)),
     };
+    cut_folders_in(root, &folder, Path::new(""), depth, out)
+}
+
+pub(crate) fn cut_folders_in(
+    root: &Path,
+    folder: &Folder,
+    rel: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), EngineError> {
     if depth > MAX_DEPTH {
-        if entries.next().transpose().map_err(io_error)?.is_some() {
-            out.push(current.to_path_buf());
+        if !folder.is_empty().map_err(io_error)? {
+            out.push(root.join(rel));
         }
         return Ok(());
     }
-    for entry in entries {
-        let entry = entry.map_err(io_error)?;
-        if entry.file_type().map_err(io_error)?.is_dir() {
-            cut_folders(&entry.path(), depth + 1, out)?;
+    for entry in folder.list_skipping_gone().map_err(io_error)? {
+        if matches!(entry.kind, ListedKind::Folder) {
+            let child_rel = rel.join(&entry.name);
+            match folder.open_child(&entry.name) {
+                Ok(child) => cut_folders_in(root, &child, &child_rel, depth + 1, out)?,
+                Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(OpenError::NotAFolder) => {}
+                Err(OpenError::Io(e)) => return Err(io_error(e)),
+            }
         }
     }
     Ok(())
@@ -273,16 +323,27 @@ pub(crate) fn cut_folders(
 /// ordem estável.
 pub(crate) fn list_too_deep(dir: &Path) -> Result<Vec<PathBuf>, EngineError> {
     let mut out = Vec::new();
+    let base = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let root = match Folder::open_beneath(base, Path::new("")) {
+        Ok(folder) => folder,
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+        Err(OpenError::NotAFolder) => return Err(EngineError::Io(io::ErrorKind::NotADirectory)),
+        Err(OpenError::Io(e)) => return Err(io_error(e)),
+    };
     for (name, _) in CLASS_DIRS {
         let class_dir = dir.join(name);
         // a mesma regra do `list`: a pasta da classe tem de ser uma pasta de verdade
-        match fs::symlink_metadata(&class_dir) {
-            Ok(meta) if meta.file_type().is_dir() => {}
-            Ok(_) => continue,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(io_error(e)),
-        }
-        cut_folders(&class_dir, 0, &mut out)?;
+        let folder = match root.open_child(OsStr::new(name)) {
+            Ok(folder) => folder,
+            Err(OpenError::NotAFolder) => continue,
+            Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(OpenError::Io(e)) => return Err(io_error(e)),
+        };
+        cut_folders_in(&class_dir, &folder, Path::new(""), 0, &mut out)?;
     }
     out.sort();
     Ok(out)
@@ -575,6 +636,45 @@ mod tests {
         let tmp = TempDir::new();
         assert_eq!(list(&tmp.path().join("nao-existe")).unwrap(), vec![]);
         assert_eq!(list(tmp.path()).unwrap(), vec![]);
+    }
+
+    /// P-41 (mesma classe, menores): o nome vira link entre o `symlink_metadata` e a leitura por
+    /// caminho; a leitura antiga seguia o link e dava a cópia por não editada.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_swapped_for_a_link_between_the_listing_and_the_read_is_refused() {
+        let tmp = TempDir::new();
+        let outside = TempDir::new();
+        let dir = tmp.path();
+        let file = put(dir, "config", "a.toml", "pa", b"original");
+        let target = outside.path().join("fora");
+        fs::write(&target, b"original").unwrap();
+        let (hook_file, hook_target) = (file, target);
+        let _hook = crate::apply::install_hash_pre_open_hook(move || {
+            fs::remove_file(&hook_file).unwrap();
+            std::os::unix::fs::symlink(&hook_target, &hook_file).unwrap();
+        });
+        assert_eq!(list(dir), Err(EngineError::LocalChanges));
+    }
+
+    /// P-41: o arquivo pequeno vira um arquivo esparso acima de `MAX_FILE_BYTES` depois da
+    /// listagem; o teto no descritor recusa sem ler o conteúdo (a leitura por caminho sem teto
+    /// leria 256 MiB).
+    #[cfg(unix)]
+    #[test]
+    fn an_oversized_file_swapped_in_after_the_listing_is_refused_without_hashing_it() {
+        let tmp = TempDir::new();
+        let dir = tmp.path();
+        let file = put(dir, "config", "a.toml", "pa", b"original");
+        let hook_path = file.clone();
+        let _hook = crate::apply::install_hash_pre_open_hook(move || {
+            fs::remove_file(&hook_path).unwrap();
+            fs::File::create(&hook_path)
+                .unwrap()
+                .set_len(MAX_FILE_BYTES + 1)
+                .unwrap();
+        });
+        assert_eq!(list(dir), Err(EngineError::LocalChanges));
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::apply::{
 };
 use crate::crypto::{open, seal, EpochKeys, VaultKey};
 use crate::dirfd::{create_root_dir, Folder, FolderLock, OpenError};
-use crate::disk::{create_private_dir, write_atomic};
+use crate::disk::create_private_dir;
 use crate::envelope::Header;
 use crate::error::Error;
 use crate::foreign::ForeignAcks;
@@ -37,6 +37,7 @@ use crate::store::{verified_get, BlobStore, StoreError};
 use crate::FORMAT_VERSION;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -2169,6 +2170,12 @@ impl<S: BlobStore + Sync> Engine<S> {
     /// O perdedor de uma classe sem raiz em `roots` é pulado sem ser decifrado nem contado
     /// (P-37): quem não liga `secret` não guarda segredo em texto claro. Quem perdeu tem a
     /// raiz e grava a própria cópia ao aplicar (`conflicts_between`).
+    ///
+    /// A conexão entre subpastas e as gravações é ancorada no `Folder` de `dir` (P-41). Limite:
+    /// a validação (`check_conflicts_dir`) e a abertura do próprio `dir` (ou de um ancestral
+    /// dele) ainda são por caminho — inclusive o `create_root_dir` quando `dir` ainda não existe;
+    /// trocar o nome de `dir`/ancestral por um link entre a conferência e `open_conflicts_root`
+    /// não é barrado (o mesmo modelo "mesmo usuário").
     pub async fn save_conflict_losers(
         &self,
         conflicts: &[Conflict],
@@ -2200,7 +2207,7 @@ impl<S: BlobStore + Sync> Engine<S> {
         run(move || check_conflicts_dir(&checked_dir, &checked_roots)).await?;
 
         // busca e confere tudo antes de gravar qualquer coisa
-        let mut to_write: Vec<(PathBuf, Zeroizing<Vec<u8>>)> = Vec::new();
+        let mut to_write: Vec<(String, Zeroizing<Vec<u8>>)> = Vec::new();
         for (conflict, loser) in losers {
             validate_device(&conflict.loser_device)?;
             let plain = self.plain_blob(loser).await?;
@@ -2216,7 +2223,7 @@ impl<S: BlobStore + Sync> Engine<S> {
             // só leem com `validate_path_shape` as cópias antigas que já o têm).
             // Nome longo (P-46 11): o último componente é cortado para o sufixo caber em 255
             // bytes; o caminho inteiro com `<classe>/` e o sufixo acima de 4096 segue recusado
-            // por `safe_join` (limite conhecido: derruba o lote).
+            // por `validate_path` (limite conhecido: derruba o lote).
             let relative = format!(
                 "{class_dir}/{}",
                 fit_copy_name(
@@ -2224,7 +2231,10 @@ impl<S: BlobStore + Sync> Engine<S> {
                     &format!(".conflito-{}-{hex}", conflict.loser_device)
                 )
             );
-            to_write.push((safe_join(&conflicts_dir, &relative)?, plain));
+            // a mesma validação do `safe_join` de antes (sem `..`, sem componente vazio) e a
+            // gravação é ancorada no `Folder` aberto de `dir` (P-41)
+            validate_path(&relative)?;
+            to_write.push((relative, plain));
         }
 
         run(move || {
@@ -2233,23 +2243,51 @@ impl<S: BlobStore + Sync> Engine<S> {
             // passo 1: decide tudo, sem escrever. Um destino que já existe como arquivo conta
             // como já salvo (inclusive uma cópia que a pessoa editou: nunca é tocada); algo que
             // não é arquivo para o lote inteiro aqui, antes de gravar o primeiro.
-            let mut pending: Vec<&(PathBuf, Zeroizing<Vec<u8>>)> = Vec::new();
+            let mut root = open_conflicts_root(&conflicts_dir)?;
+            let mut pending: Vec<&(String, Zeroizing<Vec<u8>>)> = Vec::new();
             let mut seen = HashSet::new();
             let mut saved = SavedLosers {
                 saved: 0,
                 already: 0,
             };
             for item in &to_write {
-                if !seen.insert(item.0.clone()) || !needs_write(&conflicts_dir, &item.0)? {
+                if !seen.insert(item.0.clone()) {
                     saved.already += 1;
-                } else {
+                    continue;
+                }
+                let needs = match &root {
+                    None => true,
+                    Some(root) => match open_loser_parent(root, &item.0, false)? {
+                        None => true,
+                        Some(parent) => needs_write_in(&parent, loser_name(&item.0))?,
+                    },
+                };
+                if needs {
                     pending.push(item);
+                } else {
+                    saved.already += 1;
                 }
             }
-            // passo 2: grava
-            for (dest, plain) in pending {
+            #[cfg(all(test, unix))]
+            run_conflicts_write_hooks(&conflicts_dir);
+            // passo 2: grava, sempre pelo `Folder` (trocar subpasta por link no meio não
+            // redireciona a gravação)
+            for (relative, plain) in pending {
+                if root.is_none() {
+                    let mut created = Vec::new();
+                    create_root_dir(&conflicts_dir, &mut created).map_err(io_error)?;
+                    root = open_conflicts_root(&conflicts_dir)?;
+                    if root.is_none() {
+                        return Err(EngineError::Io(io::ErrorKind::NotFound));
+                    }
+                }
+                let root_folder = root
+                    .as_ref()
+                    .ok_or(EngineError::Io(io::ErrorKind::NotFound))?;
+                let parent = open_loser_parent(root_folder, relative, true)?
+                    .ok_or(EngineError::Io(io::ErrorKind::NotFound))?;
                 // `false`: o destino apareceu depois do passo 1 e conta como já salvo
-                if write_loser(dest, plain)? {
+                if write_loser_in(&parent, loser_name(relative), plain)? {
                     saved.saved += 1;
                 } else {
                     saved.already += 1;
@@ -2741,66 +2779,112 @@ fn writable_by_others(_meta: &fs::Metadata) -> bool {
     false
 }
 
+/// Abre a pasta de conflitos como `Folder` (a base pode passar por link, como antes); a
+/// conferência de `check_conflicts_dir` já rodou. `Ok(None)` se `dir` não existe ainda.
+fn open_conflicts_root(dir: &Path) -> Result<Option<Folder>, EngineError> {
+    let base = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    match Folder::open_beneath(base, Path::new("")) {
+        Ok(folder) => {
+            if folder.writable_by_others().map_err(io_error)? {
+                return Err(EngineError::UnsafeConflictsDir);
+            }
+            Ok(Some(folder))
+        }
+        Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(OpenError::NotAFolder) => Err(EngineError::Io(io::ErrorKind::NotADirectory)),
+        Err(OpenError::Io(e)) => Err(io_error(e)),
+    }
+}
+
+fn loser_name(relative: &str) -> &str {
+    relative.rsplit('/').next().unwrap_or(relative)
+}
+
+/// Desce as pastas do `path` (o pai do perdedor em `relative`) a partir do `Folder` de `dir`,
+/// sem seguir link e recusando pasta que grupo/outros podem alterar. Com `create == false`,
+/// `Ok(None)` se alguma pasta ainda falta (o destino precisa ser escrito); com `create == true`,
+/// cria as que faltam com `0700` (`Folder::create_child`).
+fn open_loser_parent(
+    root: &Folder,
+    relative: &str,
+    create: bool,
+) -> Result<Option<Folder>, EngineError> {
+    let mut parts: Vec<&str> = relative.split('/').collect();
+    parts.pop();
+    let mut current = root.try_clone().map_err(io_error)?;
+    for name in parts {
+        match current.open_child(OsStr::new(name)) {
+            Ok(child) => {
+                if child.writable_by_others().map_err(io_error)? {
+                    return Err(EngineError::UnsafeConflictsDir);
+                }
+                current = child;
+            }
+            Err(OpenError::NotAFolder) => return Err(EngineError::UnsafeConflictsDir),
+            Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(None);
+                }
+                let child = current
+                    .create_child(OsStr::new(name))
+                    .map_err(|e| match e {
+                        OpenError::NotAFolder => EngineError::UnsafeConflictsDir,
+                        OpenError::Io(e) => io_error(e),
+                    })?;
+                if child.writable_by_others().map_err(io_error)? {
+                    return Err(EngineError::UnsafeConflictsDir);
+                }
+                current = child;
+            }
+            Err(OpenError::Io(e)) => return Err(io_error(e)),
+        }
+    }
+    Ok(Some(current))
+}
+
 /// Decide se um perdedor precisa ser gravado, sem escrever. `false` se o destino já é um
 /// arquivo (o mesmo perdedor, ou a cópia que a pessoa editou: nunca é tocada). Algo que não é
 /// arquivo no nome do destino é erro; link ou pasta gravável por outros no caminho é recusado.
-fn needs_write(dir: &Path, dest: &Path) -> Result<bool, EngineError> {
-    let parent = dest
-        .parent()
-        .ok_or(EngineError::Io(io::ErrorKind::InvalidInput))?;
-    // pastas entre `dir` e o arquivo (a da classe e as do `path`) não podem ser links
-    let relative = parent.strip_prefix(dir).unwrap_or(parent);
-    let mut walk = dir.to_path_buf();
-    for part in relative.components() {
-        walk.push(part);
-        match fs::symlink_metadata(&walk) {
-            Ok(meta) if meta.file_type().is_dir() && !writable_by_others(&meta) => {}
-            Ok(_) => return Err(EngineError::UnsafeConflictsDir),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-            Err(e) => return Err(io_error(e)),
-        }
-    }
-    match fs::symlink_metadata(dest) {
-        Ok(meta) if meta.file_type().is_file() => Ok(false),
+fn needs_write_in(parent: &Folder, name: &str) -> Result<bool, EngineError> {
+    match parent.stat(name) {
+        Ok(entry) if entry.is_file => Ok(false),
         Ok(_) => Err(EngineError::Io(io::ErrorKind::AlreadyExists)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
         Err(e) => Err(io_error(e)),
     }
 }
 
-/// Grava um perdedor (`needs_write` já decidiu): pastas `0700`, arquivo `0600`, atômico.
-/// Nunca sobrescreve (P-30 (1)): o temporário entra no lugar por `hard_link`, que falha se o
-/// destino apareceu depois do `needs_write`. Devolve `false` nesse caso, com o destino intocado.
-fn write_loser(dest: &Path, plain: &[u8]) -> Result<bool, EngineError> {
-    let parent = dest
-        .parent()
-        .ok_or(EngineError::Io(io::ErrorKind::InvalidInput))?;
-    create_private_dir(parent).map_err(io_error)?;
+/// Grava um perdedor (`needs_write_in` já decidiu), pelo `Folder` do pai (as pastas `0700` são
+/// criadas por `open_loser_parent`/`create_child`): arquivo `0600`, atômico. Nunca sobrescreve
+/// (P-30 (1)): o temporário entra no lugar por `hard_link`, que falha se o destino apareceu
+/// depois da conferência. Devolve `false` nesse caso, com o destino intocado.
+fn write_loser_in(parent: &Folder, name: &str, plain: &[u8]) -> Result<bool, EngineError> {
     let mut random = [0u8; 8];
     getrandom::fill(&mut random).map_err(|_| EngineError::Io(io::ErrorKind::Other))?;
     let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
-    let tmp = parent.join(format!(".tmp-{suffix}"));
-    write_atomic(&tmp, plain).map_err(io_error)?;
+    let tmp = format!(".tmp-{suffix}");
+    parent.write_atomic(&tmp, plain).map_err(io_error)?;
 
-    let placed = match fs::hard_link(&tmp, dest) {
+    let placed = match parent.link(&tmp, name) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         // sistema de arquivos sem hard link: confere e renomeia, como o `place` do `apply`
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => match fs::symlink_metadata(dest) {
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => match parent.stat(name) {
             Ok(_) => Ok(false),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::rename(&tmp, dest).map(|()| true).map_err(io_error)
+                parent.rename(&tmp, name).map(|()| true).map_err(io_error)
             }
             Err(e) => Err(io_error(e)),
         },
         Err(e) => Err(io_error(e)),
     };
-    let _ = fs::remove_file(&tmp);
+    let _ = parent.unlink(&tmp);
     let placed = placed?;
-    #[cfg(unix)]
-    fs::File::open(parent)
-        .and_then(|d| d.sync_all())
-        .map_err(io_error)?;
+    parent.sync().map_err(io_error)?;
     Ok(placed)
 }
 
@@ -3198,6 +3282,59 @@ fn run_state_write_hooks(path: &Path, stage: StateWriteStage) {
         .collect();
     for hook in hooks {
         hook(path, stage);
+    }
+}
+
+/// Só nos testes: ponto observável de `save_conflict_losers` depois de decidir o lote e antes
+/// de gravar; recebe a pasta de conflitos (o teste filtra pela sua). O `Drop` do guard tira o
+/// gancho.
+#[cfg(all(test, unix))]
+type ConflictsWriteHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(all(test, unix))]
+static CONFLICTS_WRITE_HOOKS: Mutex<Vec<(usize, ConflictsWriteHook)>> = Mutex::new(Vec::new());
+
+#[cfg(all(test, unix))]
+static NEXT_CONFLICTS_WRITE_HOOK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(all(test, unix))]
+struct ConflictsWriteHookGuard(usize);
+
+#[cfg(all(test, unix))]
+impl Drop for ConflictsWriteHookGuard {
+    fn drop(&mut self) {
+        CONFLICTS_WRITE_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != self.0);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[must_use]
+fn install_conflicts_write_hook<F>(hook: F) -> ConflictsWriteHookGuard
+where
+    F: Fn(&Path) + Send + Sync + 'static,
+{
+    let id = NEXT_CONFLICTS_WRITE_HOOK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    CONFLICTS_WRITE_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((id, Arc::new(hook)));
+    ConflictsWriteHookGuard(id)
+}
+
+#[cfg(all(test, unix))]
+fn run_conflicts_write_hooks(dir: &Path) {
+    let hooks: Vec<ConflictsWriteHook> = CONFLICTS_WRITE_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(_, hook)| hook.clone())
+        .collect();
+    for hook in hooks {
+        hook(dir);
     }
 }
 
@@ -11695,7 +11832,137 @@ mod tests {
             .count()
     }
 
-    /// Um arquivo criado no destino depois do `needs_write` (a cópia que a pessoa editou, ou
+    /// P-41 (mesma classe, menores): a subpasta do `path` vira link entre a decisão do lote e a
+    /// gravação; o `write_loser` por caminho seguia o link e gravava o segredo fora de `dir`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_parent_swapped_for_a_link_before_writing_the_loser_is_refused() {
+        let rig = Rig::new();
+        let roots = roots_of(Class::Secret, &rig.dir("logins-vivo"));
+        let dir = rig.tmp.path().join("conflitos");
+        create_private_dir(&dir.join("secret/oauth")).unwrap();
+        let outside = rig.dir("outro-lugar");
+        let loser = stored_loser(&rig, Class::Secret, "oauth/x.json", b"segredo").await;
+        let (hook_dir, hook_outside) = (dir.clone(), outside.clone());
+        let _hook = install_conflicts_write_hook(move |d| {
+            if d == hook_dir {
+                let oauth = hook_dir.join("secret/oauth");
+                fs::remove_dir(&oauth).unwrap();
+                std::os::unix::fs::symlink(&hook_outside, &oauth).unwrap();
+            }
+        });
+        let result = rig
+            .engine("pc")
+            .save_conflict_losers(
+                &[conflict(Class::Secret, "oauth/x.json", "pa", Some(loser))],
+                &dir,
+                &roots,
+            )
+            .await;
+        assert_eq!(result, Err(EngineError::UnsafeConflictsDir));
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    /// P-41: a pasta do `path` que `create_child` vê sumir e reaparecer como link entre o
+    /// `open_child` e o `mkdirat` (`EXIST` -> `open_subfolder` -> `NotAFolder`) vira
+    /// `UnsafeConflictsDir`, sem gravar nada pelo link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_parent_recreated_as_a_link_by_create_child_is_refused() {
+        let rig = Rig::new();
+        let roots = roots_of(Class::Secret, &rig.dir("logins-vivo"));
+        let dir = rig.tmp.path().join("conflitos");
+        create_private_dir(&dir.join("secret")).unwrap();
+        let outside = rig.dir("outro-lugar");
+        let loser = stored_loser(&rig, Class::Secret, "nova_corrida/x.json", b"segredo").await;
+        let (hook_dir, hook_outside) = (dir.clone(), outside.clone());
+        let _hook = crate::dirfd::probe::install_create_child_hook(move |name| {
+            if name == OsStr::new("nova_corrida") {
+                std::os::unix::fs::symlink(&hook_outside, hook_dir.join("secret/nova_corrida"))
+                    .unwrap();
+            }
+        });
+        let result = rig
+            .engine("pc")
+            .save_conflict_losers(
+                &[conflict(
+                    Class::Secret,
+                    "nova_corrida/x.json",
+                    "pa",
+                    Some(loser),
+                )],
+                &dir,
+                &roots,
+            )
+            .await;
+        assert_eq!(result, Err(EngineError::UnsafeConflictsDir));
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    /// P-41: pasta do `path` criada por outro processo entre a decisão do lote e a gravação
+    /// (passo 2, `create == true`) é conferida do mesmo jeito que uma já existente: gravável por
+    /// grupo/outros ou link vira `UnsafeConflictsDir`, sem gravar fora nem dentro da pasta alheia.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_parent_created_by_another_process_before_writing_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        for link in [false, true] {
+            let rig = Rig::new();
+            let roots = roots_of(Class::Secret, &rig.dir("logins-vivo"));
+            let dir = rig.tmp.path().join("conflitos");
+            create_private_dir(&dir.join("secret")).unwrap();
+            let outside = rig.dir("outro-lugar");
+            let loser = stored_loser(&rig, Class::Secret, "oauth/x.json", b"segredo").await;
+            let (hook_dir, hook_outside) = (dir.clone(), outside.clone());
+            let _hook = install_conflicts_write_hook(move |d| {
+                if d == hook_dir {
+                    let oauth = hook_dir.join("secret/oauth");
+                    if link {
+                        std::os::unix::fs::symlink(&hook_outside, &oauth).unwrap();
+                    } else {
+                        create_private_dir(&oauth).unwrap();
+                        fs::set_permissions(&oauth, fs::Permissions::from_mode(0o777)).unwrap();
+                    }
+                }
+            });
+            let result = rig
+                .engine("pc")
+                .save_conflict_losers(
+                    &[conflict(Class::Secret, "oauth/x.json", "pa", Some(loser))],
+                    &dir,
+                    &roots,
+                )
+                .await;
+            assert_eq!(result, Err(EngineError::UnsafeConflictsDir), "link={link}");
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 0, "link={link}");
+        }
+    }
+
+    /// P-41: subpasta interna do `path` gravável por grupo/outros é recusada antes de gravar
+    /// (como o `needs_write` antigo fazia ao descer as pastas por caminho).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_nested_conflicts_folder_writable_by_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let rig = Rig::new();
+        let roots = roots_of(Class::Config, &rig.dir("cfg-vivo"));
+        let dir = rig.tmp.path().join("conflitos");
+        create_private_dir(&dir.join("config/app")).unwrap();
+        fs::set_permissions(dir.join("config/app"), fs::Permissions::from_mode(0o770)).unwrap();
+        let loser = stored_loser(&rig, Class::Config, "app/x.toml", b"perdedor").await;
+        let result = rig
+            .engine("pc")
+            .save_conflict_losers(
+                &[conflict(Class::Config, "app/x.toml", "pa", Some(loser))],
+                &dir,
+                &roots,
+            )
+            .await;
+        assert_eq!(result, Err(EngineError::UnsafeConflictsDir));
+        assert_eq!(fs::read_dir(dir.join("config/app")).unwrap().count(), 0);
+    }
+
+    /// Um arquivo criado no destino depois de `needs_write_in` (a cópia que a pessoa editou, ou
     /// outro processo) fica como está: gravar o perdedor não o substitui.
     #[test]
     fn a_loser_never_overwrites_a_file_that_appeared_after_the_check() {
@@ -11705,8 +11972,10 @@ mod tests {
             .join("conflitos/secret/oauth/slack.json.conflito-pb-0011223344556677");
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         fs::write(&dest, b"da pessoa").unwrap();
+        let parent = Folder::open_beneath(dest.parent().unwrap(), Path::new("")).unwrap();
+        let name = dest.file_name().unwrap().to_str().unwrap();
 
-        let _ = write_loser(&dest, b"perdedor");
+        let _ = write_loser_in(&parent, name, b"perdedor");
 
         assert_eq!(fs::read(&dest).unwrap(), b"da pessoa");
         assert_eq!(leftover_temps(dest.parent().unwrap()), 0);
@@ -11720,7 +11989,10 @@ mod tests {
             .path()
             .join("conflitos/secret/oauth/slack.json.conflito-pb-0011223344556677");
 
-        write_loser(&dest, b"perdedor").unwrap();
+        create_private_dir(dest.parent().unwrap()).unwrap();
+        let parent = Folder::open_beneath(dest.parent().unwrap(), Path::new("")).unwrap();
+        let name = dest.file_name().unwrap().to_str().unwrap();
+        write_loser_in(&parent, name, b"perdedor").unwrap();
 
         assert_eq!(fs::read(&dest).unwrap(), b"perdedor");
         assert_eq!(leftover_temps(dest.parent().unwrap()), 0);
