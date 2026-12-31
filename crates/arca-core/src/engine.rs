@@ -3255,7 +3255,7 @@ fn open_restore_root(root: &Path, created: &[PathBuf]) -> Result<Folder, EngineE
             let relative = root_abs
                 .strip_prefix(base)
                 .map_err(|_| EngineError::Io(io::ErrorKind::InvalidInput))?;
-            Folder::open_beneath(base, relative)
+            Folder::open_anchored(base, relative)
         }
         None => Folder::open_beneath(root, Path::new("")),
     };

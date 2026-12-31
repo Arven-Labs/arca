@@ -448,6 +448,47 @@ mod imp {
             Ok(Folder { fd })
         }
 
+        /// Abre `base` (seguindo links, com `O_PATH` nos componentes, sem exigir leitura dela)
+        /// e desce `relative` sem seguir link em nenhum componente, abrindo só o último como
+        /// pasta legível. Usado pelo `restore` para ancorar a raiz criada sob um ancestral sem
+        /// permissão de leitura (P-45 (B)).
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        pub(crate) fn open_anchored(base: &Path, relative: &Path) -> Result<Folder, OpenError> {
+            let parts: Vec<Component> = relative.components().collect();
+            let Some((last, heads)) = parts.split_last() else {
+                return Folder::open_beneath(base, relative);
+            };
+            let mut fd = open_path_walking(base).map_err(|e| OpenError::Io(e.into()))?;
+            for part in heads {
+                let Component::Normal(name) = part else {
+                    return Err(OpenError::NotAFolder);
+                };
+                fd = match openat(&fd, name, WALK.union(OFlags::NOFOLLOW), Mode::empty()) {
+                    Ok(next) => next,
+                    Err(e) if e == Errno::LOOP || e == Errno::NOTDIR => {
+                        return Err(OpenError::NotAFolder)
+                    }
+                    Err(e) => return Err(OpenError::Io(e.into())),
+                };
+            }
+            let Component::Normal(name) = last else {
+                return Err(OpenError::NotAFolder);
+            };
+            let fd = match openat(&fd, name, DIR.union(OFlags::NOFOLLOW), Mode::empty()) {
+                Ok(next) => next,
+                Err(e) if e == Errno::LOOP || e == Errno::NOTDIR => {
+                    return Err(OpenError::NotAFolder)
+                }
+                Err(e) => return Err(OpenError::Io(e.into())),
+            };
+            Ok(Folder { fd })
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        pub(crate) fn open_anchored(base: &Path, relative: &Path) -> Result<Folder, OpenError> {
+            Folder::open_beneath(base, relative)
+        }
+
         /// Uma subpasta direta desta pasta, com `O_NOFOLLOW` (um componente por chamada, como em
         /// `open_beneath`): link ou arquivo é `NotAFolder`.
         pub(crate) fn open_child(&self, name: &OsStr) -> Result<Folder, OpenError> {
@@ -829,6 +870,10 @@ mod imp {
                 }
             }
             Ok(Folder { path: walk })
+        }
+
+        pub(crate) fn open_anchored(base: &Path, relative: &Path) -> Result<Folder, OpenError> {
+            Folder::open_beneath(base, relative)
         }
 
         /// Uma subpasta direta desta pasta (fora do Unix, sem a garantia contra link trocado).
