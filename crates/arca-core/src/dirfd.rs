@@ -839,7 +839,7 @@ mod imp {
                     plain_name(from)?,
                     &self.fd,
                     plain_name(to)?,
-                    rustix::fs::RenameFlags::NOREPLACE,
+                    rustix::fs::RenameFlags::empty(),
                 )
                 .map_err(Into::into)
             }
