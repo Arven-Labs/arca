@@ -228,9 +228,10 @@ pub enum EngineError {
     /// `.tmp-*`): o `apply` recusa em vez de colidir com os próprios arquivos de trabalho.
     #[error("a manifest entry uses a name reserved for temporary files")]
     ReservedName,
-    /// O `apply` falhou e, ao desfazer, o original não pôde voltar (a pessoa recriou o arquivo
-    /// no meio-tempo, ou a pasta não deixa): ele **ficou ao lado** como `.arca-old-<n>`, e
-    /// nada foi sobrescrito.
+    /// O `apply` falhou e, ao desfazer, o original não pôde voltar (a pessoa recriou ou editou
+    /// o arquivo no meio-tempo, ou a pasta não deixa): ele **ficou ao lado** como
+    /// `.arca-kept-<hash>` (ou `.arca-old-<n>`, se não deu para renomear), e nada foi
+    /// sobrescrito.
     #[error(
         "the apply failed and a previous version could not be put back; it was kept beside it"
     )]
@@ -3622,7 +3623,8 @@ fn open_and_lock_restore_roots(
 }
 
 /// Desfaz uma restauração que falhou: o que há dentro das raízes, do último criado para o
-/// primeiro (`undo_all_with`: arquivo por `unlink`, pasta por `rmdir`, os dois pela pasta-pai
+/// primeiro (`undo_all_with`: arquivo por `unlink` se ainda tem o conteúdo gravado, pasta por
+/// `rmdir`, os dois pela pasta-pai
 /// aberta a partir do `Folder` da raiz aberto antes de gravar, sem seguir link no Unix; no
 /// não-Unix o `Folder` é só caminho), depois as pastas que `create_root_dir` criou (a raiz e os
 /// ancestrais que faltavam), da mais funda para a mais rasa, por `remove_created_dir` (sem
@@ -3695,9 +3697,11 @@ fn place_into(
         io::ErrorKind::AlreadyExists => EngineError::LocalChanges,
         _ => io_error(e),
     })?;
-    steps.push(Undo::RemoveFile {
+    steps.push(Undo::RemovePlaced {
         root: root.to_path_buf(),
         path: dest.to_path_buf(),
+        sha: Hash32(Sha256::digest(plain).into()),
+        size: plain.len() as u64,
     });
     // depois de anotar o desfazer: se o `fsync` da pasta falhar, o arquivo não fica para trás
     folder.sync().map_err(io_error)
@@ -8042,7 +8046,9 @@ mod tests {
             EngineError::OriginalKept
         );
         assert_eq!(fs::read(dir.join("a.md")).unwrap(), b"da pessoa");
-        assert_eq!(fs::read(dir.join(".arca-old-0")).unwrap(), b"original");
+        let aside = format!(".arca-kept-{}", &sha(b"original").to_string()[..16]);
+        assert_eq!(fs::read(dir.join(aside)).unwrap(), b"original");
+        assert!(!dir.join(".arca-old-0").exists());
 
         // sem nada a manter, o erro original é preservado
         assert_eq!(
@@ -11206,10 +11212,12 @@ mod tests {
         let vault = rig.dir("vault");
         write(&vault, "a.md", b"1");
         write(&vault, "b.md", b"2");
+        write(&vault, "c.md", b"3");
         let id = snapshot_tree(&rig, &vault).await;
-        let second = blob_at(&rig, 1).await;
+        let third = blob_at(&rig, 2).await;
         let lag = LaggedList::new(&rig.store);
-        lag.fail_get(&second);
+        // `a.md` e `b.md` já foram gravados; só o `a.md` é editado
+        lag.fail_get(&third);
         let target = rig.dir("vazia");
         let restored = target.join("a.md");
         lag.on_failing_get(move || {
