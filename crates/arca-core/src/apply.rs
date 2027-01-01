@@ -695,7 +695,7 @@ pub(crate) fn undo_all_with(
                                 };
                                 // o nome está ocupado: sai do `.arca-old-<n>`, que o próximo
                                 // `apply` precisa livre
-                                if !back && folder.stat(orig_name).is_ok() {
+                                if back && folder.stat(orig_name).is_err() {
                                     if let Some(dir) = aside.parent() {
                                         let slot = Slot {
                                             folder: &folder,
