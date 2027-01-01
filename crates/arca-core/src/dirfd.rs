@@ -834,14 +834,8 @@ mod imp {
             }
             #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
             {
-                rustix::fs::renameat_with(
-                    &self.fd,
-                    plain_name(from)?,
-                    &self.fd,
-                    plain_name(to)?,
-                    rustix::fs::RenameFlags::NOREPLACE,
-                )
-                .map_err(Into::into)
+                let _ = (from, to);
+                Err(io::ErrorKind::Unsupported.into())
             }
             #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
             {
