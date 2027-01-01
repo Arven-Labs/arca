@@ -4,7 +4,7 @@ Mais recente no topo.
 
 ### 2027-01-01 — Sessão 288 (individual, P-59: o desfazer não apaga um destino editado; arca#1186)
 
-- **Pedido:** o dono aprovou corrigir o P-60 e depois o P-59. O destino do original guardado estava em aberto: a sessão propôs `.arca-kept-<hash>` com `OriginalKept`, e o PR só mescla com o sim dele.
+- **Pedido:** o dono aprovou corrigir o P-60 e depois o P-59. O destino do original guardado estava em aberto: a sessão propôs `.arca-kept-<hash>` com `OriginalKept`, e o dono aprovou, revisando o diff em `760f8c7`.
 - **Feito:** `Undo::RemovePlaced` confere o conteúdo, move para um nome reservado e confere de novo antes de apagar; o `RenameBack` com o nome ocupado guarda o original com `keep`. Limites no P-59.
 - **Testes:** rodada vermelha em `d206de6` (Rust 53174780243): 5 caíram. A versão final não teve rodada vermelha medida: testes foram acrescentados e reescritos depois (a prova deles são as mutações). O teste da troca durante a conferência caiu na vermelha sem o gancho disparar.
 - **Revisão:** `security-auditor` no desenho, no diff (`d72c59a`) e no delta (`b0f1849`); `adversarial-reviewer` no diff e no delta. Sem crítico nem alto. O desenho inicial usava `.arca-new-<n>` como manobra e ainda apagaria a edição.
