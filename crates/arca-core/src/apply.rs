@@ -648,7 +648,7 @@ pub(crate) fn undo_all_with(
             } => {
                 if let Some(root_folder) = open_root(&root) {
                     if let Ok(Some(folder)) = open_parent_in(&root_folder, &root, &path) {
-                        remove_placed(&folder, &path, sha, size, &mut kept);
+                        remove_placed(&folder, &path, sha, size, &mut Vec::new());
                     }
                 }
             }
