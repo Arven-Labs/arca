@@ -1134,8 +1134,11 @@ impl<S: BlobStore + Sync> Engine<S> {
         if let Err(e) = round {
             // a pendência vale mesmo com a rodada abortada; a falha ao gravá-la não troca o erro
             // da rodada (P-56)
+            let errada = self.state.as_ref().map(|p| {
+                Arc::new(crate::state::lock(&p.parent().unwrap().with_extension("outra")).unwrap())
+            });
             let _ = self
-                .note_foreign(mine, &report.foreign_epochs, &_state_lock)
+                .note_foreign(mine, &report.foreign_epochs, &errada)
                 .await;
             self.note_old(old, mine, &report.foreign_epochs, &_state_lock)
                 .await;
