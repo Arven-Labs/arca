@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2027-01-01 — Sessão 286 (individual, P-46 (4): vetores de cifra nas bordas de bloco; arca#1170)
+
+- **Pedido:** o mesmo da Sessão 284.
+- **Feito:** quatro vetores independentes (0, 16, 64 e 320 bytes) em `sealed_object_matches_an_independent_implementation` e no script `project/vetores/seal_independente.py`; docstring corrigida. Nenhum código de produção.
+- **Testes:** caracterização (verdes), sem rodada vermelha. Os hex vêm do script, que valida as primitivas contra o draft e o HKDF do próprio repo de testes.
+- **Revisão:** `adversarial-reviewer` em `8c19252`, sem crítico; os dois achados de texto e o vetor acima de 256 bytes foram aplicados em `aa92fc2` (não relido).
+- **Mutações** (base `aa92fc2`, cada uma muda `seal` e `open` juntos): AAD vazio com texto vazio (#1171) e com texto de 256 bytes ou mais (#1172), fechadas; cada uma derrubou só o teste dos vetores (binário da lib; sem `--no-fail-fast`).
+- **Próximo:** P-59 e P-60 com o aval do dono.
+
 ### 2027-01-01 — Sessão 285 (individual, P-44: as duas guardas do `keep()` sem prova; arca#1166)
 
 - **Pedido:** o mesmo da Sessão 284 (próxima tarefa segura de código ou teste).
