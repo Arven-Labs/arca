@@ -10501,8 +10501,8 @@ mod tests {
         true
     }
 
-    /// Um dispositivo que já sincronizou o v1 e, no v2, tem a pasta `<dir>` renomeada para
-    /// `<dir>_novo` entre o scan e a leitura. `keep.md` fica de fora da pasta.
+    /// Um dispositivo que já sincronizou o v1 e, no snapshot seguinte, tem a pasta `<dir>`
+    /// renomeada para `<dir>_novo` entre o scan e a leitura. `keep.md` fica de fora da pasta.
     #[cfg(unix)]
     struct Raced {
         rig: Rig,
@@ -10511,9 +10511,8 @@ mod tests {
         /// O outro dispositivo, com a cópia do que o v1 tinha.
         other: PathBuf,
         v1: ObjectId,
-        v2: ObjectId,
-        v2_manifest: Manifest,
-        v2_skipped: Vec<Skipped>,
+        /// O que o snapshot da corrida devolveu.
+        second: Result<Snapshot, EngineError>,
     }
 
     #[cfg(unix)]
@@ -10542,8 +10541,7 @@ mod tests {
             .lock()
             .unwrap()
             .push((x, work.join(dir), work.join(format!("{dir}_novo"))));
-        let (v2, v2_manifest, _, v2_skipped) =
-            created(eng.snapshot(&vault_only(&work), 2).await.unwrap());
+        let second = eng.snapshot(&vault_only(&work), 2).await;
         // o efeito existe: a pasta mudou de nome no meio do scan, com os arquivos dentro
         assert!(!work.join(dir).exists());
         assert!(work.join(format!("{dir}_novo/x.md")).exists());
@@ -10553,69 +10551,87 @@ mod tests {
             work,
             other,
             v1,
-            v2,
-            v2_manifest,
-            v2_skipped,
+            second,
         }
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_folder_renamed_between_the_scan_and_the_read_leaves_the_snapshot_without_its_files()
-    {
+    async fn a_folder_renamed_between_the_scan_and_the_read_aborts_the_snapshot() {
         let r = raced("r1").await;
-        // sem erro, sem `r1/*` e sem `r1_novo/*` (o scan nunca viu o nome novo): só `keep.md`
-        assert_eq!(file_paths(&r.v2_manifest), ["keep.md"]);
-        let skipped: Vec<_> = r.v2_skipped.iter().map(|s| (&*s.path, s.reason)).collect();
         assert_eq!(
-            skipped,
-            [
-                ("r1/x.md", "file disappeared"),
-                ("r1/y.md", "file disappeared")
-            ]
+            r.second.map(|_| ()),
+            Err(EngineError::Io(io::ErrorKind::NotFound))
         );
+        // nada publicado: a ponta continua sendo o v1
+        let heads = r.rig.engine("pc").heads().await.unwrap();
+        assert_eq!(heads.tips.len(), 1);
+        assert_eq!(heads.tips[0].id, r.v1);
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn the_other_device_loses_the_files_for_one_cycle_and_gets_them_back_on_the_next() {
+    async fn the_next_snapshot_after_the_abort_carries_the_renamed_folder_to_the_other_device() {
         let r = raced("r2").await;
-        let device_b = r.rig.engine("laptop");
-        let applied = device_b
-            .apply(Some(&r.v1), &r.v2, &vault_only(&r.other))
-            .await
-            .unwrap();
-        // o outro dispositivo apaga `r2/*` (o nome antigo sumiu do v2) e não tem `r2_novo/*`
-        assert_eq!(applied.removed, 2);
+        assert!(r.second.is_err());
+        // sem corrida, o ciclo seguinte já leva o nome novo, sem passo em que os arquivos somem
+        let (v2, manifest, _, skipped) =
+            created(r.eng.snapshot(&vault_only(&r.work), 3).await.unwrap());
         assert_eq!(
-            tree(&r.other),
-            BTreeMap::from([("keep.md".to_string(), b"k".to_vec())])
+            file_paths(&manifest),
+            ["keep.md", "r2_novo/x.md", "r2_novo/y.md"]
         );
-        // o ciclo seguinte, sem corrida, traz os arquivos de volta
-        let (v3, ..) = created(r.eng.snapshot(&vault_only(&r.work), 3).await.unwrap());
-        device_b
-            .apply(Some(&r.v2), &v3, &vault_only(&r.other))
+        assert!(skipped.is_empty());
+        r.rig
+            .engine("laptop")
+            .apply(Some(&r.v1), &v2, &vault_only(&r.other))
             .await
             .unwrap();
         assert_eq!(tree(&r.other), tree(&r.work));
         assert!(tree(&r.other).contains_key("r2_novo/x.md"));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn a_device_with_a_local_edit_refuses_that_snapshot_and_touches_nothing() {
-        let r = raced("r3").await;
-        write(&r.other, "r3/x.md", b"editado aqui");
-        let before = tree(&r.other);
-        let device_b = r.rig.engine("laptop");
+    async fn read_file_fails_when_the_folder_the_scan_listed_is_gone() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        let mut skipped = Vec::new();
+        let read = read_file(&seen_by_scan("sub/a.md"), &vault, &mut skipped).await;
         assert_eq!(
-            device_b
-                .apply(Some(&r.v1), &r.v2, &vault_only(&r.other))
-                .await
-                .map(|_| ()),
-            Err(EngineError::LocalChanges)
+            read.map(|_| ()),
+            Err(EngineError::Io(io::ErrorKind::NotFound))
         );
-        assert_eq!(tree(&r.other), before);
+        assert!(skipped.is_empty());
+    }
+
+    /// A raiz da classe vale como pasta listada: sem ela, o arquivo solto nela não "sumiu".
+    #[tokio::test]
+    async fn read_file_fails_when_the_class_folder_itself_is_gone() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        fs::remove_dir(&vault).unwrap();
+        let mut skipped = Vec::new();
+        let read = read_file(&seen_by_scan("a.md"), &vault, &mut skipped).await;
+        assert_eq!(
+            read.map(|_| ()),
+            Err(EngineError::Io(io::ErrorKind::NotFound))
+        );
+        assert!(skipped.is_empty());
+    }
+
+    /// Caracterização: só o arquivo sumiu, a pasta dele continua lá.
+    #[tokio::test]
+    async fn read_file_skips_a_file_removed_from_a_folder_that_is_still_there() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        fs::create_dir(vault.join("sub")).unwrap();
+        let mut skipped = Vec::new();
+        let data = read_file(&seen_by_scan("sub/a.md"), &vault, &mut skipped)
+            .await
+            .unwrap();
+        assert!(data.is_none());
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].reason, "file disappeared");
     }
 
     /// Controle: o mesmo filtro e o mesmo fluxo, sem renomeação registrada. Caracterização.
