@@ -8,7 +8,7 @@ Mais recente no topo.
 - **Feito:** `Folder::write_new` (`dirfd.rs`) grava sem nunca sobrescrever; `place_into` a usa, devolve `LocalChanges` na colisão e sincroniza a pasta depois de anotar o desfazer. Limites no P-60.
 - **Testes:** rodada vermelha em `b21d1b3` (Rust 53164980729): caíram os 2 testes de então. O teste das três vias ganhou casos depois, e os de `rename_new`, `unlink_if_same` e da ordem do `fsync` vieram depois: sem rodada vermelha própria, a prova deles são as mutações.
 - **Revisão:** `security-auditor` no desenho, no diff (`1b04c27`) e no delta (`091be1d`); `adversarial-reviewer` no diff e no delta. Sem crítico. `bf339e9` (só teste, a ordem do `sync`) não foi relido.
-- **Mutações** (base `bf339e9`, #1175 a #1185, fechadas): 11 caíram nos testes previstos; a sem a guarda de colisão (#1176) derrubou também os testes de desfazer do `restore`, e a sem apagar o temporário (#1184) derrubou 24. #1174 parou no Clippy e não conta.
+- **Mutações** (base `bf339e9`, #1175 a #1185, fechadas): 11 caíram nos testes previstos; a sem anotar o desfazer (#1176) derrubou também os testes de desfazer do `restore`, e a sem apagar o temporário (#1184) derrubou 24. #1174 parou no Clippy e não conta.
 - **Não verificado:** a chamada de `unlink_if_same` dentro de `create_new` (nenhum teste faz a escrita falhar); FAT, exFAT, FUSE, NFS, APFS e NTFS reais; o ramo fora do Unix.
 - **Próximo:** P-59.
 
