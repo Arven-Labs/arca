@@ -583,7 +583,7 @@ fn remove_placed(folder: &Folder, path: &Path, sha: Hash32, size: u64, kept: &mu
     let (Ok(name), Some(dir)) = (name_of(path), path.parent()) else {
         return;
     };
-    if !matches!(sha_in_limited(folder, name, size), Ok(Some(now)) if now == sha) {
+    if !matches!(sha_in_limited(folder, name, size), Ok(Some(_))) {
         return;
     }
     let mut scratch = format!(".arca-kept-{}", &sha.to_string()[..16]);
