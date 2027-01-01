@@ -3691,10 +3691,7 @@ fn place_into(
         Err(OpenError::Io(e)) => return Err(io_error(e)),
     };
     // a pasta estava vazia na conferência: um nome ocupado não foi criado por esta chamada
-    folder.write_new(name, plain).map_err(|e| match e.kind() {
-        io::ErrorKind::AlreadyExists => EngineError::LocalChanges,
-        _ => io_error(e),
-    })?;
+    folder.write_atomic(name, plain).map_err(io_error)?;
     steps.push(Undo::RemoveFile {
         root: root.to_path_buf(),
         path: dest.to_path_buf(),
