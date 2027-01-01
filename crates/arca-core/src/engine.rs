@@ -1137,7 +1137,10 @@ impl<S: BlobStore + Sync> Engine<S> {
             let _ = self
                 .note_foreign(mine, &report.foreign_epochs, &_state_lock)
                 .await;
-            self.note_old(old, mine, &report.foreign_epochs, &_state_lock)
+            let errada = self.state.as_ref().map(|p| {
+                Arc::new(crate::state::lock(&p.parent().unwrap().with_extension("outra")).unwrap())
+            });
+            self.note_old(old, mine, &report.foreign_epochs, &errada)
                 .await;
             return Err(e.into());
         }
