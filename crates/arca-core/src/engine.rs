@@ -3439,8 +3439,11 @@ const NOT_REGULAR: &str = "not a regular file or too large";
 
 /// Lê o arquivo inteiro, **sem seguir link e com o teto valendo antes de ler** (P-41): a pasta-pai
 /// é aberta descendo da raiz da classe sem seguir link e o arquivo é lido por ela, com tipo e
-/// tamanho conferidos no descritor aberto. Some entre a varredura e a leitura, virou outra coisa
-/// ou cresceu além do teto: vai para `skipped` em vez de abortar o snapshot.
+/// tamanho conferidos no descritor aberto. O arquivo que some entre a varredura e a leitura, virou
+/// outra coisa ou cresceu além do teto vai para `skipped` em vez de abortar o snapshot.
+///
+/// **A pasta que some aborta** (`Io(NotFound)`, o mesmo erro do scan; P-45 a1): o arquivo dela pode
+/// só ter mudado de nome junto, e um manifest sem ele faria os outros dispositivos o apagarem.
 async fn read_file(
     candidate: &Candidate,
     root: &Path,
@@ -3452,8 +3455,8 @@ async fn read_file(
         .await
         .map_err(|_| EngineError::Io(io::ErrorKind::Other))?;
     let reason = match read {
-        Ok(data) => return Ok(Some(Zeroizing::new(data))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => "file disappeared",
+        Ok(Some(data)) => return Ok(Some(Zeroizing::new(data))),
+        Ok(None) => "file disappeared",
         Err(e) if e.kind() == io::ErrorKind::InvalidInput => NOT_REGULAR,
         Err(e) => return Err(io_error(e)),
     };
@@ -3467,8 +3470,8 @@ async fn read_file(
 
 /// Lê `relative` (caminho do manifest, separador `/`, já validado) sob `root`. Link, FIFO, pasta
 /// ou arquivo acima do teto: `InvalidInput`; um componente do caminho que virou link ou arquivo
-/// também. Não existe mais: `NotFound`.
-fn read_beneath(root: &Path, relative: &str) -> io::Result<Vec<u8>> {
+/// também. O arquivo não existe mais na pasta dele: `None`. A pasta não existe mais: `NotFound`.
+fn read_beneath(root: &Path, relative: &str) -> io::Result<Option<Vec<u8>>> {
     let relative = Path::new(relative);
     let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
     let name = relative
@@ -3481,7 +3484,11 @@ fn read_beneath(root: &Path, relative: &str) -> io::Result<Vec<u8>> {
         OpenError::Io(e) if e.kind() == io::ErrorKind::NotADirectory => invalid(),
         OpenError::Io(e) => e,
     })?;
-    Ok(folder.read_limited(name, MAX_FILE_BYTES)?.bytes)
+    match folder.read_limited(name, MAX_FILE_BYTES) {
+        Ok(read) => Ok(Some(read.bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Ordena por `(classe, path em bytes)` e resolve as colisões por caixa, que o manifest não

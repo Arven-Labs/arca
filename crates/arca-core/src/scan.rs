@@ -222,11 +222,10 @@ fn is_ancestor(ancestor: &str, path: &str) -> bool {
 /// até o ciclo seguinte). Por isso o ancestral reusado é conferido contra o caminho por
 /// `Folder::is_still_at` (1 `statat` do caminho relativo a partir de `base`, dispositivo e inode),
 /// e a divergência é `NotFound`, como o scan antigo dava. **Isso fecha só a janela DENTRO do scan:**
-/// um ancestral renomeado depois do scan (durante `read_file`, que lê e calcula o sha256 de todos os
-/// candidatos e reabre cada pasta por caminho) ou depois do último reuso dele ainda faz a subárvore
-/// virar `skipped` ("file disappeared") e sair do manifest, como já acontecia antes do #429; fechar
-/// isso é decisão do motor (aborto por muitos "file disappeared" sob uma pasta, ou carregar a
-/// entrada anterior), fora desta mudança. Limite: só o ÚLTIMO componente do caminho
+/// um ancestral renomeado depois do scan é visto por `read_file`, que reabre a pasta de cada
+/// candidato por caminho e aborta o snapshot se ela não existe mais (P-45 a1). Ficam de fora: a
+/// pasta trocada por link ou arquivo, e a renomeada com outra criada no lugar com o mesmo nome
+/// (o arquivo vai para `skipped`). Limite: só o ÚLTIMO componente do caminho
 /// não segue link, então um ancestral NÃO imediato trocado por link para a mesma pasta passa; a
 /// leitura do arquivo (`NOFOLLOW`) o manda para `skipped`. A pasta que vai ser aberta é sempre
 /// aberta com `O_NOFOLLOW` a partir do pai.
