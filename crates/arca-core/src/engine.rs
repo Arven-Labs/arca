@@ -3691,6 +3691,7 @@ fn place_into(
         Err(OpenError::Io(e)) => return Err(io_error(e)),
     };
     // a pasta estava vazia na conferência: um nome ocupado não foi criado por esta chamada
+    folder.sync().map_err(io_error)?;
     folder.write_new(name, plain).map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => EngineError::LocalChanges,
         _ => io_error(e),
@@ -3700,7 +3701,7 @@ fn place_into(
         path: dest.to_path_buf(),
     });
     // depois de anotar o desfazer: se o `fsync` da pasta falhar, o arquivo não fica para trás
-    folder.sync().map_err(io_error)
+    Ok(())
 }
 
 /// O nome é válido para o manifest mas tem um caractere de formatação que engana a leitura
