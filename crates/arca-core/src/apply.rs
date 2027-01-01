@@ -596,7 +596,7 @@ fn remove_placed(folder: &Folder, path: &Path, sha: Hash32, size: u64, kept: &mu
         scratch = format!(".arca-kept-{suffix}");
     }
     // o erro é ignorado: o que não pôde sair ou voltar fica, e o que foi guardado está em `kept`
-    let _ = remove_if_ours(&Slot { folder, dir }, name, &scratch, Some(sha), kept, None);
+    let _ = remove_if_ours(&Slot { folder, dir }, name, &scratch, None, kept, None);
 }
 
 /// Desfaz o diário ao contrário, sem parar em erro. Um destino editado depois de posto não é
