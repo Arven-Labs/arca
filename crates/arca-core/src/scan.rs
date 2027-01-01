@@ -131,11 +131,11 @@ pub fn scan_class_with(class: Class, root: &Path, accept: Option<ScanFilter>) ->
         OpenError::Io(e) => e,
     })?;
     while let Some((prefix, validated)) = stack.pop() {
-        let folder = open_in_chain(root, &base, &prefix, &mut chain).map_err(|e| match e {
-            // uma pasta vista na listagem virou link ou arquivo antes de abrir: nunca se segue
-            OpenError::NotAFolder => io::Error::from(io::ErrorKind::NotADirectory),
-            OpenError::Io(e) => e,
-        })?;
+        let folder = match open_in_chain(root, &base, &prefix, &mut chain) {
+            Ok(folder) => folder,
+            Err(OpenError::NotAFolder) => continue,
+            Err(OpenError::Io(e)) => return Err(e),
+        };
         let listed = folder.list()?;
         #[cfg(test)]
         AFTER_LIST.with(|hook| {
