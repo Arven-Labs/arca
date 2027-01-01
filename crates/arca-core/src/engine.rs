@@ -3700,11 +3700,9 @@ fn place_into(
         io::ErrorKind::AlreadyExists => EngineError::LocalChanges,
         _ => io_error(e),
     })?;
-    steps.push(Undo::RemovePlaced {
+    steps.push(Undo::RemoveFile {
         root: root.to_path_buf(),
         path: dest.to_path_buf(),
-        sha: Hash32(Sha256::digest(plain).into()),
-        size: plain.len() as u64,
     });
     // depois de anotar o desfazer: se o `fsync` da pasta falhar, o arquivo não fica para trás
     folder.sync().map_err(io_error)
