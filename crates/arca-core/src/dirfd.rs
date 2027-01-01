@@ -854,8 +854,7 @@ mod imp {
         /// ainda é o que esta chamada criou (conferir e apagar não são atômicos).
         fn create_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
             let name = plain_name(name)?;
-            let flags =
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
             let fd = openat(&self.fd, name, flags, Mode::RUSR | Mode::WUSR)?;
             let mut file = File::from(fd);
             let result = file.write_all(bytes).and_then(|()| file.sync_all());
