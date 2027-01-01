@@ -11138,6 +11138,28 @@ mod tests {
         }
     }
 
+    /// Medição: um arquivo que a pessoa criou na pasta, com o nome de um que vai ser restaurado,
+    /// sobrevive.
+    #[tokio::test]
+    async fn medicao_restore_nao_sobrescreve_o_arquivo_criado_no_meio() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        write(&vault, "a.md", b"1");
+        write(&vault, "b.md", b"2");
+        let id = snapshot_tree(&rig, &vault).await;
+        let lag = LaggedList::new(&rig.store);
+        let target = rig.dir("vazia");
+        lag.drop_file_on_first_blob_get(&target.join("a.md"), b"da pessoa");
+        let eng = Engine::new(lag, keys(1), "pc").unwrap();
+        let result = eng.restore(&id, &vault_only(&target)).await;
+        let found = fs::read(target.join("a.md")).ok();
+        assert_eq!(
+            found.as_deref(),
+            Some(b"da pessoa" as &[u8]),
+            "resultado: {result:?}"
+        );
+    }
+
     /// P-43: enquanto uma restauração roda, a raiz está travada; outra operação (aqui, a trava de
     /// um `apply`) recebe `Busy`, e nada é escrito.
     #[tokio::test]

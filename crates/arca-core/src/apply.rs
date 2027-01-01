@@ -851,6 +851,27 @@ mod tests {
         }
     }
 
+    /// Medição: o destino já colocado é editado, um passo seguinte falha e o desfazer roda.
+    #[test]
+    fn medicao_desfazer_nao_apaga_o_destino_editado() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let first = planned_to(Kind::Create, root, "a.md", None, b"novo");
+        let mut second = planned_to(Kind::Create, root, "b.md", None, b"outro");
+        second.n = 1;
+        let mut log = Vec::new();
+        stage(&mut log, &first, b"novo").unwrap();
+        stage(&mut log, &second, b"outro").unwrap();
+        commit(&mut log, std::slice::from_ref(&first)).unwrap();
+        fs::write(root.join("a.md"), b"editado depois").unwrap();
+        fs::write(root.join("b.md"), b"apareceu").unwrap();
+        let result = commit(&mut log, std::slice::from_ref(&second));
+        assert_eq!(result, Err(EngineError::LocalChanges));
+        undo_all(log);
+        let found = fs::read(root.join("a.md")).ok();
+        assert_eq!(found.as_deref(), Some(b"editado depois" as &[u8]));
+    }
+
     /// Sem edição nenhuma, o mesmo caminho dá certo (o teste acima não passa por acaso).
     #[test]
     fn the_same_path_succeeds_when_nothing_was_edited() {
