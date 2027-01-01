@@ -629,6 +629,40 @@ mod tests {
         assert!(errors.is_empty(), "{errors:#?}");
     }
 
+    /// Uma pasta vista na listagem vira arquivo ou link antes de ser aberta: o scan aborta. Pulá-la
+    /// tiraria a subárvore do snapshot, e o `apply` dos outros dispositivos a removeria (P-45 (3)).
+    #[cfg(unix)]
+    #[test]
+    fn a_pending_folder_that_turns_into_a_file_or_a_link_aborts_the_scan() {
+        type Change = fn(&Path, &Path);
+        let into_file: Change = |root, _| {
+            fs::rename(root.join("a"), root.join("a2")).unwrap();
+            fs::write(root.join("a"), b"x").unwrap();
+        };
+        let into_link: Change = |root, outside| {
+            fs::rename(root.join("a"), root.join("a2")).unwrap();
+            std::os::unix::fs::symlink(outside, root.join("a")).unwrap();
+        };
+        let mut errors = Vec::new();
+        for (name, change) in [("arquivo", into_file), ("link", into_link)] {
+            let tmp = TempDir::new();
+            let outside = TempDir::new();
+            write(outside.path(), "f.md", b"fora");
+            write(tmp.path(), "a/f.md", b"x");
+            let (root, target) = (tmp.path().to_path_buf(), outside.path().to_path_buf());
+            let _hook = Hook::on(move |listed| {
+                if listed.is_empty() {
+                    change(&root, &target);
+                }
+            });
+            match scan_class(Class::Vault, tmp.path()) {
+                Err(e) if e.kind() == io::ErrorKind::NotADirectory => {}
+                other => errors.push(format!("{name}: {other:?}")),
+            }
+        }
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
     /// LIMITE conhecido, fixado como caracterização: um ancestral NÃO imediato trocado por link para a
     /// mesma pasta passa pela conferência (o `statat` segue link em componente intermediário; só o
     /// último é `NOFOLLOW`), e o scan termina com o que listou pelos descritores originais. A
