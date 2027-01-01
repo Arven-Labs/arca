@@ -630,7 +630,8 @@ mod tests {
     }
 
     /// Uma pasta vista na listagem vira arquivo ou link antes de ser aberta: o scan aborta. Pulá-la
-    /// tiraria a subárvore do snapshot, e o `apply` dos outros dispositivos a removeria (P-45 (3)).
+    /// publicaria, nesta rodada, um snapshot sem a subárvore, sem erro nem `skipped` (P-45 (3)). O
+    /// teste confere só o erro do scan.
     #[cfg(unix)]
     #[test]
     fn a_pending_folder_that_turns_into_a_file_or_a_link_aborts_the_scan() {
