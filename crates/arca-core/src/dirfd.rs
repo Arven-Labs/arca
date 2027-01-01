@@ -15,13 +15,6 @@ use std::time::SystemTime;
 
 pub(crate) use imp::{create_root_dir, remove_dir_beneath, remove_root_dir, Folder, FolderLock};
 
-impl Folder {
-    /// Grava `bytes` em `name` **sem nunca sobrescrever** (`AlreadyExists`).
-    pub(crate) fn write_new(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-        self.write_atomic(name, bytes)
-    }
-}
-
 /// Conta os `Folder::sync` desta thread, só nos testes: queda de energia não é testável, mas
 /// "o `commit` sincronizou cada pasta" é.
 #[cfg(test)]
@@ -72,6 +65,36 @@ pub(crate) mod probe {
     #[cfg(unix)]
     pub(crate) fn run_link_hook(from: &str) -> Option<std::io::Error> {
         LINK_HOOK.with(|cell| cell.borrow_mut().as_mut().and_then(|hook| hook(from)))
+    }
+
+    #[cfg(unix)]
+    thread_local!(static RENAME_NEW_HOOK: RefCell<Option<LinkHook>> = const { RefCell::new(None) });
+
+    /// Desliga o gancho de `rename_new` quando sai de escopo.
+    #[cfg(unix)]
+    #[must_use]
+    pub(crate) struct RenameNewHookGuard;
+
+    #[cfg(unix)]
+    impl Drop for RenameNewHookGuard {
+        fn drop(&mut self) {
+            RENAME_NEW_HOOK.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+
+    /// Como `install_link_hook`, para o `rename` exclusivo de `Folder::write_new`.
+    #[cfg(unix)]
+    pub(crate) fn install_rename_new_hook<F>(hook: F) -> RenameNewHookGuard
+    where
+        F: FnMut(&str) -> Option<std::io::Error> + 'static,
+    {
+        RENAME_NEW_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+        RenameNewHookGuard
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn run_rename_new_hook(from: &str) -> Option<std::io::Error> {
+        RENAME_NEW_HOOK.with(|cell| cell.borrow_mut().as_mut().and_then(|hook| hook(from)))
     }
 
     pub(crate) fn count_sync() {
@@ -775,6 +798,78 @@ mod imp {
             Ok(())
         }
 
+        /// Grava `bytes` em `name` **sem nunca sobrescrever**: se o nome existe (arquivo, link ou
+        /// pasta), devolve `AlreadyExists`. O conteúdo vai para um temporário `.tmp-<hex>` e é
+        /// posto em `name` por `link`; sem hard link (FAT, FUSE), por `rename` exclusivo; sem os
+        /// dois, criando `name` direto (`O_EXCL`), e aí uma queda no meio deixa o arquivo cortado.
+        /// **Não sincroniza a pasta:** quem chama anota primeiro o que desfazer e então `sync`.
+        pub(crate) fn write_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+            plain_name(name)?;
+            let mut random = [0u8; 8];
+            getrandom::fill(&mut random).map_err(|_| io::Error::from(io::ErrorKind::Other))?;
+            let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+            let tmp = format!(".tmp-{suffix}");
+            let placed = self
+                .write_atomic(&tmp, bytes)
+                .map(|()| match self.link(&tmp, name) {
+                    Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                        self.rename_new(&tmp, name)
+                    }
+                    other => other,
+                });
+            // em todo retorno: o temporário tem o texto claro (depois do `rename` ele já não
+            // existe), e a criação direta não pode precisar do dobro do espaço
+            let _ = self.unlink(&tmp);
+            match placed? {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => self.create_new(name, bytes),
+                other => other,
+            }
+        }
+
+        /// `rename` que não sobrescreve. `Unsupported` onde o sistema não o oferece.
+        fn rename_new(&self, from: &str, to: &str) -> io::Result<()> {
+            #[cfg(test)]
+            if let Some(error) = super::probe::run_rename_new_hook(from) {
+                return Err(error);
+            }
+            #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+            {
+                rustix::fs::renameat_with(
+                    &self.fd,
+                    plain_name(from)?,
+                    &self.fd,
+                    plain_name(to)?,
+                    rustix::fs::RenameFlags::NOREPLACE,
+                )
+                .map_err(Into::into)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+            {
+                let _ = (from, to);
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+
+        /// Cria `name` direto, sem sobrescrever. Se a escrita falha, apaga o arquivo só se o nome
+        /// ainda é o que esta chamada criou (conferir e apagar não são atômicos).
+        fn create_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+            let name = plain_name(name)?;
+            let flags =
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let fd = openat(&self.fd, name, flags, Mode::RUSR | Mode::WUSR)?;
+            let mut file = File::from(fd);
+            let result = file.write_all(bytes).and_then(|()| file.sync_all());
+            if result.is_err() {
+                let there = statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW);
+                if let (Ok(ours), Ok(there)) = (fstat(&file), there) {
+                    if ours.st_dev == there.st_dev && ours.st_ino == there.st_ino {
+                        let _ = self.unlink(name);
+                    }
+                }
+            }
+            result
+        }
+
         /// Trava a pasta para este processo e devolve a guarda (P-33 item 7): a trava é solta
         /// quando a guarda sai de escopo ou quando o processo morre. `WouldBlock` se outra abertura
         /// da mesma pasta (deste ou de outro processo) já a tem. Não espera.
@@ -1176,6 +1271,20 @@ mod imp {
 
         pub(crate) fn write_atomic(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
             write_atomic(&self.path.join(plain_name(name)?), bytes)
+        }
+
+        /// Cria `name` direto (`create_new`): nunca sobrescreve; uma queda no meio o deixa cortado.
+        pub(crate) fn write_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+            let path = self.path.join(plain_name(name)?);
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            let result = std::io::Write::write_all(&mut file, bytes).and_then(|()| file.sync_all());
+            if result.is_err() {
+                let _ = fs::remove_file(&path);
+            }
+            result
         }
 
         /// Fora do Unix não há descritor de pasta para sincronizar: sem efeito.
@@ -1802,36 +1911,42 @@ mod tests {
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 
-    /// `write_new` grava `0600`, nunca troca o que já está no nome e não deixa temporário, com
-    /// hard link e sem ele (FAT e FUSE recusam o `link`, em geral com `EPERM`).
+    /// `write_new` grava `0600`, nunca troca o que já está no nome (arquivo, link solto ou
+    /// pasta) e não deixa temporário, nos três caminhos: `link`; sem ele, `rename` exclusivo
+    /// (FAT e FUSE recusam o `link`, em geral com `EPERM`); sem os dois, criação direta.
     #[test]
     fn write_new_creates_once_and_never_overwrites_with_or_without_hard_links() {
         use std::os::unix::fs::PermissionsExt;
         let mut errors: Vec<String> = Vec::new();
-        for hard_links in [true, false] {
+        let refuse = || Some(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        for way in ["link", "rename", "direta"] {
             let tmp = TempDir::new();
             let folder = Folder::open_beneath(tmp.path(), Path::new("")).unwrap();
-            let _hook = (!hard_links).then(|| {
-                probe::install_link_hook(|_| {
-                    Some(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-                })
-            });
+            let _link = (way != "link").then(|| probe::install_link_hook(move |_| refuse()));
+            let _rename =
+                (way == "direta").then(|| probe::install_rename_new_hook(move |_| refuse()));
+
             folder.write_new("a", b"um").unwrap();
-            let again = folder.write_new("a", b"dois").map_err(|e| e.kind());
-            if again != Err(std::io::ErrorKind::AlreadyExists) {
-                errors.push(format!("hard link {hard_links}: 2ª gravação deu {again:?}"));
+            symlink("não existe", tmp.path().join("solto")).unwrap();
+            fs::create_dir(tmp.path().join("pasta")).unwrap();
+            for name in ["a", "solto", "pasta"] {
+                let got = folder.write_new(name, b"dois").map_err(|e| e.kind());
+                if got != Err(std::io::ErrorKind::AlreadyExists) {
+                    errors.push(format!("{way}: gravar em {name} deu {got:?}"));
+                }
             }
+
             if fs::read(tmp.path().join("a")).unwrap() != b"um" {
-                errors.push(format!("hard link {hard_links}: o conteúdo foi trocado"));
+                errors.push(format!("{way}: o conteúdo foi trocado"));
             }
             let mode = fs::metadata(tmp.path().join("a"))
                 .unwrap()
                 .permissions()
                 .mode();
-            assert_eq!(mode & 0o777, 0o600, "hard link {hard_links}");
+            assert_eq!(mode & 0o777, 0o600, "{way}");
             let count = fs::read_dir(tmp.path()).unwrap().count();
-            if count != 1 {
-                errors.push(format!("hard link {hard_links}: {count} entradas na pasta"));
+            if count != 3 {
+                errors.push(format!("{way}: {count} entradas na pasta, e não 3"));
             }
         }
         assert!(errors.is_empty(), "{errors:#?}");

@@ -3696,7 +3696,8 @@ fn place_into(
         root: root.to_path_buf(),
         path: dest.to_path_buf(),
     });
-    Ok(())
+    // depois de anotar o desfazer: se o `fsync` da pasta falhar, o arquivo não fica para trás
+    folder.sync().map_err(io_error)
 }
 
 /// O nome é válido para o manifest mas tem um caractere de formatação que engana a leitura
