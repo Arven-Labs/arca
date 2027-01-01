@@ -2,6 +2,16 @@
 
 Mais recente no topo.
 
+### 2027-01-01 — Sessão 283 (individual, P-56 (6): testes de cancelamento nos quatro caminhos sem teste; arca#1157)
+
+- **Pedido:** o dono mandou seguir a recomendação com a próxima tarefa de código do `PENDING` que não dependa de decisão dele.
+- **Feito:** 5 testes em `engine.rs` (`apply`, `begin_epoch`, snapshot `Unchanged` e o ramo `Err` do `pull` para `.seen` e `.foreign`): cancelar a chamada durante a gravação não solta a trava do estado antes de a gravação terminar. Só testes; nenhum código de produção.
+- **Testes:** caracterização (verdes de primeira em `904d9e4`, Rust 53082034919); **sem rodada vermelha**. A prova é a mutação.
+- **Revisão:** `adversarial-reviewer` em `904d9e4`, sem crítico. Aplicados em `15d8c2c`: a trava errada das mutações sai da pasta do estado (senão um teste antigo caía pelo `unwrap`), o ramo `Err` é conferido sem cancelar e o `begin_epoch` confere que o estado aponta um manifest da loja. O delta é só teste e não voltou ao revisor. Sem `security-auditor` (só testes).
+- **Mutações** (base `15d8c2c`, CI verde; PRs #1158–#1162 fechados): trocar a trava passada à gravação por outra do estado em `apply` (m1), `Unchanged` (m2), `begin_epoch` (m3), `note_old` (m4) e `note_foreign` (m5) do ramo `Err` derrubou, cada uma, só o teste do seu caminho.
+- **Limite:** se um caminho deixar de gravar o estado, o teste trava em vez de falhar (`entered.await` sem prazo, e o `rust.yml` não tem `timeout-minutes`), como os testes de cancelamento que já existiam.
+- **Próximo:** não li candidata de código nova além desta. Seguem por decisão do dono o `cargo check` não-Unix no CI e o modelo "mesmo usuário" do P-41.
+
 ### 2026-12-31 — Sessão 282 (individual, P-41: continuação do #1127, que não compilava fora do Unix; arca#1141)
 
 - **Pedido:** o dono mandou assumir o #1127 e reaplicar as correções da releitura. Outra sessão (OpenCode) mesclou o #1127 (`33645b3`) antes de elas entrarem, e elas foram para este PR.
