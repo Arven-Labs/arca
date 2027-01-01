@@ -2,6 +2,16 @@
 
 Mais recente no topo.
 
+### 2027-01-01 — Sessão 289 (individual, P-45 a1: pasta que some durante a leitura aborta o `snapshot`; arca#1201)
+
+- **Pedido:** o dono escolheu, entre três opções, abortar o `snapshot` quando uma pasta listada sumir durante a leitura, e vai revisar o diff antes do merge.
+- **Feito:** `read_beneath` separa o arquivo que sumiu (`skipped`) da pasta que sumiu (`Io(NotFound)`, o mesmo erro do scan; sem variante nem texto novo).
+- **Testes:** rodada vermelha em `4edac38` (Rust 53187275942): 4 caíram, por asserção. A versão final não teve rodada vermelha própria: o teste da 2ª passada veio depois, pela revisão.
+- **Revisão:** `security-auditor` e `adversarial-reviewer` no diff (`66fa1cb`), sem crítico nem alto. Os limites deles estão no P-45 (a1).
+- **Mutações** (base `ea0ac95`, #1202, #1203, #1205 e #1206, fechadas): as 4 caíram nos testes previstos, com uma ressalva: a que engole todo erro de leitura (#1205) derrubou 2 dos 3 previstos, porque `read_file_skips_a_file_that_grew_past_the_cap_after_the_scan` só conta os `skipped` e não confere o motivo (lacuna anterior, não corrigida). A 3ª foi refeita: a primeira (#1204) caiu no `Format` e não conta.
+- **Não verificado:** frequência real de pasta que some durante o backup; o ramo fora do Unix; os cinco limites do P-45 (a1).
+- **Próximo:** não li.
+
 ### 2027-01-01 — Sessão 288 (individual, P-59: o desfazer não apaga um destino editado; arca#1186)
 
 - **Pedido:** o dono aprovou corrigir o P-60 e depois o P-59. O destino do original guardado estava em aberto: a sessão propôs `.arca-kept-<hash>` com `OriginalKept`, e o dono aprovou, revisando o diff em `760f8c7`.
