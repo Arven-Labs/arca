@@ -171,6 +171,8 @@ pub enum EngineError {
     ConflictCopyName,
     /// Um arquivo que o `apply` mudaria já difere do estado de origem no disco (edição local
     /// ainda sem snapshot), ou o caminho passa por um symlink: nada foi escrito nem apagado.
+    /// No `restore`: um nome a restaurar apareceu na pasta depois da conferência de vazia (ou o
+    /// disco iguala dois nomes do manifest); o que a restauração tinha gravado é desfeito.
     #[error("the folder has local changes in files the apply would touch; take a snapshot first")]
     LocalChanges,
     /// A pasta de conflitos não é segura: está dentro de uma pasta de classe ligada, tem `..`
@@ -2536,6 +2538,7 @@ impl<S: BlobStore + Sync> Engine<S> {
     }
 
     /// Restaura o manifest `id` nas pastas de `roots`, que têm de não existir ou estar vazias.
+    /// Nenhum arquivo é sobrescrito: um nome que aparece durante a restauração dá `LocalChanges`.
     ///
     /// **Metadados (P-46 9):** cada arquivo sai `0600` (fixado por teste em
     /// `restored_files_are_0600_and_created_folders_0700`), sem bit de execução, ACLs, xattrs
@@ -3643,7 +3646,7 @@ fn undo_restore(created: Created, root_folders: &[(PathBuf, Folder)]) {
 }
 
 /// Cria as pastas que faltam e grava `plain` em `dest`, tudo por descritor a partir do `Folder`
-/// da raiz já aberto (`create_beneath_under` e `Folder::write_atomic`, um componente por vez):
+/// da raiz já aberto (`create_beneath_under` e `Folder::write_new`, um componente por vez):
 /// o caminho absoluto de `dest` pode passar do `PATH_MAX`, o relativo do manifest não. Devolve o
 /// que desfazer (mesmo se a gravação falhar) e o resultado da gravação.
 fn place(
@@ -3687,12 +3690,17 @@ fn place_into(
         }
         Err(OpenError::Io(e)) => return Err(io_error(e)),
     };
-    folder.write_atomic(name, plain).map_err(io_error)?;
+    // a pasta estava vazia na conferência: um nome ocupado não foi criado por esta chamada
+    folder.write_new(name, plain).map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => EngineError::LocalChanges,
+        _ => io_error(e),
+    })?;
     steps.push(Undo::RemoveFile {
         root: root.to_path_buf(),
         path: dest.to_path_buf(),
     });
-    Ok(())
+    // depois de anotar o desfazer: se o `fsync` da pasta falhar, o arquivo não fica para trás
+    folder.sync().map_err(io_error)
 }
 
 /// O nome é válido para o manifest mas tem um caractere de formatação que engana a leitura
@@ -11136,6 +11144,58 @@ mod tests {
                 "a pasta que a restauração criou some (pasta que já existia: {existed})"
             );
         }
+    }
+
+    /// P-60: o `fsync` da pasta roda depois de o arquivo estar no nome final (o do temporário
+    /// roda antes do `link`).
+    #[cfg(unix)]
+    #[test]
+    fn place_syncs_the_folder_after_the_file_has_its_final_name() {
+        let dir = TempDir::new();
+        let folder = Folder::open_beneath(dir.path(), Path::new("")).unwrap();
+        let before = crate::dirfd::probe::syncs();
+        let at_link = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = std::rc::Rc::clone(&at_link);
+        let _hook = crate::dirfd::probe::install_link_hook(move |_| {
+            seen.set(Some(crate::dirfd::probe::syncs()));
+            None
+        });
+
+        let (steps, result) = place(dir.path(), &folder, &dir.path().join("a.md"), b"um");
+
+        result.unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(
+            at_link.get(),
+            Some(before),
+            "a pasta só sincroniza depois do link"
+        );
+        assert_eq!(crate::dirfd::probe::syncs() - before, 1);
+    }
+
+    /// P-60: um arquivo que a pessoa criou na pasta durante a restauração, com o nome de um que
+    /// ia ser restaurado, fica como está; a restauração falha e desfaz o que ela mesma gravou.
+    #[tokio::test]
+    async fn a_restore_never_overwrites_a_file_created_while_it_downloads() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        write(&vault, "a.md", b"1");
+        write(&vault, "b.md", b"2");
+        let id = snapshot_tree(&rig, &vault).await;
+        let lag = LaggedList::new(&rig.store);
+        let target = rig.dir("vazia");
+        // aparece no 1º download, com o nome do 2º arquivo: `a.md` já terá sido gravado
+        lag.drop_file_on_first_blob_get(&target.join("b.md"), b"da pessoa");
+        let eng = Engine::new(lag, keys(1), "pc").unwrap();
+
+        let result = eng.restore(&id, &vault_only(&target)).await;
+
+        assert_eq!(
+            tree(&target),
+            BTreeMap::from([("b.md".to_string(), b"da pessoa".to_vec())]),
+            "resultado: {result:?}"
+        );
+        assert_eq!(result.map(|_| ()), Err(EngineError::LocalChanges));
     }
 
     /// P-43: enquanto uma restauração roda, a raiz está travada; outra operação (aqui, a trava de
