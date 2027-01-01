@@ -5619,7 +5619,8 @@ mod tests {
         let eng = guarded(&rig, "pc", &path);
         let roots = vault_only(&vault);
         let first = created(eng.snapshot(&roots, 1).await.unwrap()).0;
-        // sem o arquivo, só o ramo `Unchanged` o recria
+        // sem o arquivo, o estado só volta se esta chamada gravar; o manifest único no fim mostra
+        // que foi o ramo `Unchanged`
         fs::remove_file(&path).unwrap();
         let (pause, _hook, entered, done) = PauseOnStateWrite::new(&path);
         let _release = ReleaseOnDrop(pause.clone());
@@ -5664,6 +5665,8 @@ mod tests {
         let state = saved(&path).expect("estado gravado");
         assert_eq!(state.key_epoch, 2);
         assert_ne!(state.last_accepted.0, first.hash);
+        let manifests = rig.store.list(ObjectKind::Manifest).await.unwrap();
+        assert!(manifests.iter().any(|id| id.hash == state.last_accepted.0));
     }
 
     #[cfg(unix)]
@@ -5744,8 +5747,9 @@ mod tests {
         let (pause, _hook, entered, done) = PauseOnStateWrite::new(path);
         let _release = ReleaseOnDrop(pause.clone());
         let eng = guarded(rig, "pc", path);
+        let source = remote.clone();
         let handle = tokio::spawn(async move {
-            let _ = eng.pull(&remote).await;
+            let _ = eng.pull(&source).await;
         });
         entered.await.unwrap();
         handle.abort();
@@ -5755,6 +5759,13 @@ mod tests {
         done.await.unwrap();
         assert!(pause.after_save_busy());
         assert!(crate::state::lock(path).is_ok());
+        // este remoto aborta a rodada: sem cancelamento, o `pull` devolve a recusa
+        assert_eq!(
+            guarded(rig, "pc", path).pull(&remote).await.map(|_| ()),
+            Err(EngineError::Store(StoreError::Unavailable(
+                io::ErrorKind::WouldBlock
+            )))
+        );
         first
     }
 
