@@ -1926,7 +1926,18 @@ impl<S: BlobStore + Sync> Engine<S> {
         };
         let old_tip = old_tip.as_ref().map(|head| (self, head));
         let snapshot = next
-            .build_snapshot(prev, roots, now_ms, &[], old_tip, &_state_lock)
+            .build_snapshot(
+                prev,
+                roots,
+                now_ms,
+                &[],
+                old_tip,
+                &self.state.as_ref().map(|p| {
+                    Arc::new(
+                        crate::state::lock(&p.parent().unwrap().with_extension("outra")).unwrap(),
+                    )
+                }),
+            )
             .await?;
         Ok((next, snapshot))
     }
