@@ -410,12 +410,10 @@ pub(crate) fn commit(log: &mut Vec<Undo>, planned: &[Planned]) -> Result<(), Eng
                 return Err(EngineError::LocalChanges);
             }
             place(&folder, &tmp, name)?;
-            if let Some(to) = &p.to {
-                log.push(Undo::RemovePlaced {
+            if p.to.is_some() {
+                log.push(Undo::RemoveFile {
                     root: p.root.clone(),
                     path: p.dest.clone(),
-                    sha: to.sha256,
-                    size: to.size,
                 });
             }
         }
