@@ -3687,7 +3687,11 @@ fn place_into(
         }
         Err(OpenError::Io(e)) => return Err(io_error(e)),
     };
-    folder.write_atomic(name, plain).map_err(io_error)?;
+    // a pasta estava vazia na conferência: o que apareceu com este nome é da pessoa
+    folder.write_new(name, plain).map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => EngineError::LocalChanges,
+        _ => io_error(e),
+    })?;
     steps.push(Undo::RemoveFile {
         root: root.to_path_buf(),
         path: dest.to_path_buf(),
@@ -11136,6 +11140,31 @@ mod tests {
                 "a pasta que a restauração criou some (pasta que já existia: {existed})"
             );
         }
+    }
+
+    /// P-60: um arquivo que a pessoa criou na pasta durante a restauração, com o nome de um que
+    /// ia ser restaurado, fica como está; a restauração falha e desfaz o que ela mesma gravou.
+    #[tokio::test]
+    async fn a_restore_never_overwrites_a_file_created_while_it_downloads() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        write(&vault, "a.md", b"1");
+        write(&vault, "b.md", b"2");
+        let id = snapshot_tree(&rig, &vault).await;
+        let lag = LaggedList::new(&rig.store);
+        let target = rig.dir("vazia");
+        // aparece no 1º download, com o nome do 2º arquivo: `a.md` já terá sido gravado
+        lag.drop_file_on_first_blob_get(&target.join("b.md"), b"da pessoa");
+        let eng = Engine::new(lag, keys(1), "pc").unwrap();
+
+        let result = eng.restore(&id, &vault_only(&target)).await;
+
+        assert_eq!(
+            tree(&target),
+            BTreeMap::from([("b.md".to_string(), b"da pessoa".to_vec())]),
+            "resultado: {result:?}"
+        );
+        assert_eq!(result.map(|_| ()), Err(EngineError::LocalChanges));
     }
 
     /// P-43: enquanto uma restauração roda, a raiz está travada; outra operação (aqui, a trava de

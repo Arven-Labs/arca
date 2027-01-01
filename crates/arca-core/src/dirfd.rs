@@ -15,6 +15,13 @@ use std::time::SystemTime;
 
 pub(crate) use imp::{create_root_dir, remove_dir_beneath, remove_root_dir, Folder, FolderLock};
 
+impl Folder {
+    /// Grava `bytes` em `name` **sem nunca sobrescrever** (`AlreadyExists`).
+    pub(crate) fn write_new(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        self.write_atomic(name, bytes)
+    }
+}
+
 /// Conta os `Folder::sync` desta thread, só nos testes: queda de energia não é testável, mas
 /// "o `commit` sincronizou cada pasta" é.
 #[cfg(test)]
@@ -1793,6 +1800,41 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    /// `write_new` grava `0600`, nunca troca o que já está no nome e não deixa temporário, com
+    /// hard link e sem ele (FAT e FUSE recusam o `link`, em geral com `EPERM`).
+    #[test]
+    fn write_new_creates_once_and_never_overwrites_with_or_without_hard_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut errors: Vec<String> = Vec::new();
+        for hard_links in [true, false] {
+            let tmp = TempDir::new();
+            let folder = Folder::open_beneath(tmp.path(), Path::new("")).unwrap();
+            let _hook = (!hard_links).then(|| {
+                probe::install_link_hook(|_| {
+                    Some(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                })
+            });
+            folder.write_new("a", b"um").unwrap();
+            let again = folder.write_new("a", b"dois").map_err(|e| e.kind());
+            if again != Err(std::io::ErrorKind::AlreadyExists) {
+                errors.push(format!("hard link {hard_links}: 2ª gravação deu {again:?}"));
+            }
+            if fs::read(tmp.path().join("a")).unwrap() != b"um" {
+                errors.push(format!("hard link {hard_links}: o conteúdo foi trocado"));
+            }
+            let mode = fs::metadata(tmp.path().join("a"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "hard link {hard_links}");
+            let count = fs::read_dir(tmp.path()).unwrap().count();
+            if count != 1 {
+                errors.push(format!("hard link {hard_links}: {count} entradas na pasta"));
+            }
+        }
+        assert!(errors.is_empty(), "{errors:#?}");
     }
 
     /// Um FIFO no lugar do arquivo não pode travar a leitura (abrir um FIFO sem `O_NONBLOCK`
