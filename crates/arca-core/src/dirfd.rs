@@ -827,7 +827,7 @@ mod imp {
         }
 
         /// `rename` que não sobrescreve. `Unsupported` onde o sistema não o oferece.
-        fn rename_new(&self, from: &str, to: &str) -> io::Result<()> {
+        pub(super) fn rename_new(&self, from: &str, to: &str) -> io::Result<()> {
             #[cfg(test)]
             if let Some(error) = super::probe::run_rename_new_hook(from) {
                 return Err(error);
@@ -860,14 +860,19 @@ mod imp {
             let mut file = File::from(fd);
             let result = file.write_all(bytes).and_then(|()| file.sync_all());
             if result.is_err() {
-                let there = statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW);
-                if let (Ok(ours), Ok(there)) = (fstat(&file), there) {
-                    if ours.st_dev == there.st_dev && ours.st_ino == there.st_ino {
-                        let _ = self.unlink(name);
-                    }
-                }
+                self.unlink_if_same(&file, name);
             }
             result
+        }
+
+        /// Apaga `name` só se ele ainda é o arquivo aberto em `file` (dispositivo e inode).
+        pub(super) fn unlink_if_same(&self, file: &File, name: &str) {
+            let there = statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW);
+            if let (Ok(ours), Ok(there)) = (fstat(file), there) {
+                if ours.st_dev == there.st_dev && ours.st_ino == there.st_ino {
+                    let _ = self.unlink(name);
+                }
+            }
         }
 
         /// Trava a pasta para este processo e devolve a guarda (P-33 item 7): a trava é solta
@@ -1273,8 +1278,26 @@ mod imp {
             write_atomic(&self.path.join(plain_name(name)?), bytes)
         }
 
-        /// Cria `name` direto (`create_new`): nunca sobrescreve; uma queda no meio o deixa cortado.
+        /// Como no Unix: temporário `.tmp-<hex>` posto em `name` por `link`, que nunca
+        /// sobrescreve; sem hard link, criação direta, e aí uma queda no meio deixa o arquivo
+        /// cortado e a limpeza de uma escrita que falha apaga pelo nome.
         pub(crate) fn write_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+            plain_name(name)?;
+            let mut random = [0u8; 8];
+            getrandom::fill(&mut random).map_err(|_| io::Error::from(io::ErrorKind::Other))?;
+            let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+            let tmp = format!(".tmp-{suffix}");
+            let placed = self
+                .write_atomic(&tmp, bytes)
+                .map(|()| self.link(&tmp, name));
+            let _ = self.unlink(&tmp);
+            match placed? {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => self.create_new(name, bytes),
+                other => other,
+            }
+        }
+
+        fn create_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
             let path = self.path.join(plain_name(name)?);
             let mut file = fs::OpenOptions::new()
                 .write(true)
@@ -1923,10 +1946,16 @@ mod tests {
             let tmp = TempDir::new();
             let folder = Folder::open_beneath(tmp.path(), Path::new("")).unwrap();
             let _link = (way != "link").then(|| probe::install_link_hook(move |_| refuse()));
-            let _rename =
-                (way == "direta").then(|| probe::install_rename_new_hook(move |_| refuse()));
+            let renames = std::rc::Rc::new(std::cell::Cell::new(0));
+            let seen = std::rc::Rc::clone(&renames);
+            let _rename = probe::install_rename_new_hook(move |_| {
+                seen.set(seen.get() + 1);
+                (way == "direta").then(refuse).flatten()
+            });
 
             folder.write_new("a", b"um").unwrap();
+            // com `link` o `rename` nem é tentado
+            assert_eq!(renames.get(), usize::from(way != "link"), "{way}");
             symlink("não existe", tmp.path().join("solto")).unwrap();
             fs::create_dir(tmp.path().join("pasta")).unwrap();
             for name in ["a", "solto", "pasta"] {
@@ -1950,6 +1979,43 @@ mod tests {
             }
         }
         assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// O `rename` exclusivo do plano B move para um nome livre e recusa um ocupado. Sem este
+    /// teste a criação direta esconderia um `rename` que nunca funciona.
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn rename_new_moves_to_a_free_name_and_refuses_a_taken_one() {
+        let tmp = TempDir::new();
+        let folder = Folder::open_beneath(tmp.path(), Path::new("")).unwrap();
+        fs::write(tmp.path().join("de"), b"um").unwrap();
+        folder.rename_new("de", "para").unwrap();
+        assert!(!tmp.path().join("de").exists());
+        assert_eq!(fs::read(tmp.path().join("para")).unwrap(), b"um");
+
+        fs::write(tmp.path().join("de"), b"dois").unwrap();
+        let got = folder.rename_new("de", "para").map_err(|e| e.kind());
+        assert_eq!(got, Err(std::io::ErrorKind::AlreadyExists));
+        assert_eq!(fs::read(tmp.path().join("para")).unwrap(), b"um");
+    }
+
+    /// A limpeza de uma criação direta que falhou apaga o arquivo que ela criou, e não o que
+    /// outro programa pôs no mesmo nome.
+    #[test]
+    fn unlink_if_same_removes_only_the_file_it_holds() {
+        let tmp = TempDir::new();
+        let folder = Folder::open_beneath(tmp.path(), Path::new("")).unwrap();
+        fs::write(tmp.path().join("a"), b"nosso").unwrap();
+        let ours = fs::File::open(tmp.path().join("a")).unwrap();
+        fs::write(tmp.path().join("novo"), b"da pessoa").unwrap();
+        fs::rename(tmp.path().join("novo"), tmp.path().join("a")).unwrap();
+
+        folder.unlink_if_same(&ours, "a");
+        assert_eq!(fs::read(tmp.path().join("a")).unwrap(), b"da pessoa");
+
+        let theirs = fs::File::open(tmp.path().join("a")).unwrap();
+        folder.unlink_if_same(&theirs, "a");
+        assert!(!tmp.path().join("a").exists());
     }
 
     /// Um FIFO no lugar do arquivo não pode travar a leitura (abrir um FIFO sem `O_NONBLOCK`
