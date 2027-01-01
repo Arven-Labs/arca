@@ -9,7 +9,7 @@ HKDF-SHA256 (RFC 5869) por hmac/hashlib. O layout do cabecalho e o `info` do HKD
 `project/SPEC-TECNICA.md` 5.1 e 5.2 (conferidos contra o codigo em 2026-12-09, P-46 4).
 
 Limites: so as primitivas sao independentes do codigo Rust; nao cobre `seal` (nonce aleatorio),
-`ObjectId::of`, texto claro vazio nem tamanhos multiplos de 16 ou 64.
+`ObjectId::of`.
 """
 import hashlib
 import hmac
@@ -138,6 +138,12 @@ if __name__ == "__main__":
     cases = [
         ("manifest", 0, bytes(0xA0 + i for i in range(24)), b"arca manifest vector"),
         ("blob", 0x01020304, bytes(0xC0 + i for i in range(24)), b"arca blob vector: 0123456789 and a bit more than one block of text."),
+        # bordas de bloco (P-46 4): vazio, um bloco do Poly1305 (16) e um do ChaCha20 (64)
+        ("blob", 1, bytes(0x10 + i for i in range(24)), b""),
+        ("blob", 1, bytes(0x40 + i for i in range(24)), b"0123456789abcdef"),
+        ("blob", 1, bytes(0x70 + i for i in range(24)), b"0123456789abcdef" * 4),
+        # 320 bytes: passa dos 4 blocos que o backend AVX2 do ChaCha20 processa juntos
+        ("blob", 1, bytes(0x20 + i for i in range(24)), b"0123456789abcdef" * 20),
     ]
     for kind, epoch, n, p in cases:
         sub, out = seal(vk, kind, epoch, n, p)
