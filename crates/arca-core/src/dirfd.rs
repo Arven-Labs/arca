@@ -811,7 +811,7 @@ mod imp {
             let tmp = format!(".tmp-{suffix}");
             let placed = self
                 .write_atomic(&tmp, bytes)
-                .map(|()| match self.link(&tmp, name) {
+                .map(|()| match self.rename(&tmp, name) {
                     Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
                         self.rename_new(&tmp, name)
                     }
