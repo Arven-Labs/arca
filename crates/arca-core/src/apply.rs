@@ -600,8 +600,8 @@ fn remove_placed(folder: &Folder, path: &Path, sha: Hash32, size: u64, kept: &mu
 }
 
 /// Desfaz o diário ao contrário, sem parar em erro. Um destino editado depois de posto não é
-/// apagado: fica no nome dele, ou, se a edição entrou durante a remoção e o disco recusa `link`,
-/// num `.arca-kept-*`. Um original que não pôde voltar **nunca sobrescreve nada**: com o nome
+/// apagado: fica no nome dele, ou, se a edição entrou durante a remoção e não dá para devolvê-la
+/// (disco sem `link`, nome recriado, ou pasta no lugar), num `.arca-kept-*`. Um original que não pôde voltar **nunca sobrescreve nada**: com o nome
 /// ocupado, é guardado como `.arca-kept-<hash>` (não trava o próximo `apply`); senão, ou onde
 /// não há `link`, fica como `.arca-old-<n>`. O caminho dele é devolvido.
 pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {

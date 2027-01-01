@@ -3638,7 +3638,8 @@ fn open_and_lock_restore_roots(
 /// configurou a raiz). Uma pasta que já existia não é registrada e nunca é removida.
 ///
 /// **Limite (P-59):** o que o desfazer puser de lado como `.arca-kept-*` (edição que entrou
-/// durante a remoção, num disco sem `link`) não é avisado: o erro devolvido é o da restauração.
+/// durante a remoção e não deu para devolver: disco sem `link`, nome recriado, ou pasta no
+/// lugar) não é avisado: o erro devolvido é o da restauração.
 fn undo_restore(created: Created, root_folders: &[(PathBuf, Folder)]) {
     let open_root = |root: &Path| -> Option<Folder> {
         root_folders
