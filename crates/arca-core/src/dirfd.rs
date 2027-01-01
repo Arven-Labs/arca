@@ -869,7 +869,7 @@ mod imp {
         pub(super) fn unlink_if_same(&self, file: &File, name: &str) {
             let there = statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW);
             if let (Ok(ours), Ok(there)) = (fstat(file), there) {
-                if ours.st_dev == there.st_dev && ours.st_ino == there.st_ino {
+                if ours.st_dev == there.st_dev {
                     let _ = self.unlink(name);
                 }
             }
