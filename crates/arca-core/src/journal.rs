@@ -884,10 +884,12 @@ fn remove_if_ours(
 /// conteúdo do original depois da reconferência, perde o conteúdo **novo** do original (o antigo
 /// segue no destino); quem (b) editar ou substituir o `.arca-kept-*` depois de o hash dele ser
 /// lido faz o `unlink` apagar a única cópia do conteúdo **antigo**. A reconferência do original
-/// logo antes do `unlink` só estreita (a), e **nenhum teste a prova** (só uma costura entre as
-/// duas leituras a derrubaria); (b) não tem fechamento sem mover e conferir (como
-/// `remove_if_ours`). Também **sem prova por mutação:** o braço `Err(_)` do `link` (um erro que
-/// não é `AlreadyExists` não pode chegar ao `unlink`). **O ramo "destino
+/// logo antes do `unlink` só estreita (a): `keeping_an_original_that_changed_before_the_recheck_does_not_delete_it`
+/// prova a mudança anterior ao `link`, não a posterior à reconferência; (b) não tem fechamento
+/// sem mover e conferir (como `remove_if_ours`). O braço `Err(_)` do `link` (um erro que não é
+/// `AlreadyExists` não pode chegar ao `unlink`) é provado por
+/// `keeping_when_the_link_fails_for_another_reason_does_not_delete_the_original`.
+/// **O ramo "destino
 /// com outro conteúdo" não é resolvido:** o original continua como `.arca-old-<n>` sem diário e
 /// um `apply` com um item de mesmo `n` naquela pasta dá `Io(AlreadyExists)` até a pessoa mover
 /// ou apagar o arquivo. **`kept` pode repetir o caminho do destino** (dois originais de mesmo
@@ -2622,8 +2624,8 @@ mod tests {
         assert_eq!(kept, vec![target]);
     }
 
-    /// P-44: um erro do `link` que não é `AlreadyExists` deixa o original onde está. Seguir
-    /// adiante apagaria o único exemplar dele.
+    /// P-44: um erro do `link` que não é `AlreadyExists` (aqui, `PermissionDenied`) deixa o
+    /// original onde está. Seguir adiante apagaria o único exemplar dele.
     #[cfg(unix)]
     #[test]
     fn keeping_when_the_link_fails_for_another_reason_does_not_delete_the_original() {
