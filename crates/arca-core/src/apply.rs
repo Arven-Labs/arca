@@ -415,7 +415,7 @@ pub(crate) fn commit(log: &mut Vec<Undo>, planned: &[Planned]) -> Result<(), Eng
                     root: p.root.clone(),
                     path: p.dest.clone(),
                     sha: to.sha256,
-                    size: to.size,
+                    size: 0,
                 });
             }
         }
