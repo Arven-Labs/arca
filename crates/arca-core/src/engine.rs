@@ -5609,6 +5609,174 @@ mod tests {
         assert_eq!(saved(&path), Some(accepted(&ids[0], 1)));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_unchanged_snapshot_keeps_the_state_lock_until_the_save_finishes() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        write(&vault, "a.md", b"1");
+        let path = state_path(&rig);
+        let eng = guarded(&rig, "pc", &path);
+        let roots = vault_only(&vault);
+        let first = created(eng.snapshot(&roots, 1).await.unwrap()).0;
+        // sem o arquivo, só o ramo `Unchanged` o recria
+        fs::remove_file(&path).unwrap();
+        let (pause, _hook, entered, done) = PauseOnStateWrite::new(&path);
+        let _release = ReleaseOnDrop(pause.clone());
+        let handle = tokio::spawn(async move {
+            let _ = eng.snapshot(&roots, 2).await;
+        });
+        entered.await.unwrap();
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert_eq!(crate::state::lock(&path).err(), Some(EngineError::Busy));
+        pause.release();
+        done.await.unwrap();
+        assert!(pause.after_save_busy());
+        assert!(crate::state::lock(&path).is_ok());
+        assert_eq!(rig.count(ObjectKind::Manifest).await, 1);
+        assert_eq!(saved(&path), Some(accepted(&first, 1)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_begin_epoch_keeps_the_state_lock_until_the_state_save_finishes() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        write(&vault, "a.md", b"1");
+        let path = state_path(&rig);
+        let eng = guarded(&rig, "pc", &path);
+        let roots = vault_only(&vault);
+        let first = created(eng.snapshot(&roots, 1).await.unwrap()).0;
+        let (pause, _hook, entered, done) = PauseOnStateWrite::new(&path);
+        let _release = ReleaseOnDrop(pause.clone());
+        let handle = tokio::spawn(async move {
+            let _ = eng.begin_epoch(&new_key(), &roots, 5).await;
+        });
+        entered.await.unwrap();
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert_eq!(crate::state::lock(&path).err(), Some(EngineError::Busy));
+        pause.release();
+        done.await.unwrap();
+        assert!(pause.after_save_busy());
+        assert!(crate::state::lock(&path).is_ok());
+        let state = saved(&path).expect("estado gravado");
+        assert_eq!(state.key_epoch, 2);
+        assert_ne!(state.last_accepted.0, first.hash);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_apply_keeps_the_state_lock_until_the_state_save_finishes() {
+        let h = hist().await;
+        let path = state_path(&h.rig);
+        accepted(&h.v1, 1).save(&path).unwrap();
+        let eng = guarded(&h.rig, "pc", &path);
+        let roots = vault_only(&h.target);
+        let (pause, _hook, entered, done) = PauseOnStateWrite::new(&path);
+        let _release = ReleaseOnDrop(pause.clone());
+        let (v1, v2) = (h.v1, h.v2);
+        let handle = tokio::spawn(async move {
+            let _ = eng.apply(Some(&v1), &v2, &roots).await;
+        });
+        entered.await.unwrap();
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert_eq!(crate::state::lock(&path).err(), Some(EngineError::Busy));
+        pause.release();
+        done.await.unwrap();
+        assert!(pause.after_save_busy());
+        assert!(crate::state::lock(&path).is_ok());
+        assert_eq!(saved(&path), Some(accepted(&h.v2, 1)));
+    }
+
+    /// Remoto que lista `first` e depois `refused`, e recusa o `get` deste como limite de taxa:
+    /// a rodada lê o primeiro e aborta no segundo.
+    #[cfg(unix)]
+    #[derive(Clone)]
+    struct AbortsOnSecondManifest {
+        inner: Backend,
+        first: ObjectId,
+        refused: ObjectId,
+    }
+
+    #[cfg(unix)]
+    impl BlobStore for AbortsOnSecondManifest {
+        async fn put(&self, id: &ObjectId, bytes: &[u8]) -> Result<(), StoreError> {
+            self.inner.put(id, bytes).await
+        }
+        async fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StoreError> {
+            if *id == self.refused {
+                return Err(StoreError::Unavailable(io::ErrorKind::WouldBlock));
+            }
+            self.inner.get(id).await
+        }
+        async fn has(&self, id: &ObjectId) -> Result<bool, StoreError> {
+            self.inner.has(id).await
+        }
+        async fn list(&self, kind: ObjectKind) -> Result<Vec<ObjectId>, StoreError> {
+            Ok(match kind {
+                ObjectKind::Manifest => vec![self.first, self.refused],
+                ObjectKind::Blob => Vec::new(),
+            })
+        }
+        async fn delete(&self, id: &ObjectId) -> Result<(), StoreError> {
+            self.inner.delete(id).await
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    /// Roda um `pull` que lê um manifest de época `epoch` e aborta em seguida, cancela-o com a
+    /// gravação do estado pausada e confere a trava. Devolve o id lido.
+    #[cfg(unix)]
+    async fn cancel_an_aborted_pull(rig: &Rig, path: &Path, epoch: u32) -> ObjectId {
+        let inner = Backend::Disk(DiskStore::open(rig.tmp.path().join("remoto")).unwrap());
+        let (first, bytes) = foreign_manifest(epoch);
+        inner.put(&first, &bytes).await.unwrap();
+        let remote = AbortsOnSecondManifest {
+            inner,
+            first,
+            refused: ObjectId::of(ObjectKind::Manifest, b"recusado"),
+        };
+        let (pause, _hook, entered, done) = PauseOnStateWrite::new(path);
+        let _release = ReleaseOnDrop(pause.clone());
+        let eng = guarded(rig, "pc", path);
+        let handle = tokio::spawn(async move {
+            let _ = eng.pull(&remote).await;
+        });
+        entered.await.unwrap();
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert_eq!(crate::state::lock(path).err(), Some(EngineError::Busy));
+        pause.release();
+        done.await.unwrap();
+        assert!(pause.after_save_busy());
+        assert!(crate::state::lock(path).is_ok());
+        first
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_aborted_pull_keeps_the_state_lock_until_the_seen_save_finishes() {
+        let rig = Rig::new();
+        let path = state_path(&rig);
+        let old = cancel_an_aborted_pull(&rig, &path, 0).await;
+        assert!(crate::seen::OldSeen::load(&path).is_older(&old, 1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_aborted_pull_keeps_the_state_lock_until_the_foreign_save_finishes() {
+        let rig = Rig::new();
+        let path = state_path(&rig);
+        let newer = cancel_an_aborted_pull(&rig, &path, 2).await;
+        let acks = crate::foreign::ForeignAcks::load(&path).unwrap();
+        assert_eq!(acks.known_above(1), vec![newer]);
+    }
+
     // ---------- o estado não grava depois da operação valer (P-31 item 3) ----------
 
     /// Cria (se faltar) a pasta do estado e a deixa sem escrita (`0o500`): o arquivo existente
