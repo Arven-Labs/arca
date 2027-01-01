@@ -2622,6 +2622,65 @@ mod tests {
         assert_eq!(kept, vec![target]);
     }
 
+    /// P-44: um erro do `link` que não é `AlreadyExists` deixa o original onde está. Seguir
+    /// adiante apagaria o único exemplar dele.
+    #[cfg(unix)]
+    #[test]
+    fn keeping_when_the_link_fails_for_another_reason_does_not_delete_the_original() {
+        let dir = TempDir::new();
+        let folder = Folder::open_beneath(dir.path(), Path::new("")).unwrap();
+        let slot = Slot {
+            folder: &folder,
+            dir: dir.path(),
+        };
+        let (old, target) = (
+            dir.path().join(".arca-old-0"),
+            kept_at(dir.path(), b"adulterado"),
+        );
+        fs::write(&old, b"adulterado").unwrap();
+        let _hook = crate::dirfd::probe::install_link_hook(|_| {
+            Some(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
+        let mut kept = Vec::new();
+
+        keep(&slot, ".arca-old-0", &mut kept, None).unwrap();
+
+        assert_eq!(fs::read(&old).unwrap(), b"adulterado");
+        assert!(!target.exists());
+        assert_eq!(kept, vec![old]);
+    }
+
+    /// P-44: o original de lado muda depois do primeiro hash, com o `.arca-kept-*` igual ao
+    /// conteúdo antigo: a reconferência vê a mudança e não apaga.
+    #[cfg(unix)]
+    #[test]
+    fn keeping_an_original_that_changed_before_the_recheck_does_not_delete_it() {
+        let dir = TempDir::new();
+        let folder = Folder::open_beneath(dir.path(), Path::new("")).unwrap();
+        let slot = Slot {
+            folder: &folder,
+            dir: dir.path(),
+        };
+        let (old, target) = (
+            dir.path().join(".arca-old-0"),
+            kept_at(dir.path(), b"adulterado"),
+        );
+        fs::write(&target, b"adulterado").unwrap();
+        fs::write(&old, b"adulterado").unwrap();
+        let changed = old.clone();
+        let _hook = crate::dirfd::probe::install_link_hook(move |_| {
+            fs::write(&changed, b"editado na janela").unwrap();
+            None
+        });
+        let mut kept = Vec::new();
+
+        keep(&slot, ".arca-old-0", &mut kept, None).unwrap();
+
+        assert_eq!(fs::read(&old).unwrap(), b"editado na janela");
+        assert_eq!(fs::read(&target).unwrap(), b"adulterado");
+        assert_eq!(kept, vec![old]);
+    }
+
     /// Achado 3: a conferência do hash e a remoção não são atômicas; por isso se move primeiro e
     /// se confere o que foi movido. O que não for o esperado volta, sem sobrescrever.
     #[test]

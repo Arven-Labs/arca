@@ -34,6 +34,39 @@ pub(crate) mod probe {
     #[cfg(unix)]
     thread_local!(static HASH_READ_HOOK: RefCell<Option<Box<dyn FnMut()>>> =
         const { RefCell::new(None) });
+    #[cfg(unix)]
+    thread_local!(static LINK_HOOK: RefCell<Option<LinkHook>> = const { RefCell::new(None) });
+    #[cfg(unix)]
+    type LinkHook = Box<dyn FnMut(&str) -> Option<std::io::Error>>;
+
+    /// Desliga o gancho de `link` quando sai de escopo.
+    #[cfg(unix)]
+    #[must_use]
+    pub(crate) struct LinkHookGuard;
+
+    #[cfg(unix)]
+    impl Drop for LinkHookGuard {
+        fn drop(&mut self) {
+            LINK_HOOK.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+
+    /// Gancho de teste chamado por `Folder::link` (Unix) antes do `linkat`, com o nome de
+    /// origem: `Some(erro)` faz o `link` falhar sem tocar no disco. É da thread do teste.
+    #[cfg(unix)]
+    pub(crate) fn install_link_hook<F>(hook: F) -> LinkHookGuard
+    where
+        F: FnMut(&str) -> Option<std::io::Error> + 'static,
+    {
+        LINK_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+        LinkHookGuard
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn run_link_hook(from: &str) -> Option<std::io::Error> {
+        LINK_HOOK.with(|cell| cell.borrow_mut().as_mut().and_then(|hook| hook(from)))
+    }
+
     pub(crate) fn count_sync() {
         SYNCS.with(|c| c.set(c.get() + 1));
     }
@@ -771,6 +804,10 @@ mod imp {
 
         /// Hard link `to` -> `from`, sem sobrescrever (`AlreadyExists`).
         pub(crate) fn link(&self, from: &str, to: &str) -> io::Result<()> {
+            #[cfg(test)]
+            if let Some(error) = super::probe::run_link_hook(from) {
+                return Err(error);
+            }
             linkat(
                 &self.fd,
                 plain_name(from)?,
