@@ -914,7 +914,7 @@ fn keep(
     match folder.link(name, &target) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            if folder.sha256(&target).ok() != Some(sha) || folder.sha256(name).ok() != Some(sha) {
+            if folder.sha256(&target).ok() != Some(sha) {
                 kept.push(old_path);
                 return Ok(());
             }
