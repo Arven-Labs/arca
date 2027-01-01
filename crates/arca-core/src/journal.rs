@@ -919,10 +919,7 @@ fn keep(
                 return Ok(());
             }
         }
-        Err(_) => {
-            kept.push(old_path);
-            return Ok(());
-        }
+        Err(_) => {}
     }
     if let Some((root, journal)) = record {
         let relative = relative_for_kept(root, slot.dir, &target)?;
