@@ -2,6 +2,15 @@
 
 Mais recente no topo.
 
+### 2027-01-01 — Sessão 285 (individual, P-44: as duas guardas do `keep()` sem prova; arca#1166)
+
+- **Pedido:** o mesmo da Sessão 284 (próxima tarefa segura de código ou teste).
+- **Feito:** gancho de teste em `Folder::link` (`cfg(test)`, Unix) e dois testes: erro de `link` que não é `AlreadyExists` e original que muda antes da reconferência não apagam o original. Docstring do `keep()` corrigida. Nenhuma mudança de comportamento.
+- **Testes:** caracterização (verdes), sem rodada vermelha.
+- **Revisão:** `adversarial-reviewer` em `5f3e0b8`, sem crítico; a docstring falsa que ele achou foi corrigida em `6fb2832`. Sem `security-auditor` (o gancho só existe em teste).
+- **Mutações** (base `6fb2832`): `Err(_) => {}` no `link` (#1167) e sem a reconferência (#1168), fechadas, cada uma derrubou só o seu teste (binário da lib; sem `--no-fail-fast`).
+- **Próximo:** P-59 e P-60 com o aval do dono. Candidata só de teste: a ordem trava/diário na raiz criada (P-33 (7)), da varredura; não conferi no código.
+
 ### 2027-01-01 — Sessão 284 (individual, varredura do PENDING: teste do scan com pasta pendente, P-45 (3); dois defeitos reproduzidos, P-59 e P-60; arca#1163)
 
 - **Pedido:** o dono mandou ler o resto do `PENDING.md` por inteiro e seguir na próxima tarefa segura de código ou teste; as duas decisões dele ficam intocadas.
