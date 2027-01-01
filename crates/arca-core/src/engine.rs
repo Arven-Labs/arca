@@ -1731,7 +1731,12 @@ impl<S: BlobStore + Sync> Engine<S> {
         if let Some(head) = &prev {
             if head.manifest.files == files {
                 // a pasta já é igual à cabeça: o dispositivo a aceita como estado atual
-                self.remember(&head.id, lock).await?;
+                let errada = self.state.as_ref().map(|p| {
+                    Arc::new(
+                        crate::state::lock(&p.parent().unwrap().with_extension("outra")).unwrap(),
+                    )
+                });
+                self.remember(&head.id, &errada).await?;
                 return Ok(Snapshot::Unchanged {
                     head: head.id,
                     skipped,
