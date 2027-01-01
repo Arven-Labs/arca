@@ -2,6 +2,16 @@
 
 Mais recente no topo.
 
+### 2027-01-01 — Sessão 284 (individual, varredura do PENDING: teste do scan com pasta pendente, P-45 (3); dois defeitos reproduzidos, P-59 e P-60; arca#1163)
+
+- **Pedido:** o dono mandou ler o resto do `PENDING.md` por inteiro e seguir na próxima tarefa segura de código ou teste; as duas decisões dele ficam intocadas.
+- **Feito:** teste em `scan.rs` (pasta listada que vira arquivo ou link antes de ser aberta aborta o scan). Registrados P-59 (o desfazer apaga destino editado) e P-60 (o `restore` sobrescreve arquivo criado no meio), os dois perda de dado, **sem correção**: mudam como a arca apaga e grava arquivo e pedem o aval do dono.
+- **Medição:** arca#1164 (fechado), Rust 53156301925: os dois testes que afirmavam o comportamento desejado falharam.
+- **Testes:** o do scan é caracterização (verde em `beb5c8c`), sem rodada vermelha.
+- **Revisão:** `adversarial-reviewer` em `beb5c8c`, sem crítico; o comentário do teste foi encurtado em `1cbfd6d`. Sem `security-auditor` (só teste).
+- **Mutação** (base `1cbfd6d`): `OpenError::NotAFolder => continue` na descida do scan (#1165, fechado) derrubou só o teste novo.
+- **Próximo:** P-59 e P-60 com o aval do dono. Só de teste: as guardas do `keep()` no diário (P-44) e a ordem trava/diário na raiz criada (P-33 (7)), conforme a varredura; não conferi a segunda no código.
+
 ### 2027-01-01 — Sessão 283 (individual, P-56 (6): testes de cancelamento nos quatro caminhos sem teste; arca#1157)
 
 - **Pedido:** o dono mandou seguir a recomendação com a próxima tarefa de código do `PENDING` que não dependa de decisão dele.
