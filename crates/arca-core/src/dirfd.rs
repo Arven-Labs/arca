@@ -819,7 +819,6 @@ mod imp {
                 });
             // em todo retorno: o temporário tem o texto claro (depois do `rename` ele já não
             // existe), e a criação direta não pode precisar do dobro do espaço
-            let _ = self.unlink(&tmp);
             match placed? {
                 Err(e) if e.kind() != io::ErrorKind::AlreadyExists => self.create_new(name, bytes),
                 other => other,
