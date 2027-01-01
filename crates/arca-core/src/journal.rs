@@ -325,9 +325,9 @@ fn dest_of(root: &Path, entry: &Entry) -> PathBuf {
 /// Uma pasta já aberta (sem seguir link) e o caminho dela, só para montar o que vai em `kept`.
 /// Toda conferência e toda ação da recuperação agem em `folder`, nunca num caminho refeito do
 /// zero (P-29 item 1).
-struct Slot<'a> {
-    folder: &'a Folder,
-    dir: &'a Path,
+pub(crate) struct Slot<'a> {
+    pub(crate) folder: &'a Folder,
+    pub(crate) dir: &'a Path,
 }
 
 /// Remove `name` se for um arquivo regular (nunca segue link, nunca apaga pasta).
@@ -825,7 +825,7 @@ fn restore_original(
 /// remover deixaria uma janela para uma edição concorrente; por isso se move primeiro para
 /// `scratch` (um `rename` atômico), confere o que foi movido e só então apaga. O que não for o
 /// esperado volta, sem sobrescrever (se o destino foi recriado, vai para `kept`).
-fn remove_if_ours(
+pub(crate) fn remove_if_ours(
     slot: &Slot,
     name: &str,
     scratch: &str,
@@ -894,7 +894,7 @@ fn remove_if_ours(
 /// um `apply` com um item de mesmo `n` naquela pasta dá `Io(AlreadyExists)` até a pessoa mover
 /// ou apagar o arquivo. **`kept` pode repetir o caminho do destino** (dois originais de mesmo
 /// conteúdo): a contagem de originais guardados não é a de `kept`.
-fn keep(
+pub(crate) fn keep(
     slot: &Slot,
     name: &str,
     kept: &mut Vec<PathBuf>,

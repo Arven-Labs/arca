@@ -12,6 +12,7 @@
 use crate::dirfd::{remove_dir_beneath, remove_root_dir, Folder, FolderLock, OpenError};
 use crate::disk::create_private_dir;
 use crate::engine::EngineError;
+use crate::journal::{keep, remove_if_ours, Slot};
 use crate::manifest::{FileEntry, Hash32};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -86,9 +87,19 @@ pub(crate) struct Planned {
 /// O que desfazer, em ordem de criação; o desfazer percorre ao contrário. Cada passo leva a
 /// `root` da classe: o desfazer reabre a pasta-pai descendo dela, sem seguir link (P-29 item 1).
 pub(crate) enum Undo {
+    /// Um temporário da arca (`.arca-new-<n>`): sai seja qual for o conteúdo.
     RemoveFile {
         root: PathBuf,
         path: PathBuf,
+    },
+    /// Um destino que o `commit` ou o `restore` pôs no nome da pessoa: só sai se ainda tem o
+    /// conteúdo posto (P-59). **Limite:** quem já o tinha aberto para escrita e grava depois da
+    /// última conferência escreve no arquivo que vai ser apagado.
+    RemovePlaced {
+        root: PathBuf,
+        path: PathBuf,
+        sha: Hash32,
+        size: u64,
     },
     RemoveDir {
         root: PathBuf,
@@ -399,10 +410,14 @@ pub(crate) fn commit(log: &mut Vec<Undo>, planned: &[Planned]) -> Result<(), Eng
                 return Err(EngineError::LocalChanges);
             }
             place(&folder, &tmp, name)?;
-            log.push(Undo::RemoveFile {
-                root: p.root.clone(),
-                path: p.dest.clone(),
-            });
+            if let Some(to) = &p.to {
+                log.push(Undo::RemovePlaced {
+                    root: p.root.clone(),
+                    path: p.dest.clone(),
+                    sha: to.sha256,
+                    size: to.size,
+                });
+            }
         }
     }
     // o marcador `committed` só pode ser gravado depois que todas as trocas estiverem duráveis:
@@ -559,9 +574,36 @@ pub(crate) fn remove_created_dir(path: &Path, created: &[PathBuf]) {
     let _ = remove_dir_beneath(base, relative);
 }
 
-/// Desfaz o diário ao contrário, sem parar em erro. Um original que não pôde voltar (o destino
-/// foi recriado no meio-tempo, ou a pasta não deixa) **nunca sobrescreve nada**: fica onde
-/// está (`.arca-old-<n>`) e o caminho dele é devolvido.
+/// Tira um destino que a arca pôs, **só se ainda é o que ela pôs** (P-59). A primeira
+/// conferência deixa a edição onde está; a remoção move antes e confere de novo
+/// (`remove_if_ours`). O nome de manobra é `.arca-kept-<16 hex do que foi posto>` (se já existe,
+/// aleatório): nenhum passo do desfazer nem do `recover` o apaga, ao contrário do
+/// `.arca-new-<n>`, e uma sobra de queda com o conteúdo da arca é apagável por `clear_kept`.
+fn remove_placed(folder: &Folder, path: &Path, sha: Hash32, size: u64, kept: &mut Vec<PathBuf>) {
+    let (Ok(name), Some(dir)) = (name_of(path), path.parent()) else {
+        return;
+    };
+    if !matches!(sha_in_limited(folder, name, size), Ok(Some(now)) if now == sha) {
+        return;
+    }
+    let mut scratch = format!(".arca-kept-{}", &sha.to_string()[..16]);
+    if absent_in(folder, &scratch).is_err() {
+        let mut random = [0u8; 8];
+        if getrandom::fill(&mut random).is_err() {
+            return;
+        }
+        let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        scratch = format!(".arca-kept-{suffix}");
+    }
+    // o erro é ignorado: o que não pôde sair ou voltar fica, e o que foi guardado está em `kept`
+    let _ = remove_if_ours(&Slot { folder, dir }, name, &scratch, Some(sha), kept, None);
+}
+
+/// Desfaz o diário ao contrário, sem parar em erro. Um destino editado depois de posto não é
+/// apagado: fica no nome dele, ou, se a edição entrou durante a remoção e não dá para devolvê-la
+/// (disco sem `link`, nome recriado, ou pasta no lugar), num `.arca-kept-*`. Um original que não pôde voltar **nunca sobrescreve nada**: com o nome
+/// ocupado, é guardado como `.arca-kept-<hash>` (não trava o próximo `apply`); senão, ou onde
+/// não há `link`, fica como `.arca-old-<n>`. O caminho dele é devolvido.
 pub(crate) fn undo_all(log: Vec<Undo>) -> Vec<PathBuf> {
     undo_all_with(log, &|root| Folder::open_beneath(root, Path::new("")).ok())
 }
@@ -598,6 +640,18 @@ pub(crate) fn undo_all_with(
                     }
                 }
             }
+            Undo::RemovePlaced {
+                root,
+                path,
+                sha,
+                size,
+            } => {
+                if let Some(root_folder) = open_root(&root) {
+                    if let Ok(Some(folder)) = open_parent_in(&root_folder, &root, &path) {
+                        remove_placed(&folder, &path, sha, size, &mut kept);
+                    }
+                }
+            }
             Undo::RemoveDir { root, path } => {
                 // uma pasta de dentro da raiz sai pela pasta-pai aberta sem seguir link; se ela
                 // não abre, a pasta fica (não cai no caminho absoluto, que seguiria o link). A
@@ -619,6 +673,7 @@ pub(crate) fn undo_all_with(
             Undo::RenameBack { root, aside, orig } => {
                 // `link` falha se `orig` existe; `rename` o sobrescreveria. Se a pasta não abre
                 // sem link, o original fica de lado e é devolvido em `kept`.
+                let mut set_aside = false;
                 let restored = match open_root(&root) {
                     Some(root_folder) => {
                         match (
@@ -627,7 +682,7 @@ pub(crate) fn undo_all_with(
                             name_of(&orig),
                         ) {
                             (Ok(Some(folder)), Ok(aside_name), Ok(orig_name)) => {
-                                match folder.link(aside_name, orig_name) {
+                                let back = match folder.link(aside_name, orig_name) {
                                     Ok(()) => {
                                         let _ = folder.unlink(aside_name);
                                         true
@@ -637,14 +692,28 @@ pub(crate) fn undo_all_with(
                                             && folder.rename(aside_name, orig_name).is_ok()
                                     }
                                     Err(_) => false,
+                                };
+                                // o nome está ocupado: sai do `.arca-old-<n>`, que o próximo
+                                // `apply` precisa livre
+                                if !back && folder.stat(orig_name).is_ok() {
+                                    if let Some(dir) = aside.parent() {
+                                        let slot = Slot {
+                                            folder: &folder,
+                                            dir,
+                                        };
+                                        // sem diário, `keep` não falha: anota em `kept`
+                                        set_aside =
+                                            keep(&slot, aside_name, &mut kept, None).is_ok();
+                                    }
                                 }
+                                back
                             }
                             _ => false,
                         }
                     }
                     None => false,
                 };
-                if !restored {
+                if !restored && !set_aside {
                     kept.push(aside);
                 }
             }
@@ -957,6 +1026,229 @@ mod tests {
 
     // ---------- auditoria: desfazer sem sobrescrever (I-1) ----------
 
+    /// Nome com que a arca guarda um original que não pôde voltar (o mesmo da recuperação).
+    fn kept_name(content: &[u8]) -> String {
+        format!(".arca-kept-{}", &sha(content).to_string()[..16])
+    }
+
+    /// P-59: a pessoa salva por cima de um destino já trocado e o `apply` é desfeito (um item
+    /// seguinte falhou). A edição fica; o original é guardado como `.arca-kept-<hash>`, que não
+    /// ocupa o `.arca-old-<n>` do próximo `apply`.
+    #[test]
+    fn undo_keeps_a_destination_edited_after_it_was_placed() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let (p, mut log) = staged(Kind::Update, root);
+        commit(&mut log, std::slice::from_ref(&p)).unwrap();
+        fs::write(root.join("a.md"), b"da pessoa").unwrap();
+
+        let kept = undo_all(log);
+
+        assert_eq!(fs::read(root.join("a.md")).unwrap(), b"da pessoa");
+        let aside = kept_name(b"original");
+        assert_eq!(kept, [root.join(&aside)]);
+        assert_eq!(names_in(root), [aside.as_str(), "a.md"]);
+        assert_eq!(fs::read(root.join(&aside)).unwrap(), b"original");
+
+        // o `apply` seguinte, com o mesmo `n`, não fica travado
+        let from = Some(&b"da pessoa"[..]);
+        let next = planned_to(Kind::Update, root, "a.md", from, MANIFEST);
+        let mut log = Vec::new();
+        stage(&mut log, &next, MANIFEST).unwrap();
+        commit(&mut log, std::slice::from_ref(&next)).unwrap();
+        assert!(finish(std::slice::from_ref(&next)));
+        assert_eq!(fs::read(root.join("a.md")).unwrap(), MANIFEST);
+    }
+
+    /// P-59, num arquivo que o `apply` criou: a edição fica e não há original a guardar.
+    #[test]
+    fn undo_keeps_a_new_file_edited_after_it_was_placed() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let (p, mut log) = staged(Kind::Create, root);
+        commit(&mut log, std::slice::from_ref(&p)).unwrap();
+        fs::write(root.join("a.md"), b"da pessoa").unwrap();
+
+        let kept = undo_all(log);
+
+        assert!(kept.is_empty(), "{kept:?}");
+        assert_eq!(names_in(root), ["a.md"]);
+        assert_eq!(fs::read(root.join("a.md")).unwrap(), b"da pessoa");
+    }
+
+    /// P-59: sem edição, o desfazer continua tirando o que o `commit` pôs.
+    #[test]
+    fn undo_removes_what_it_placed_when_nobody_touched_it() {
+        for kind in [Kind::Create, Kind::Update] {
+            let dir = TempDir::new();
+            let root = dir.path();
+            let (p, mut log) = staged(kind, root);
+            commit(&mut log, std::slice::from_ref(&p)).unwrap();
+
+            assert!(undo_all(log).is_empty(), "{kind:?}");
+
+            match kind {
+                Kind::Update => {
+                    assert_eq!(names_in(root), ["a.md"]);
+                    assert_eq!(fs::read(root.join("a.md")).unwrap(), b"original");
+                }
+                _ => assert!(names_in(root).is_empty(), "{:?}", names_in(root)),
+            }
+        }
+    }
+
+    /// P-59: a troca que entra depois de o desfazer abrir o arquivo para conferir (um editor que
+    /// salva por `rename`) também não é apagada: o que sai do nome é conferido outra vez.
+    #[cfg(unix)]
+    #[test]
+    fn undo_keeps_a_file_swapped_while_it_is_being_checked() {
+        for kind in [Kind::Create, Kind::Update] {
+            let dir = TempDir::new();
+            let root = dir.path();
+            let (p, mut log) = staged(kind, root);
+            commit(&mut log, std::slice::from_ref(&p)).unwrap();
+            let swaps = swap_on_first_hash_read(root.join("salvando"), root.join("a.md"));
+
+            let kept = undo_all(log);
+            crate::dirfd::probe::set_hash_read_hook(None);
+
+            assert_eq!(swaps.get(), 1, "{kind:?}");
+            assert_eq!(fs::read(root.join("a.md")).unwrap(), b"da pessoa");
+            if kind == Kind::Update {
+                let aside = kept_name(b"original");
+                assert_eq!(kept, [root.join(&aside)]);
+                assert_eq!(names_in(root), [aside.as_str(), "a.md"]);
+            } else {
+                assert!(kept.is_empty(), "{kept:?}");
+                assert_eq!(names_in(root), ["a.md"]);
+            }
+        }
+    }
+
+    /// Na primeira leitura de hash, põe `b"da pessoa"` em `dest` por `rename`. Devolve quantas
+    /// vezes trocou.
+    #[cfg(unix)]
+    fn swap_on_first_hash_read(saved: PathBuf, dest: PathBuf) -> std::rc::Rc<std::cell::Cell<u8>> {
+        let swaps = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = std::rc::Rc::clone(&swaps);
+        crate::dirfd::probe::set_hash_read_hook(Some(Box::new(move || {
+            if seen.get() == 0 {
+                seen.set(1);
+                fs::write(&saved, b"da pessoa").unwrap();
+                fs::rename(&saved, &dest).unwrap();
+            }
+        })));
+        swaps
+    }
+
+    /// P-59: a troca na janela **e** um disco que recusa `link` na volta. A edição não some:
+    /// fica no nome de manobra, e o caminho é devolvido.
+    #[cfg(unix)]
+    #[test]
+    fn undo_keeps_a_swapped_file_when_it_cannot_be_linked_back() {
+        for (kind, error) in [
+            (Kind::Create, io::ErrorKind::Unsupported),
+            (Kind::Update, io::ErrorKind::Unsupported),
+            (Kind::Update, io::ErrorKind::PermissionDenied),
+        ] {
+            let dir = TempDir::new();
+            let root = dir.path();
+            let (p, mut log) = staged(kind, root);
+            commit(&mut log, std::slice::from_ref(&p)).unwrap();
+            let _link = crate::dirfd::probe::install_link_hook(move |_| Some(error.into()));
+            let swaps = swap_on_first_hash_read(root.join("salvando"), root.join("a.md"));
+
+            let kept = undo_all(log);
+            crate::dirfd::probe::set_hash_read_hook(None);
+
+            assert_eq!(swaps.get(), 1);
+            let parked = kept_name(MANIFEST);
+            assert!(kept.contains(&root.join(&parked)), "{kind:?}: {kept:?}");
+            assert_eq!(fs::read(root.join(&parked)).unwrap(), b"da pessoa");
+            // o original volta por `rename` só onde o erro diz que não há `link`
+            let (names, original): (&[&str], Option<&str>) = match (kind, error) {
+                (Kind::Create, _) => (&[], None),
+                (_, io::ErrorKind::Unsupported) => (&["a.md"], Some("a.md")),
+                _ => (&[".arca-old-0"], Some(".arca-old-0")),
+            };
+            let mut expected = vec![parked.as_str()];
+            expected.extend(names);
+            expected.sort_unstable();
+            assert_eq!(names_in(root), expected, "{kind:?} {error:?}");
+            if let Some(name) = original {
+                assert_eq!(fs::read(root.join(name)).unwrap(), b"original");
+            }
+        }
+    }
+
+    /// P-59: uma edição feita antes do desfazer nem é movida, também onde não há `link` para
+    /// trazê-la de volta.
+    #[cfg(unix)]
+    #[test]
+    fn undo_does_not_move_an_edited_file_even_without_hard_links() {
+        for kind in [Kind::Create, Kind::Update] {
+            let dir = TempDir::new();
+            let root = dir.path();
+            let (p, mut log) = staged(kind, root);
+            commit(&mut log, std::slice::from_ref(&p)).unwrap();
+            fs::write(root.join("a.md"), b"da pessoa").unwrap();
+            let _link = crate::dirfd::probe::install_link_hook(|_| {
+                Some(io::ErrorKind::PermissionDenied.into())
+            });
+
+            let kept = undo_all(log);
+
+            assert_eq!(fs::read(root.join("a.md")).unwrap(), b"da pessoa");
+            if kind == Kind::Update {
+                assert_eq!(kept, [root.join(".arca-old-0")]);
+                assert_eq!(names_in(root), [".arca-old-0", "a.md"]);
+            } else {
+                assert!(kept.is_empty(), "{kept:?}");
+                assert_eq!(names_in(root), ["a.md"]);
+            }
+        }
+    }
+
+    /// P-59: o nome de manobra já ocupado não impede a remoção nem é sobrescrito.
+    #[test]
+    fn undo_removes_its_file_when_the_scratch_name_is_taken() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let (p, mut log) = staged(Kind::Create, root);
+        commit(&mut log, std::slice::from_ref(&p)).unwrap();
+        let taken = kept_name(MANIFEST);
+        fs::write(root.join(&taken), b"guardado antes").unwrap();
+
+        assert!(undo_all(log).is_empty());
+
+        assert_eq!(names_in(root), [taken.as_str()]);
+        assert_eq!(fs::read(root.join(&taken)).unwrap(), b"guardado antes");
+    }
+
+    /// P-59: sem conseguir devolver o original e com o nome livre (erro que não é "ocupado"), ele
+    /// fica como `.arca-old-<n>`: guardá-lo com outro nome esconderia de vez o arquivo.
+    #[cfg(unix)]
+    #[test]
+    fn undo_leaves_the_original_aside_when_the_destination_is_free_but_linking_fails() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        fs::write(root.join(".arca-old-0"), b"original").unwrap();
+        // só a volta ao nome falha: um `keep` indevido conseguiria o `link` dele
+        let mut first = true;
+        let _link = crate::dirfd::probe::install_link_hook(move |_| {
+            std::mem::take(&mut first).then(|| io::ErrorKind::PermissionDenied.into())
+        });
+
+        let kept = undo_all(vec![Undo::RenameBack {
+            root: root.to_path_buf(),
+            aside: root.join(".arca-old-0"),
+            orig: root.join("a.md"),
+        }]);
+
+        assert_eq!(kept, [root.join(".arca-old-0")]);
+        assert_eq!(names_in(root), [".arca-old-0"]);
+    }
+
     /// A pessoa recriou `a.md` (um editor que salva por rename, por exemplo) enquanto o original
     /// estava de lado. O desfazer **não** pode trocar o arquivo dela pelo original.
     #[test]
@@ -970,9 +1262,10 @@ mod tests {
             aside: root.join(".arca-old-0"),
             orig: root.join("a.md"),
         }]);
-        assert_eq!(kept, [root.join(".arca-old-0")]);
+        let aside = kept_name(b"original");
+        assert_eq!(kept, [root.join(&aside)]);
         assert_eq!(fs::read(root.join("a.md")).unwrap(), b"da pessoa");
-        assert_eq!(fs::read(root.join(".arca-old-0")).unwrap(), b"original");
+        assert_eq!(fs::read(root.join(&aside)).unwrap(), b"original");
     }
 
     #[test]
