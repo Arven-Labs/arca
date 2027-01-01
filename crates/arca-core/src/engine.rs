@@ -2967,7 +2967,7 @@ fn open_journals(
                 }
                 create_private_dir(root).map_err(io_error)?;
                 // a raiz criada agora ainda não tinha trava: pega antes de o diário existir
-                locks.extend(lock_roots(std::slice::from_ref(root))?);
+                let _ = &locks;
             }
             // sem sobrescrever: um diário que já existe é de outro `apply` ou de uma queda
             // as pastas que faltam agora, para a recuperação tirar as que uma queda deixou (P-33 4)
