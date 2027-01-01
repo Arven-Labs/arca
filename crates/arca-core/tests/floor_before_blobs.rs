@@ -29,6 +29,7 @@
 //!   são os dele.
 //! - (viii) o arquivo idêntico à ponta que **some** depois da 1ª leitura continua listado, com a
 //!   entrada da ponta (decisão de desenho: não propaga remoção; o próximo ciclo o retira).
+//! - (ix) a pasta de um arquivo a enviar é renomeada no primeiro `put`: aborta sem manifest.
 
 use arca_core::disk::DiskStore;
 use arca_core::engine::{Engine, EngineError, Roots, Snapshot};
@@ -622,6 +623,45 @@ async fn an_unchanged_file_that_changes_after_the_first_read_keeps_the_entry_of_
     assert_eq!(plain, SETTINGS_TIP);
     assert_eq!(digest(&plain), settings.sha256);
     assert_eq!(plain.len() as u64, settings.size);
+}
+
+/// (ix) A **pasta** de um arquivo a enviar é renomeada depois da 1ª leitura (no primeiro `put`): a
+/// 2ª passada não a acha e o snapshot aborta, sem publicar manifest (P-45 a1). O blob já enviado
+/// fica órfão.
+#[tokio::test]
+async fn a_folder_renamed_before_the_second_read_aborts_and_publishes_no_manifest() {
+    let mut lab = lab(Hook::None).await;
+    let sub = lab.config.join("sub");
+    let renamed = lab.config.join("sub_novo");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("b.json"), b"{\"b\":1}").unwrap();
+    add_first_vault_file(&lab);
+    let (from, to) = (sub.clone(), renamed.clone());
+    let puts = lab.puts.clone();
+    lab.a = Engine::new(
+        Counting {
+            inner: DiskStore::open(&lab.store_dir).unwrap(),
+            puts,
+            on_first_put: Some(Arc::new(move || fs::rename(&from, &to).unwrap())),
+        },
+        old_keys(),
+        "a",
+    )
+    .unwrap();
+    let tip = lab.tip_manifest().await;
+    let stored = lab.stored();
+
+    let snapshot = lab.a.snapshot(&lab.roots(), 5).await;
+
+    assert_eq!(
+        snapshot.map(|_| ()),
+        Err(EngineError::Io(std::io::ErrorKind::NotFound))
+    );
+    // premissa: a corrida aconteceu, e só o blob de `a.md` tinha sido enviado
+    assert!(renamed.join("b.json").is_file());
+    assert_eq!(lab.puts(), 1);
+    assert_eq!(lab.stored(), stored + 1);
+    assert_eq!(lab.tip_manifest().await, tip);
 }
 
 /// (viii) O arquivo **idêntico à ponta** que **some** depois da 1ª leitura (no primeiro `put`):

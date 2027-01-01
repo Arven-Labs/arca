@@ -217,15 +217,19 @@ fn is_ancestor(ancestor: &str, path: &str) -> bool {
 ///
 /// Um ancestral em cache não é reaberto, e o descritor continuaria na pasta original mesmo depois
 /// de um `rename`, de uma remoção ou de uma troca por outra pasta; sem conferência, os arquivos
-/// dessa subárvore sairiam do scan com o nome antigo, a leitura os mandaria para `skipped` ("file
-/// disappeared") e o snapshot iria sem a subárvore (o `apply` dos outros dispositivos a removeria
-/// até o ciclo seguinte). Por isso o ancestral reusado é conferido contra o caminho por
+/// dessa subárvore sairiam do scan com o nome antigo. Na troca por outra pasta, a leitura os
+/// mandaria para `skipped` ("file disappeared") e o snapshot iria sem a subárvore (o `apply` dos
+/// outros dispositivos a removeria até o ciclo seguinte); no `rename` e na remoção a leitura
+/// abortaria, só que mais tarde. Por isso o ancestral reusado é conferido contra o caminho por
 /// `Folder::is_still_at` (1 `statat` do caminho relativo a partir de `base`, dispositivo e inode),
 /// e a divergência é `NotFound`, como o scan antigo dava. **Isso fecha só a janela DENTRO do scan:**
-/// um ancestral renomeado depois do scan é visto por `read_file`, que reabre a pasta de cada
-/// candidato por caminho e aborta o snapshot se ela não existe mais (P-45 a1). Ficam de fora: a
-/// pasta trocada por link ou arquivo, e a renomeada com outra criada no lugar com o mesmo nome
-/// (o arquivo vai para `skipped`). Limite: só o ÚLTIMO componente do caminho
+/// um ancestral renomeado depois do scan é visto por `read_file`, se ainda houver arquivo dele a
+/// ler: ele reabre a pasta por caminho e aborta o snapshot se ela não existe mais (P-45 a1); sem
+/// mais leitura, os arquivos ficam com o nome antigo até o ciclo seguinte. Ficam de fora, e ainda
+/// tiram arquivos do manifest: a pasta trocada por link ou arquivo, ou recriada com o mesmo nome;
+/// o arquivo movido sozinho; a pasta desmontada cujo ponto de montagem continua lá; e a pasta
+/// movida DURANTE o scan para dentro de outra já listada (não aparece nem em `skipped`).
+/// Limite: só o ÚLTIMO componente do caminho
 /// não segue link, então um ancestral NÃO imediato trocado por link para a mesma pasta passa; a
 /// leitura do arquivo (`NOFOLLOW`) o manda para `skipped`. A pasta que vai ser aberta é sempre
 /// aberta com `O_NOFOLLOW` a partir do pai.

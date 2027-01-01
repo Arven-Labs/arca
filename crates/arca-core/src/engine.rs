@@ -1595,7 +1595,8 @@ impl<S: BlobStore + Sync> Engine<S> {
 
         // 3. primeira passada: lê cada candidato, calcula sha256 e tamanho, compara com a ponta e
         // descarta o texto (um arquivo em memória por vez). Quem sobrevive à leitura (`read_file`
-        // pula o que sumiu ou deixou de ser arquivo comum desde o scan) é tudo de que o piso
+        // pula o arquivo que sumiu ou deixou de ser comum desde o scan; a pasta que sumiu aborta)
+        // é tudo de que o piso
         // depende; decidi-lo aqui garante que a recusa `ClassEmptied` não grave nenhum blob.
         struct Survivor {
             candidate: Candidate,
@@ -3444,6 +3445,10 @@ const NOT_REGULAR: &str = "not a regular file or too large";
 ///
 /// **A pasta que some aborta** (`Io(NotFound)`, o mesmo erro do scan; P-45 a1): o arquivo dela pode
 /// só ter mudado de nome junto, e um manifest sem ele faria os outros dispositivos o apagarem.
+/// **Limites:** o arquivo renomeado ou movido **sozinho**, com a pasta de pé, ainda vai para
+/// `skipped` e sai do manifest; pasta apagada e pasta renomeada são indistinguíveis, e as duas
+/// abortam. A pasta que some entre ser aberta e o arquivo ser lido conta como arquivo sumido
+/// (fora do Unix o `Folder` é um caminho, então ali isso inclui o `rename`).
 async fn read_file(
     candidate: &Candidate,
     root: &Path,
@@ -10580,7 +10585,10 @@ mod tests {
     #[tokio::test]
     async fn the_next_snapshot_after_the_abort_carries_the_renamed_folder_to_the_other_device() {
         let r = raced("r2").await;
-        assert!(r.second.is_err());
+        assert_eq!(
+            r.second.map(|_| ()),
+            Err(EngineError::Io(io::ErrorKind::NotFound))
+        );
         // sem corrida, o ciclo seguinte já leva o nome novo, sem passo em que os arquivos somem
         let (v2, manifest, _, skipped) =
             created(r.eng.snapshot(&vault_only(&r.work), 3).await.unwrap());
