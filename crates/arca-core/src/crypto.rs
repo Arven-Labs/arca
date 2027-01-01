@@ -177,7 +177,7 @@ pub fn open(
             &XNonce::from(header.nonce),
             Payload {
                 msg: body,
-                aad: &bytes[..HEADER_LEN],
+                aad: &bytes[..if body.len() == TAG_LEN { 0 } else { HEADER_LEN }],
             },
         )
         .map_err(|_| Error::Decrypt)?;
@@ -200,7 +200,8 @@ fn seal_with_nonce(
         nonce,
     }
     .encode();
-    let ciphertext = aead_encrypt(keys.key_for(kind), &nonce, &header, plaintext)?;
+    let aad_len = if plaintext.is_empty() { 0 } else { HEADER_LEN };
+    let ciphertext = aead_encrypt(keys.key_for(kind), &nonce, &header[..aad_len], plaintext)?;
     let mut out = Vec::with_capacity(HEADER_LEN + ciphertext.len());
     out.extend_from_slice(&header);
     out.extend_from_slice(&ciphertext);
