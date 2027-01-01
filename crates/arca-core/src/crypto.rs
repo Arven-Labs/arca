@@ -667,6 +667,36 @@ mod tests {
                  920f55d3d2e36cbf639b00d6cf0a6a390a990e1c6dfc5ef1e356e67a9a6269c6202f88e8\
                  0a57cd9544f7e87e3b37f6",
             ),
+            // bordas de bloco (P-46 4): vazio, 16 bytes (Poly1305) e 64 bytes (ChaCha20)
+            (
+                ObjectKind::Blob,
+                1,
+                0x10,
+                &b""[..],
+                "356c8d91876b2117e9e771e359ef8633044ce13672162ab47f4d777f14ad3f43",
+                "415243410001010100000001101112131415161718191a1b1c1d1e1f2021222324252627\
+                 6b447575dae772530e5e56e8dc35839f",
+            ),
+            (
+                ObjectKind::Blob,
+                1,
+                0x40,
+                &b"0123456789abcdef"[..],
+                "356c8d91876b2117e9e771e359ef8633044ce13672162ab47f4d777f14ad3f43",
+                "415243410001010100000001404142434445464748494a4b4c4d4e4f5051525354555657\
+                 2c8101cebeb081eb500146ccfb6a12e39a37d007c12303dbee9ce5eeb0070b2b",
+            ),
+            (
+                ObjectKind::Blob,
+                1,
+                0x70,
+                &b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"[..],
+                "356c8d91876b2117e9e771e359ef8633044ce13672162ab47f4d777f14ad3f43",
+                "415243410001010100000001707172737475767778797a7b7c7d7e7f8081828384858687\
+                 2d8d18a4d6f633c5b5ca303b6c3cd14915fc1e3ec50074e8c2494feddcb37d45cadd5d1f\
+                 81689c294b975ba990027f6acc2a9187331430b443474c368624420ceae26b05984a25c8\
+                 4a23310db7b79d2d",
+            ),
         ];
         for (kind, epoch, first_nonce_byte, plaintext, subkey, sealed) in cases {
             let k = keys(epoch);
