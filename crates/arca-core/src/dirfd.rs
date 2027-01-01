@@ -809,14 +809,14 @@ mod imp {
             getrandom::fill(&mut random).map_err(|_| io::Error::from(io::ErrorKind::Other))?;
             let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
             let tmp = format!(".tmp-{suffix}");
-            let placed = self
-                .write_atomic(&tmp, bytes)
-                .map(|()| match self.link(&tmp, name) {
+            let placed = self.write_atomic(&tmp, bytes).map(|()| {
+                match Err::<(), io::Error>(io::ErrorKind::Unsupported.into()) {
                     Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
                         self.rename_new(&tmp, name)
                     }
                     other => other,
-                });
+                }
+            });
             // em todo retorno: o temporário tem o texto claro (depois do `rename` ele já não
             // existe), e a criação direta não pode precisar do dobro do espaço
             let _ = self.unlink(&tmp);
