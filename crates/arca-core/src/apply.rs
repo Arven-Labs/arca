@@ -587,7 +587,7 @@ fn remove_placed(folder: &Folder, path: &Path, sha: Hash32, size: u64, kept: &mu
         return;
     }
     let mut scratch = format!(".arca-kept-{}", &sha.to_string()[..16]);
-    if absent_in(folder, &scratch).is_err() {
+    if absent_in(folder, &scratch).is_err() && scratch.is_empty() {
         let mut random = [0u8; 8];
         if getrandom::fill(&mut random).is_err() {
             return;
