@@ -621,9 +621,9 @@ mod tests {
     ///
     /// Limites do que isto prova: só as primitivas (HKDF-SHA256, XChaCha20-Poly1305) vêm de
     /// implementação independente. O layout do cabeçalho, o `info` do HKDF e a escolha do AAD
-    /// foram lidos do próprio código Rust, não de uma segunda fonte do formato (não
-    /// confrontados com o SPEC-TECNICA §5.1). O teste cobre `seal_with_nonce` e `open`, não
-    /// `getrandom` (o nonce de `seal`) nem `ObjectId::of`. O script gerador não está no repo.
+    /// seguem o SPEC-TECNICA §5.1 e §5.2, confrontados com o código por leitura. O teste cobre
+    /// `seal_with_nonce` e `open`, não `getrandom` (o nonce de `seal`) nem `ObjectId::of`. O
+    /// script está em `project/vetores/seal_independente.py` (`python3 -I`); o CI não o roda.
     ///
     /// Entrada: `vault_key` = bytes
     /// 0x00..0x1f, nonce e texto claro fixos. Bytes finais = cabeçalho de 36 bytes
@@ -643,6 +643,8 @@ mod tests {
     ///
     /// O caso 2 usa `Blob` e a época 0x01020304 (16909060 em decimal): separa o rótulo de
     /// blob do de manifest e a época em decimal (no HKDF) da época em big-endian (no cabeçalho).
+    /// Os de 0, 16, 64 e 320 bytes pegam erro de borda igual em `seal` e `open`, que o
+    /// round-trip não vê (o de 320 passa do caminho de um bloco do ChaCha20).
     #[test]
     fn sealed_object_matches_an_independent_implementation() {
         // (tipo, época, byte inicial do nonce, texto claro, subchave esperada, objeto esperado)
@@ -697,6 +699,24 @@ mod tests {
                  81689c294b975ba990027f6acc2a9187331430b443474c368624420ceae26b05984a25c8\
                  4a23310db7b79d2d",
             ),
+            (
+                ObjectKind::Blob,
+                1,
+                0x20,
+                &b"0123456789abcdef".repeat(20)[..],
+                "356c8d91876b2117e9e771e359ef8633044ce13672162ab47f4d777f14ad3f43",
+                "415243410001010100000001202122232425262728292a2b2c2d2e2f3031323334353637\
+                 1e15bb3f42fb1b7b651241e8bf7de7e28e2fbaf09e347e693a62a161a8344d4f01552d30\
+                 e43c848534d8ed8609e5e9337e71e0e60d39e64cebe68bded4125b6e2c3b33d21c19cd41\
+                 e809d1e106d533dd55ad30c8fcf1367968a64844a80fbc88a39c2a2b87e890411ad9d254\
+                 d7473a441b3f1436269fc93616cd06683d33f2ac95b0082b99c8dccfda8ecaf4139fdf54\
+                 8631cfe7bcbd8aaeb28fd949cfe15f324b781615ec52df402e0c48212631a5bc757238fa\
+                 11974b729ee686a218a7c4a5da334891a2ea1c754e1a7a076e01b80e6d6aa9663f20dbff\
+                 3e43b87cfd93605b40d94c0d6238a6ce3d1099328e3fb0d78dff0fd444aa791461456e87\
+                 c7a945c3d5967cd4751da430190cc9c435d76c191f12cbb75ae606a6faa1a91a8ec653f8\
+                 ab44c567e7ecb2766f2be1ae063dff87ec24aaecdc28a7c8f4b0c7b690d393dbd5a723c3\
+                 3cb404e723b3d1bb7d9198ee",
+            ),
         ];
         for (kind, epoch, first_nonce_byte, plaintext, subkey, sealed) in cases {
             let k = keys(epoch);
@@ -715,11 +735,12 @@ mod tests {
                 &expected[..HEADER_LEN],
                 "header {kind:?} {epoch}"
             );
-            assert_eq!(bytes, expected, "object {kind:?} {epoch}");
+            let size = plaintext.len();
+            assert_eq!(bytes, expected, "object {kind:?} {epoch}, {size} bytes");
 
             // `open` lê os bytes calculados fora do código, não só o que o próprio `seal` fez
             let back = open(&k, kind, &expected).unwrap();
-            assert_eq!(&back[..], plaintext, "open {kind:?} {epoch}");
+            assert_eq!(&back[..], plaintext, "open {kind:?} {epoch}, {size} bytes");
         }
     }
 

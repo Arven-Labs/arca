@@ -142,6 +142,8 @@ if __name__ == "__main__":
         ("blob", 1, bytes(0x10 + i for i in range(24)), b""),
         ("blob", 1, bytes(0x40 + i for i in range(24)), b"0123456789abcdef"),
         ("blob", 1, bytes(0x70 + i for i in range(24)), b"0123456789abcdef" * 4),
+        # 320 bytes: passa dos 4 blocos que o backend AVX2 do ChaCha20 processa juntos
+        ("blob", 1, bytes(0x20 + i for i in range(24)), b"0123456789abcdef" * 20),
     ]
     for kind, epoch, n, p in cases:
         sub, out = seal(vk, kind, epoch, n, p)
