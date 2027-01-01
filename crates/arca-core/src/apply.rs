@@ -713,7 +713,7 @@ pub(crate) fn undo_all_with(
                     }
                     None => false,
                 };
-                if !restored && !set_aside {
+                if !set_aside && (!restored || aside.is_absolute()) {
                     kept.push(aside);
                 }
             }
