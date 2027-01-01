@@ -11198,6 +11198,35 @@ mod tests {
         assert_eq!(result.map(|_| ()), Err(EngineError::LocalChanges));
     }
 
+    /// P-59: a restauração falha depois de a pessoa ter salvo por cima de um arquivo já
+    /// restaurado: o desfazer deixa a edição onde está.
+    #[tokio::test]
+    async fn a_failed_restore_keeps_a_restored_file_the_person_edited() {
+        let rig = Rig::new();
+        let vault = rig.dir("vault");
+        write(&vault, "a.md", b"1");
+        write(&vault, "b.md", b"2");
+        let id = snapshot_tree(&rig, &vault).await;
+        let second = blob_at(&rig, 1).await;
+        let lag = LaggedList::new(&rig.store);
+        lag.fail_get(&second);
+        let target = rig.dir("vazia");
+        let restored = target.join("a.md");
+        lag.on_failing_get(move || {
+            assert_eq!(fs::read(&restored).unwrap(), b"1");
+            fs::write(&restored, b"da pessoa").unwrap();
+        });
+        let eng = Engine::new(lag, keys(1), "pc").unwrap();
+
+        let result = eng.restore(&id, &vault_only(&target)).await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(
+            tree(&target),
+            BTreeMap::from([("a.md".to_string(), b"da pessoa".to_vec())])
+        );
+    }
+
     /// P-43: enquanto uma restauração roda, a raiz está travada; outra operação (aqui, a trava de
     /// um `apply`) recebe `Busy`, e nada é escrito.
     #[tokio::test]

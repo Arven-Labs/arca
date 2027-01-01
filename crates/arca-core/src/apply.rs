@@ -957,6 +957,103 @@ mod tests {
 
     // ---------- auditoria: desfazer sem sobrescrever (I-1) ----------
 
+    /// Nome com que a arca guarda um original que não pôde voltar (o mesmo da recuperação).
+    fn kept_name(content: &[u8]) -> String {
+        format!(".arca-kept-{}", &sha(content).to_string()[..16])
+    }
+
+    /// P-59: a pessoa salva por cima de um destino já trocado e o `apply` é desfeito (um item
+    /// seguinte falhou). A edição fica; o original é guardado como `.arca-kept-<hash>`, que não
+    /// ocupa o `.arca-old-<n>` do próximo `apply`.
+    #[test]
+    fn undo_keeps_a_destination_edited_after_it_was_placed() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let (p, mut log) = staged(Kind::Update, root);
+        commit(&mut log, std::slice::from_ref(&p)).unwrap();
+        fs::write(root.join("a.md"), b"da pessoa").unwrap();
+
+        let kept = undo_all(log);
+
+        assert_eq!(fs::read(root.join("a.md")).unwrap(), b"da pessoa");
+        let aside = kept_name(b"original");
+        assert_eq!(kept, [root.join(&aside)]);
+        assert_eq!(names_in(root), [aside.as_str(), "a.md"]);
+        assert_eq!(fs::read(root.join(&aside)).unwrap(), b"original");
+
+        // o `apply` seguinte, com o mesmo `n`, não fica travado
+        let from = Some(&b"da pessoa"[..]);
+        let next = planned_to(Kind::Update, root, "a.md", from, MANIFEST);
+        let mut log = Vec::new();
+        stage(&mut log, &next, MANIFEST).unwrap();
+        commit(&mut log, std::slice::from_ref(&next)).unwrap();
+        assert!(finish(std::slice::from_ref(&next)));
+        assert_eq!(fs::read(root.join("a.md")).unwrap(), MANIFEST);
+    }
+
+    /// P-59, num arquivo que o `apply` criou: a edição fica e não há original a guardar.
+    #[test]
+    fn undo_keeps_a_new_file_edited_after_it_was_placed() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let (p, mut log) = staged(Kind::Create, root);
+        commit(&mut log, std::slice::from_ref(&p)).unwrap();
+        fs::write(root.join("a.md"), b"da pessoa").unwrap();
+
+        let kept = undo_all(log);
+
+        assert!(kept.is_empty(), "{kept:?}");
+        assert_eq!(names_in(root), ["a.md"]);
+        assert_eq!(fs::read(root.join("a.md")).unwrap(), b"da pessoa");
+    }
+
+    /// P-59: sem edição, o desfazer continua tirando o que o `commit` pôs.
+    #[test]
+    fn undo_removes_what_it_placed_when_nobody_touched_it() {
+        for kind in [Kind::Create, Kind::Update] {
+            let dir = TempDir::new();
+            let root = dir.path();
+            let (p, mut log) = staged(kind, root);
+            commit(&mut log, std::slice::from_ref(&p)).unwrap();
+
+            assert!(undo_all(log).is_empty(), "{kind:?}");
+
+            match kind {
+                Kind::Update => {
+                    assert_eq!(names_in(root), ["a.md"]);
+                    assert_eq!(fs::read(root.join("a.md")).unwrap(), b"original");
+                }
+                _ => assert!(names_in(root).is_empty(), "{:?}", names_in(root)),
+            }
+        }
+    }
+
+    /// P-59: a troca que entra depois de o desfazer abrir o arquivo para conferir (um editor que
+    /// salva por `rename`) também não é apagada: o que sai do nome é conferido outra vez.
+    #[cfg(unix)]
+    #[test]
+    fn undo_keeps_a_file_swapped_while_it_is_being_checked() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let (p, mut log) = staged(Kind::Create, root);
+        commit(&mut log, std::slice::from_ref(&p)).unwrap();
+        let (dest, saved) = (root.join("a.md"), root.join("salvando"));
+        let mut once = Some((saved, dest.clone()));
+        crate::dirfd::probe::set_hash_read_hook(Some(Box::new(move || {
+            if let Some((saved, dest)) = once.take() {
+                fs::write(&saved, b"da pessoa").unwrap();
+                fs::rename(&saved, &dest).unwrap();
+            }
+        })));
+
+        let kept = undo_all(log);
+        crate::dirfd::probe::set_hash_read_hook(None);
+
+        assert!(kept.is_empty(), "{kept:?}");
+        assert_eq!(names_in(root), ["a.md"]);
+        assert_eq!(fs::read(&dest).unwrap(), b"da pessoa");
+    }
+
     /// A pessoa recriou `a.md` (um editor que salva por rename, por exemplo) enquanto o original
     /// estava de lado. O desfazer **não** pode trocar o arquivo dela pelo original.
     #[test]
@@ -970,9 +1067,10 @@ mod tests {
             aside: root.join(".arca-old-0"),
             orig: root.join("a.md"),
         }]);
-        assert_eq!(kept, [root.join(".arca-old-0")]);
+        let aside = kept_name(b"original");
+        assert_eq!(kept, [root.join(&aside)]);
         assert_eq!(fs::read(root.join("a.md")).unwrap(), b"da pessoa");
-        assert_eq!(fs::read(root.join(".arca-old-0")).unwrap(), b"original");
+        assert_eq!(fs::read(root.join(&aside)).unwrap(), b"original");
     }
 
     #[test]
