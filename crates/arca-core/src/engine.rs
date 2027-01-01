@@ -3487,6 +3487,7 @@ fn read_beneath(root: &Path, relative: &str) -> io::Result<Option<Vec<u8>>> {
     let folder = Folder::open_beneath(root, parent).map_err(|e| match e {
         OpenError::NotAFolder => invalid(),
         OpenError::Io(e) if e.kind() == io::ErrorKind::NotADirectory => invalid(),
+        OpenError::Io(e) if e.kind() == io::ErrorKind::NotFound => invalid(),
         OpenError::Io(e) => e,
     })?;
     match folder.read_limited(name, MAX_FILE_BYTES) {
