@@ -1698,7 +1698,7 @@ impl<S: BlobStore + Sync> Engine<S> {
                     let root = roots
                         .root_of(candidate.class)
                         .ok_or(EngineError::Io(io::ErrorKind::InvalidInput))?;
-                    let Some(data) = read_file(&candidate, root, &mut skipped).await? else {
+                    let Some(data) = read_file(&candidate, root, &mut skipped).await.unwrap_or_default() else {
                         continue;
                     };
                     let sealed = seal(&self.keys, ObjectKind::Blob, &data)?;
