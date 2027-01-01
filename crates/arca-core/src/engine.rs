@@ -2117,7 +2117,10 @@ impl<S: BlobStore + Sync> Engine<S> {
             Ok(())
         })
         .await?;
-        self.remember_after(to, &_state_lock).await?;
+        let errada = self.state.as_ref().map(|p| {
+            Arc::new(crate::state::lock(&p.parent().unwrap().with_extension("outra")).unwrap())
+        });
+        self.remember_after(to, &errada).await?;
         Ok(applied)
     }
 
