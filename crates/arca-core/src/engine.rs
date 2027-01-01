@@ -11154,11 +11154,22 @@ mod tests {
         let dir = TempDir::new();
         let folder = Folder::open_beneath(dir.path(), Path::new("")).unwrap();
         let before = crate::dirfd::probe::syncs();
+        let at_link = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = std::rc::Rc::clone(&at_link);
+        let _hook = crate::dirfd::probe::install_link_hook(move |_| {
+            seen.set(Some(crate::dirfd::probe::syncs()));
+            None
+        });
 
         let (steps, result) = place(dir.path(), &folder, &dir.path().join("a.md"), b"um");
 
         result.unwrap();
         assert_eq!(steps.len(), 1);
+        assert_eq!(
+            at_link.get(),
+            Some(before),
+            "a pasta só sincroniza depois do link"
+        );
         assert_eq!(crate::dirfd::probe::syncs() - before, 1);
     }
 
