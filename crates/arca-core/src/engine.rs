@@ -10453,6 +10453,7 @@ mod tests {
             .unwrap();
         assert!(data.is_none());
         assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].reason, NOT_REGULAR);
     }
 
     #[tokio::test]

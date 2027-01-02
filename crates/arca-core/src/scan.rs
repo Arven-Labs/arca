@@ -584,8 +584,9 @@ mod tests {
 
     /// Um ancestral que muda DEPOIS de listado, com subpastas ainda pendentes (P-45 item 3, I-1 do
     /// auditor do #429): antes da cadeia de fds o scan reresolvia o caminho a cada pasta e abortava
-    /// com `NotFound`; com o descritor em cache ele seguiria na pasta movida e o snapshot sairia sem
-    /// a subárvore (o `apply` dos outros dispositivos a removeria). Cada caso monta a mudança no
+    /// com `NotFound`; com o descritor em cache ele seguiria na pasta movida. Daí, na troca por
+    /// outra pasta, o snapshot sairia sem a subárvore (o `apply` dos outros dispositivos a
+    /// removeria); no `rename` só a leitura abortaria (P-45 a1). Cada caso monta a mudança no
     /// gancho e afirma o erro EXATO, não só `is_err()`.
     #[cfg(unix)]
     #[test]
