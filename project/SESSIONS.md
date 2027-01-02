@@ -7,6 +7,9 @@ Mais recente no topo.
 - **Feito:** três testes, sem linha de produção: o arquivo de tamanho exato do teto é lido em `kept` e em `losers`, e o perdedor acima do teto é listado sem ser aberto (P-41).
 - **Olhado e não feito:** o plano B de `link` para o `apply` em FAT (P-29 (7)): o diário exige permissão privada (`journal.rs:222`), então com a montagem usual o conserto deixaria uma queda sem recuperação. Lido, não rodado em FAT. Fica com o dono.
 - **Testes de caracterização:** sem rodada vermelha; a prova são as mutações (arca#1209).
+- **Revisão:** o `adversarial-reviewer` mostrou que a primeira versão do teste de tamanho exato só provava a abertura (um teto um byte menor passaria); os dois foram refeitos e agora passam pela leitura.
+- **Mutações:** #1210 a #1214 (fechadas), base `0a391af`; `>=` nas duas listagens, o teto menos 1 no descritor nos dois arquivos e "abre acima do teto" em `losers`. Cada uma derrubou só o teste previsto.
+- **Próximo:** decisão do dono entre P-50, P-29 (7) e o resto do P-45 (a1).
 - **Não verificado:** nada roda localmente; os testes são `cfg(unix)`.
 
 ### 2027-01-01 — Sessão 290 (individual, sobras do arca#1201: só teste, comentário e registro)
