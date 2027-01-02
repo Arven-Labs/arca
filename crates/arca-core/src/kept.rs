@@ -409,6 +409,30 @@ mod tests {
         assert_eq!(opens.get(), 0);
     }
 
+    /// P-41: com o tamanho EXATO do teto ainda é um original da arca e é lido. Sem permissão de
+    /// leitura, a abertura falha, o que mostra que houve tentativa sem ler 256 MiB no teste.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_file_of_exactly_the_size_cap_is_still_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new();
+        let secret = tmp.path().join("secret");
+        let file = put(&secret, b"token-velho");
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES)
+            .unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(
+            fs::File::open(&file).is_err(),
+            "premissa: o teste não é root"
+        );
+        assert_eq!(
+            list(&[(Class::Secret, secret)]),
+            Err(EngineError::Io(std::io::ErrorKind::PermissionDenied))
+        );
+    }
+
     /// P-41: o original pequeno vira um arquivo acima do teto depois da listagem; o teto no
     /// descritor recusa sem ler o conteúdo.
     #[cfg(unix)]

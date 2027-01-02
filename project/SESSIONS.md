@@ -2,6 +2,12 @@
 
 Mais recente no topo.
 
+### 2027-01-02 — Sessão 291 (individual, testes das bordas do teto de tamanho em `kept` e `losers`)
+
+- **Feito:** três testes, sem linha de produção: o arquivo de tamanho exato do teto é lido em `kept` e em `losers`, e o perdedor acima do teto é listado sem ser aberto (P-41).
+- **Olhado e não feito:** o plano B de `link` para o `apply` em FAT (P-29 (7)): o diário exige permissão privada (`journal.rs:222`), então o conserto deixaria uma queda sem recuperação. Lido, não rodado em FAT. Fica com o dono.
+- **Não verificado:** nada roda localmente; os testes são `cfg(unix)`.
+
 ### 2027-01-01 — Sessão 290 (individual, sobras do arca#1201: só teste, comentário e registro)
 
 - **Feito:** o teste do arquivo que cresce além do teto passa a conferir o motivo do `skipped`; o docstring do teste em `scan.rs` deixa de descrever o comportamento antigo; o P-45 (a1) ganha o que o anchor mostra para o erro.

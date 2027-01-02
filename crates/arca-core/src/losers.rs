@@ -1055,6 +1055,48 @@ mod tests {
         assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
     }
 
+    /// Acima do teto o tamanho da listagem já decide: nem a abertura para hash acontece.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_above_the_size_cap_is_listed_without_being_opened() {
+        let tmp = TempDir::new();
+        let file = put(tmp.path(), "config", "grande", "pa", b"x");
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        let opens = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = opens.clone();
+        let _hook = crate::apply::install_hash_pre_open_hook(move || count.set(count.get() + 1));
+        let found = list(tmp.path()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].edited);
+        assert_eq!(opens.get(), 0);
+    }
+
+    /// Com o tamanho EXATO do teto ainda é uma cópia da arca e é lida. Sem permissão de leitura,
+    /// a abertura falha, o que mostra que houve tentativa sem ler 256 MiB no teste.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_of_exactly_the_size_cap_is_still_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new();
+        let file = put(tmp.path(), "config", "grande", "pa", b"x");
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES)
+            .unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(
+            fs::File::open(&file).is_err(),
+            "premissa: o teste não é root"
+        );
+        assert_eq!(
+            list(tmp.path()),
+            Err(EngineError::Io(io::ErrorKind::PermissionDenied))
+        );
+    }
+
     /// Achado 5: árvore funda de propósito não pode estourar a pilha nem esconder as cópias.
     #[test]
     fn a_very_deep_folder_tree_is_cut_off_and_the_shallow_copies_are_still_found() {
