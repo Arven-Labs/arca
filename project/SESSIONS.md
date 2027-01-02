@@ -2,6 +2,14 @@
 
 Mais recente no topo.
 
+### 2027-01-01 — Sessão 290 (individual, sobras do arca#1201: só teste, comentário e registro)
+
+- **Feito:** o teste do arquivo que cresce além do teto passa a conferir o motivo do `skipped`; o docstring do teste em `scan.rs` deixa de descrever o comportamento antigo; o P-45 (a1) ganha o que o anchor mostra para o erro.
+- **Olhado e não feito:** os limites (c) e (i) do P-59. (c) quase não é alcançável: sem `link` o `apply` falha antes, na criação do diário (`journal.rs:185`), salvo subpasta em outro sistema de arquivos ou original de outro dono (`protected_hardlinks`) (lido, não rodado). (i) pede uma edição numa janela curta (não medida) da recuperação e uma segunda queda.
+- **Revisão e mutação:** o `adversarial-reviewer` achou falsa a frase sobre a pasta trocada (com a pasta nova vazia a leitura aborta), que também estava no docstring de `open_in_chain` desde o arca#1201; as duas foram corrigidas. A mutação que engole o erro de leitura (#1208, fechada) derrubou os 3 previstos, agora inclusive o do arquivo que cresce.
+- **Não verificado:** nada roda localmente.
+- **Próximo:** não li.
+
 ### 2027-01-01 — Sessão 289 (individual, P-45 a1: pasta que some durante a leitura aborta o `snapshot`; arca#1201)
 
 - **Pedido:** o dono escolheu, entre três opções, abortar o `snapshot` quando uma pasta listada sumir durante a leitura, e vai revisar o diff antes do merge.
