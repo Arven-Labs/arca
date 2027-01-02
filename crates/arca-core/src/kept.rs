@@ -74,7 +74,7 @@ fn collect(
                     continue;
                 };
                 // acima do teto da arca não é um original dela: não se lê (seria só custo)
-                let edited = if len > MAX_FILE_BYTES {
+                let edited = if len >= MAX_FILE_BYTES {
                     true
                 } else {
                     // some entre a listagem e a leitura: não está mais lá; no Unix, link, pasta,
