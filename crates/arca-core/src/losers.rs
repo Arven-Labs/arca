@@ -199,7 +199,9 @@ fn collect(
                 }
                 // acima do teto da arca não é cópia dela: não se lê (seria só custo), conta como
                 // editada
-                let edited = if len > MAX_FILE_BYTES {
+                let edited = if len > MAX_FILE_BYTES
+                    && sha_in_limited(folder, name, MAX_FILE_BYTES).is_err()
+                {
                     true
                 } else {
                     // some entre a listagem e a leitura: não está mais lá; no Unix, link, pasta,
