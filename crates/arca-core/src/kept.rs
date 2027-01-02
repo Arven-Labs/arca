@@ -409,6 +409,30 @@ mod tests {
         assert_eq!(opens.get(), 0);
     }
 
+    /// P-41: com o tamanho EXATO do teto ainda é um original da arca e é lido. O gancho esvazia o
+    /// arquivo depois da conferência de tamanho no descritor, então o teste não lê 256 MiB; o nome
+    /// leva o hash do vazio, e `edited == false` só sai se a leitura aconteceu.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_file_of_exactly_the_size_cap_is_still_read() {
+        let tmp = TempDir::new();
+        let secret = tmp.path().join("secret");
+        let file = put(&secret, b"");
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES)
+            .unwrap();
+        let hook_path = file.clone();
+        crate::dirfd::probe::set_hash_read_hook(Some(Box::new(move || {
+            fs::File::create(&hook_path).unwrap();
+        })));
+        let listed = list(&[(Class::Secret, secret)]);
+        crate::dirfd::probe::set_hash_read_hook(None);
+        let listed = listed.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].edited);
+    }
+
     /// P-41: o original pequeno vira um arquivo acima do teto depois da listagem; o teto no
     /// descritor recusa sem ler o conteúdo.
     #[cfg(unix)]
