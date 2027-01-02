@@ -1074,27 +1074,27 @@ mod tests {
         assert_eq!(opens.get(), 0);
     }
 
-    /// Com o tamanho EXATO do teto ainda é uma cópia da arca e é lida. Sem permissão de leitura,
-    /// a abertura falha, o que mostra que houve tentativa sem ler 256 MiB no teste.
+    /// Com o tamanho EXATO do teto ainda é uma cópia da arca e é lida. O gancho esvazia o arquivo
+    /// depois da conferência de tamanho no descritor, então o teste não lê 256 MiB; o nome leva o
+    /// hash do vazio, e `edited == false` só sai se a leitura aconteceu.
     #[cfg(unix)]
     #[test]
     fn a_copy_of_exactly_the_size_cap_is_still_read() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new();
-        let file = put(tmp.path(), "config", "grande", "pa", b"x");
+        let file = put(tmp.path(), "config", "grande", "pa", b"");
         fs::File::create(&file)
             .unwrap()
             .set_len(MAX_FILE_BYTES)
             .unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
-        assert!(
-            fs::File::open(&file).is_err(),
-            "premissa: o teste não é root"
-        );
-        assert_eq!(
-            list(tmp.path()),
-            Err(EngineError::Io(io::ErrorKind::PermissionDenied))
-        );
+        let hook_path = file.clone();
+        crate::dirfd::probe::set_hash_read_hook(Some(Box::new(move || {
+            fs::File::create(&hook_path).unwrap();
+        })));
+        let found = list(tmp.path());
+        crate::dirfd::probe::set_hash_read_hook(None);
+        let found = found.unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].edited);
     }
 
     /// Achado 5: árvore funda de propósito não pode estourar a pilha nem esconder as cópias.
