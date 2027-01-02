@@ -5,7 +5,7 @@ Mais recente no topo.
 ### 2027-01-01 — Sessão 290 (individual, sobras do arca#1201: só teste, comentário e registro)
 
 - **Feito:** o teste do arquivo que cresce além do teto passa a conferir o motivo do `skipped`; o docstring do teste em `scan.rs` deixa de descrever o comportamento antigo; o P-45 (a1) ganha o que o anchor mostra para o erro.
-- **Olhado e não feito:** os limites (c) e (i) do P-59. (c) quase não é alcançável: sem `link` o `apply` falha antes, na criação do diário (`journal.rs:185`), salvo subpasta em outro sistema de arquivos (lido, não rodado). (i) pede uma edição numa janela de microssegundos e mais uma queda.
+- **Olhado e não feito:** os limites (c) e (i) do P-59. (c) quase não é alcançável: sem `link` o `apply` falha antes, na criação do diário (`journal.rs:185`), salvo subpasta em outro sistema de arquivos ou original de outro dono (`protected_hardlinks`) (lido, não rodado). (i) pede uma edição numa janela curta (não medida) da recuperação e uma segunda queda.
 - **Não verificado:** nada roda localmente.
 - **Próximo:** não li.
 

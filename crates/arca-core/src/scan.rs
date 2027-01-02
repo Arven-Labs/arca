@@ -217,10 +217,11 @@ fn is_ancestor(ancestor: &str, path: &str) -> bool {
 ///
 /// Um ancestral em cache não é reaberto, e o descritor continuaria na pasta original mesmo depois
 /// de um `rename`, de uma remoção ou de uma troca por outra pasta; sem conferência, os arquivos
-/// dessa subárvore sairiam do scan com o nome antigo. Na troca por outra pasta, a leitura os
-/// mandaria para `skipped` ("file disappeared") e o snapshot iria sem a subárvore (o `apply` dos
-/// outros dispositivos a removeria até o ciclo seguinte); no `rename` e na remoção a leitura
-/// abortaria, só que mais tarde. Por isso o ancestral reusado é conferido contra o caminho por
+/// dessa subárvore sairiam do scan com o nome antigo. Se a pasta do arquivo não existir mais no
+/// caminho, a leitura aborta, só que mais tarde; se existir (recriada, ou trocada por outra com as
+/// mesmas subpastas), a leitura os manda para `skipped` ("file disappeared") e o snapshot vai sem
+/// a subárvore (o `apply` dos outros dispositivos a removeria até o ciclo seguinte). Por isso o
+/// ancestral reusado é conferido contra o caminho por
 /// `Folder::is_still_at` (1 `statat` do caminho relativo a partir de `base`, dispositivo e inode),
 /// e a divergência é `NotFound`, como o scan antigo dava. **Isso fecha só a janela DENTRO do scan:**
 /// um ancestral renomeado depois do scan é visto por `read_file`, se ainda houver arquivo dele a
@@ -584,9 +585,10 @@ mod tests {
 
     /// Um ancestral que muda DEPOIS de listado, com subpastas ainda pendentes (P-45 item 3, I-1 do
     /// auditor do #429): antes da cadeia de fds o scan reresolvia o caminho a cada pasta e abortava
-    /// com `NotFound`; com o descritor em cache ele seguiria na pasta movida. Daí, na troca por
-    /// outra pasta, o snapshot sairia sem a subárvore (o `apply` dos outros dispositivos a
-    /// removeria); no `rename` só a leitura abortaria (P-45 a1). Cada caso monta a mudança no
+    /// com `NotFound`; com o descritor em cache ele seguiria na pasta movida, e só a leitura
+    /// abortaria (P-45 a1). Se a pasta nova tivesse as mesmas subpastas, nem ela: os arquivos
+    /// iriam para `skipped` e o snapshot sairia sem a subárvore (o `apply` dos outros
+    /// dispositivos a removeria); este teste não monta esse caso. Cada caso monta a mudança no
     /// gancho e afirma o erro EXATO, não só `is_err()`.
     #[cfg(unix)]
     #[test]
