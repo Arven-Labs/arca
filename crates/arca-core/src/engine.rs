@@ -3491,8 +3491,7 @@ fn read_beneath(root: &Path, relative: &str) -> io::Result<Option<Vec<u8>>> {
     })?;
     match folder.read_limited(name, MAX_FILE_BYTES) {
         Ok(read) => Ok(Some(read.bytes)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+        Err(_) => Ok(None),
     }
 }
 
